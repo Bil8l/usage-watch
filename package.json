@@ -1,0 +1,54 @@
+{
+  "name": "usage-watch",
+  "version": "1.0.0",
+  "private": false,
+  "author": "Bil8l",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Bil8l/usage-watch.git"
+  },
+  "description": "Minimal, space-aware desktop floating HUD for real-time AI usage monitoring and ACP agent discovery.",
+  "main": "src/main/index.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "probe": "node src/core/cli.js",
+    "build:icon": "node scripts/make-icon.js",
+    "build:exe": "node scripts/make-icon.js && electron-builder --win portable dir"
+  },
+  "build": {
+    "appId": "com.private.usage-watch",
+    "productName": "Usage Watch",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/icon.ico",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "dir",
+          "arch": ["x64"]
+        }
+      ],
+      "signExecutable": false
+    },
+    "portable": {
+      "artifactName": "UsageWatch.exe"
+    }
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12"
+  }
+}

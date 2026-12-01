@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self';" />
+  <title>Usage Watch</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell" id="app-shell">
+    <header class="topbar">
+      <div class="topbar-drag">
+        <svg class="brand-logo" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="14" height="14" rx="3.2" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/>
+          <rect x="3.5" y="4" width="9" height="1.8" rx="0.9" fill="#22C55E"/>
+          <rect x="3.5" y="7.1" width="6.5" height="1.8" rx="0.9" fill="currentColor" fill-opacity="0.88"/>
+          <rect x="3.5" y="10.2" width="4.2" height="1.8" rx="0.9" fill="#EAB308"/>
+        </svg>
+        <h1 class="app-title">Usage Watch</h1>
+        <span class="sync-meta" id="sync-meta" title="Last refresh time"></span>
+      </div>
+      <div class="topbar-actions" role="toolbar" aria-label="Window controls">
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-pin"
+          aria-label="Pin window on top"
+          aria-pressed="true"
+          title="Pin on top (Ctrl+P)"
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M9.8 2.2L13.8 6.2L12.5 7.5L11.4 6.9L8.6 9.7L9.2 11.4L8.1 12.5L5.3 9.7L2.2 13.8L6.3 10.7L3.5 7.9L4.6 6.8L6.3 7.4L9.1 4.6L8.5 3.5L9.8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-refresh"
+          aria-label="Refresh usage now"
+          title="Refresh now (Ctrl+R)"
+        >
+          <svg class="refresh-glyph" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.2 8A5.2 5.2 0 1 1 11.6 4.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <path d="M11.8 1.9V4.8H8.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-settings"
+          aria-label="Open settings"
+          aria-expanded="false"
+          aria-controls="settings-view"
+          title="Settings (Ctrl+,)"
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6.6 1.6H9.4L9.8 3.2C10.3 3.4 10.8 3.6 11.2 4L12.8 3.5L14.2 5.9L13 7.1C13.1 7.4 13.1 7.7 13.1 8C13.1 8.3 13.1 8.6 13 8.9L14.2 10.1L12.8 12.5L11.2 12C10.8 12.4 10.3 12.6 9.8 12.8L9.4 14.4H6.6L6.2 12.8C5.7 12.6 5.2 12.4 4.8 12L3.2 12.5L1.8 10.1L3 8.9C2.9 8.6 2.9 8.3 2.9 8C2.9 7.7 2.9 7.4 3 7.1L1.8 5.9L3.2 3.5L4.8 4C5.2 3.6 5.7 3.4 6.2 3.2L6.6 1.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+            <circle cx="8" cy="8" r="2.1" stroke="currentColor" stroke-width="1.25"/>
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-hide"
+          aria-label="Hide to system tray"
+          title="Hide to tray"
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 8.5H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content" id="main-view">
+      <div class="state-box" id="loading-state">
+        <p class="state-title">Checking local AI sessions...</p>
+        <p class="state-sub">Scanning Antigravity, Claude, Codex, Copilot, Cursor, and ACP harnesses.</p>
+      </div>
+      <div class="provider-list" id="provider-list" hidden></div>
+      <div class="state-box" id="empty-state" hidden>
+        <p class="state-title">No active AI providers detected</p>
+        <p class="state-sub">Sign in to Antigravity, Claude Code, Codex, Copilot, or Cursor on this PC, or run ACP Discovery in Settings.</p>
+        <div class="state-actions">
+          <button type="button" class="btn-small" id="btn-empty-discover">Discover Agents</button>
+          <button type="button" class="btn-small btn-secondary" id="btn-empty-settings">Settings</button>
+        </div>
+      </div>
+    </main>
+
+    <div class="claim-overlay" id="claim-overlay" role="dialog" aria-modal="true" aria-labelledby="claim-overlay-title" hidden>
+      <div class="claim-sheet" id="claim-sheet"></div>
+    </div>
+
+    <div class="overflow-bar" id="overflow-bar" hidden>
+      <button type="button" class="overflow-btn" id="btn-scroll-more" aria-label="Scroll down to view more providers">
+        <span id="overflow-text">More below</span>
+      </button>
+      <button type="button" class="overflow-fit" id="btn-fit-height" title="Expand window to fit all providers within screen bounds">Fit</button>
+    </div>
+
+    <section class="settings-panel" id="settings-view" aria-label="Settings" hidden>
+      <div class="settings-header">
+        <div class="settings-title-wrap">
+          <h2 class="settings-title">Settings</h2>
+          <span class="autosave-note" id="autosave-note" aria-live="polite"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings" title="Back (Esc)">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="settings-body">
+        <div class="setting-row">
+          <span class="setting-label">Scale</span>
+          <div class="seg-group" role="group" aria-label="Percentage scale">
+            <button type="button" class="seg-btn" data-setting="displayMode" data-value="remaining">% Left</button>
+            <button type="button" class="seg-btn" data-setting="displayMode" data-value="used">% Used</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <span class="setting-label">Theme</span>
+          <div class="seg-group" role="group" aria-label="Color theme">
+            <button type="button" class="seg-btn" data-setting="theme" data-value="dark">Dark</button>
+            <button type="button" class="seg-btn" data-setting="theme" data-value="light">Light</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <span class="setting-label">Density</span>
+          <div class="seg-group" role="group" aria-label="Layout density">
+            <button type="button" class="seg-btn" data-setting="compact" data-value="false">Standard</button>
+            <button type="button" class="seg-btn" data-setting="compact" data-value="true">Compact</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <span class="setting-label">Auto-fit window</span>
+          <div class="seg-group" role="group" aria-label="Auto-fit window height">
+            <button type="button" class="seg-btn" data-setting="autoFit" data-value="true">On</button>
+            <button type="button" class="seg-btn" data-setting="autoFit" data-value="false">Off</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <span class="setting-label">Provider tints</span>
+          <div class="seg-group" role="group" aria-label="Provider card tints">
+            <button type="button" class="seg-btn" data-setting="providerTints" data-value="true">On</button>
+            <button type="button" class="seg-btn" data-setting="providerTints" data-value="false">Off</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <label class="setting-label" for="input-opacity">Opacity <span class="tabular" id="opacity-val">96%</span></label>
+          <input type="range" id="input-opacity" min="70" max="100" step="2" value="96" class="range-input" />
+        </div>
+
+        <div class="setting-row">
+          <label class="setting-label" for="select-poll">Refresh every</label>
+          <select id="select-poll" class="select-input">
+            <option value="30">30 sec</option>
+            <option value="45">45 sec</option>
+            <option value="60">1 min</option>
+            <option value="120">2 min</option>
+            <option value="300">5 min</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <span class="setting-label">Snap to corner</span>
+          <div class="corner-grid" role="group" aria-label="Snap window to corner">
+            <button type="button" class="corner-btn" data-corner="top-left" title="Snap top-left">TL</button>
+            <button type="button" class="corner-btn" data-corner="top-right" title="Snap top-right">TR</button>
+            <button type="button" class="corner-btn" data-corner="bottom-left" title="Snap bottom-left">BL</button>
+            <button type="button" class="corner-btn" data-corner="bottom-right" title="Snap bottom-right">BR</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <label class="setting-label" for="check-login">Start with Windows</label>
+          <input type="checkbox" id="check-login" class="toggle-check" />
+        </div>
+
+        <div class="settings-divider"></div>
+        <div class="settings-subhead-row">
+          <h3 class="settings-subhead">Providers &amp; Tints</h3>
+          <button type="button" class="btn-link btn-link-sm" id="btn-reset-tints">Reset colors</button>
+        </div>
+        <div class="provider-toggles" id="provider-toggles"></div>
+
+        <div class="settings-divider"></div>
+        <div class="settings-subhead-row">
+          <h3 class="settings-subhead">ACP Registry</h3>
+          <button type="button" class="btn-discover" id="btn-acp-discover">Discover</button>
+        </div>
+        <p class="acp-summary" id="acp-summary">Scan for installed CLIs, harnesses, and models.</p>
+        <div class="acp-list" id="acp-list"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
