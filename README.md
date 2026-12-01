@@ -60,7 +60,7 @@ Drag any edge or corner to fit your workflow — a slim vertical widget tucked b
 ### Perfect Rate & Workload Pacing
 Every timed usage bar includes subtle **equal-part divisions** and a live **Perfect Rate pace marker** so you can read your workload at a glance without doing mental math:
 - **Equal window divisions**: Weekly bars divide cleanly into **7 parts** (1 day per segment), 5-hour windows into **5 parts** (1 hour per segment), 3-hour windows into **3 parts**, and Monthly limits into **4 parts**.
-- **Perfect consumption rate marker**: A crisp vertical line glides across each bar to mark where your usage should be if consumed evenly across the window — neutral when on pace or ahead of budget, warm amber when burning faster than sustainable.
+- **Perfect consumption rate marker**: A subtle monochrome vertical line glides across each bar to mark where your usage should be if consumed evenly across the window, paired with whisper-light division ticks so the bar colors stay clean.
 - **Burn-rate & depletion estimates**: Timed bars calculate pace multiplier, projected remaining quota at reset, and early-exhaustion ETA; bars without a time limit or with custom limits track live local consumption samples to estimate when the quota will run out.
 - Toggle **Perfect rate** (`On` / `Off`) anytime in Settings.
 

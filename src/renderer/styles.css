@@ -16,8 +16,9 @@
   --crit: #ef4444;
   --neutral: #64748b;
   --focus-ring: #60a5fa;
-  --meter-tick: rgba(14, 16, 20, 0.72);
-  --pace-line: rgba(241, 245, 249, 0.92);
+  --meter-tick: rgba(17, 19, 22, 0.34);
+  --pace-line: rgba(226, 232, 240, 0.64);
+  --pace-halo: rgba(17, 19, 22, 0.28);
 }
 
 [data-theme="light"] {
@@ -37,8 +38,9 @@
   --crit: #b91c1c;
   --neutral: #64748b;
   --focus-ring: #2563eb;
-  --meter-tick: rgba(255, 255, 255, 0.85);
-  --pace-line: rgba(20, 23, 28, 0.82);
+  --meter-tick: rgba(255, 255, 255, 0.56);
+  --pace-line: rgba(30, 41, 59, 0.52);
+  --pace-halo: rgba(255, 255, 255, 0.42);
 }
 
 *,
@@ -599,7 +601,7 @@ summary:focus-visible {
   z-index: 2;
 }
 
-/* Perfect Rate consumption pace needle */
+/* Perfect Rate consumption pace needle (muted monochrome) */
 .meter-pace {
   position: absolute;
   top: -2px;
@@ -607,20 +609,15 @@ summary:focus-visible {
   width: 1.5px;
   border-radius: 1px;
   background: var(--pace-line);
-  box-shadow: 0 0 0 0.75px var(--surface);
+  box-shadow: 0 0 0 0.5px var(--pace-halo);
   transform: translateX(-0.75px);
   pointer-events: none;
   z-index: 3;
   transition: left 220ms ease;
 }
 
-.meter-pace.is-fast {
-  background: var(--warn);
-}
-
 .meter-pace.is-exhausted {
-  background: var(--text-dim);
-  opacity: 0.75;
+  opacity: 0.45;
 }
 
 .bucket-detail {
@@ -631,9 +628,12 @@ summary:focus-visible {
   text-overflow: ellipsis;
 }
 
-.bucket-detail.is-gated,
-.bucket-detail.is-fast {
+.bucket-detail.is-gated {
   color: var(--warn);
+}
+
+.bucket-detail.is-fast {
+  color: var(--text-muted);
 }
 
 /* Narrow width adaptations (prevent titlebar & row text clipping) */
