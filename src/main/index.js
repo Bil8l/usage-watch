@@ -2,17 +2,38 @@ const path = require('path');
 const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, shell } = require('electron');
 const { loadConfig, updateConfig } = require('../core/config');
 const { QuotaEngine } = require('../core/engine');
+const { AppUpdater } = require('../core/updater');
 const { createTrayIconPng } = require('./tray-icon');
 
 let mainWindow = null;
 let tray = null;
 let pollTimer = null;
+let activityTimer = null;
+let activityInFlight = false;
+let postWorkRefreshTimer = null;
+let updateStartupTimer = null;
+let updateIntervalTimer = null;
 let saveBoundsTimer = null;
 let programmaticResizeUntil = 0;
 let isQuitting = false;
 let latestSnapshot = null;
+let latestActivity = {};
+let lastActivityJson = '';
+
+const ACTIVITY_POLL_MS = 1000;
+const UPDATE_STARTUP_DELAY_MS = 4000;
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 const engine = new QuotaEngine();
+const updater = new AppUpdater({
+  isPackaged: app.isPackaged,
+  onStateChange: (st) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('updater:state', st);
+    }
+    rebuildTrayMenu();
+  }
+});
 
 const DEFAULT_WIDTH = 286;
 const DEFAULT_HEIGHT = 496;
@@ -144,6 +165,33 @@ function rebuildTrayMenu() {
       label: 'Discover Agents (ACP)',
       click: () => runAcpDiscovery(true)
     },
+    (() => {
+      const u = updater.getState();
+      if (u.status === 'available' && u.latestVersion) {
+        return {
+          label: `Update to v${u.latestVersion}…`,
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.show();
+              mainWindow.focus();
+            }
+            if (u.canAutoUpdate) {
+              updater.downloadAndApply(() => {
+                isQuitting = true;
+                app.quit();
+              });
+            } else if (u.releaseUrl) {
+              shell.openExternal(u.releaseUrl);
+            }
+          }
+        };
+      }
+      return {
+        label: u.status === 'checking' ? 'Checking for Updates…' : 'Check for Updates',
+        enabled: u.status !== 'checking' && u.status !== 'downloading' && u.status !== 'applying',
+        click: () => updater.checkForUpdates()
+      };
+    })(),
     { type: 'separator' },
     {
       label: 'Quit Usage Watch',
@@ -239,6 +287,28 @@ function scheduleSaveBounds() {
   }, 350);
 }
 
+function scheduleUpdateChecks() {
+  if (updateStartupTimer) {
+    clearTimeout(updateStartupTimer);
+    updateStartupTimer = null;
+  }
+  if (updateIntervalTimer) {
+    clearInterval(updateIntervalTimer);
+    updateIntervalTimer = null;
+  }
+  const cfg = loadConfig();
+  if (cfg.ui.autoCheckUpdates === false) return;
+
+  updateStartupTimer = setTimeout(() => {
+    updateStartupTimer = null;
+    updater.checkForUpdates();
+  }, UPDATE_STARTUP_DELAY_MS);
+
+  updateIntervalTimer = setInterval(() => {
+    updater.checkForUpdates();
+  }, UPDATE_INTERVAL_MS);
+}
+
 function scheduleNextPoll() {
   if (pollTimer) clearInterval(pollTimer);
   const cfg = loadConfig();
@@ -248,6 +318,64 @@ function scheduleNextPoll() {
   }, ms);
 }
 
+function stopActivityPolling() {
+  if (activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
+}
+
+function startActivityPolling() {
+  stopActivityPolling();
+  runActivityPoll();
+  activityTimer = setInterval(() => {
+    runActivityPoll();
+  }, ACTIVITY_POLL_MS);
+}
+
+async function runActivityPoll() {
+  if (activityInFlight || isQuitting) return latestActivity;
+  activityInFlight = true;
+  try {
+    const providerIds = Array.isArray(latestSnapshot?.providers) && latestSnapshot.providers.length > 0
+      ? latestSnapshot.providers.map((p) => p.id)
+      : null;
+    const prev = latestActivity;
+    const next = await engine.pollActivity(providerIds);
+
+    let finishedWork = false;
+    for (const [id, prevState] of Object.entries(prev || {})) {
+      if (prevState && prevState.working && !(next[id] && next[id].working)) {
+        finishedWork = true;
+        break;
+      }
+    }
+
+    latestActivity = next;
+    const serialized = JSON.stringify(next);
+    if (serialized !== lastActivityJson) {
+      lastActivityJson = serialized;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('activity:update', next);
+      }
+    }
+
+    if (finishedWork) {
+      if (postWorkRefreshTimer) clearTimeout(postWorkRefreshTimer);
+      postWorkRefreshTimer = setTimeout(() => {
+        postWorkRefreshTimer = null;
+        runPoll({ force: false });
+      }, 1200);
+    }
+
+    return next;
+  } catch {
+    return latestActivity;
+  } finally {
+    activityInFlight = false;
+  }
+}
+
 async function runPoll(opts = {}) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('quota:loading', true);
@@ -255,6 +383,16 @@ async function runPoll(opts = {}) {
   try {
     const snap = await engine.poll(opts);
     latestSnapshot = snap;
+    if (snap && snap.activity) {
+      latestActivity = snap.activity;
+      const serialized = JSON.stringify(snap.activity);
+      if (serialized !== lastActivityJson) {
+        lastActivityJson = serialized;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('activity:update', snap.activity);
+        }
+      }
+    }
     updateTrayAppearance(snap);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('quota:update', snap);
@@ -305,7 +443,13 @@ function createWindow() {
     mainWindow.setAlwaysOnTop(Boolean(cfg.ui.pinned), 'floating');
     mainWindow.show();
     rebuildTrayMenu();
+    startActivityPolling();
   });
+
+  mainWindow.on('show', () => startActivityPolling());
+  mainWindow.on('restore', () => startActivityPolling());
+  mainWindow.on('hide', () => stopActivityPolling());
+  mainWindow.on('minimize', () => stopActivityPolling());
 
   mainWindow.on('move', scheduleSaveBounds);
   mainWindow.on('resize', scheduleSaveBounds);
@@ -372,7 +516,28 @@ function registerIpc() {
         await runPoll({ force: false });
       }).catch(() => {});
     }
-    return { config: cfg, snapshot: latestSnapshot, acpDiscovery };
+    return {
+      config: cfg,
+      snapshot: latestSnapshot,
+      acpDiscovery,
+      activity: latestActivity,
+      updater: updater.getState()
+    };
+  });
+
+  ipcMain.handle('updater:check', async () => {
+    return updater.checkForUpdates();
+  });
+
+  ipcMain.handle('updater:apply', async () => {
+    return updater.downloadAndApply(() => {
+      isQuitting = true;
+      app.quit();
+    });
+  });
+
+  ipcMain.handle('updater:cancel', () => {
+    return updater.cancelDownload();
   });
 
   ipcMain.handle('quota:refresh', async (_e, opts) => {
@@ -419,6 +584,9 @@ function registerIpc() {
     }
     if (prev.ui.pollSeconds !== next.ui.pollSeconds) {
       scheduleNextPoll();
+    }
+    if (prev.ui.autoCheckUpdates !== next.ui.autoCheckUpdates) {
+      scheduleUpdateChecks();
     }
     let needsPoll = false;
     if (patch.providers) {
@@ -475,6 +643,7 @@ if (!gotLock) {
     createWindow();
     runPoll({ force: false });
     scheduleNextPoll();
+    scheduleUpdateChecks();
 
     const ensureOnScreen = () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -492,6 +661,13 @@ if (!gotLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     if (pollTimer) clearInterval(pollTimer);
+    stopActivityPolling();
+    if (postWorkRefreshTimer) clearTimeout(postWorkRefreshTimer);
+    if (updateStartupTimer) clearTimeout(updateStartupTimer);
+    if (updateIntervalTimer) clearInterval(updateIntervalTimer);
+    if (updater.getState().status === 'downloading') {
+      updater.cancelDownload();
+    }
   });
 
   app.on('window-all-closed', (e) => {

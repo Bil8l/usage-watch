@@ -16,10 +16,12 @@ const { formatResetCountdown } = require('./utils');
   console.log(`Usage Watch probe (${snap.durationMs}ms) — ${snap.providers.length} provider(s) detected:\n`);
   for (const p of snap.providers) {
     const tag = p.status === 'live' ? 'LIVE' : `${p.status.toUpperCase()}${p.statusDetail ? ` (${p.statusDetail})` : ''}`;
+    const act = snap.activity?.[p.id];
+    const workTag = act && act.working ? `  ● WORKING${act.detail ? ` (${act.detail})` : ''}` : '';
     const ticket = p.resetCredits && p.resetCredits.available > 0
       ? `  [Reset ticket x${p.resetCredits.available}${p.resetCredits.applicable > 0 ? ', ready' : ''}]`
       : '';
-    console.log(`[${p.name}] ${p.plan}  <${tag}>${ticket}`);
+    console.log(`[${p.name}] ${p.plan}  <${tag}>${workTag}${ticket}`);
     for (const s of p.sections) {
       if (s.label) console.log(`  ${s.label}`);
       for (const b of s.buckets) {

@@ -20,6 +20,9 @@ const TINT_SWATCHES = [
 let state = {
   config: null,
   snapshot: null,
+  activity: {},
+  updater: null,
+  dismissedUpdateVersion: null,
   acpDiscovery: null,
   settingsOpen: false,
   openTintPicker: null,
@@ -63,6 +66,16 @@ const els = {
   checkLogin: document.getElementById('check-login'),
   providerToggles: document.getElementById('provider-toggles'),
   btnResetTints: document.getElementById('btn-reset-tints'),
+  updateBanner: document.getElementById('update-banner'),
+  updateBannerText: document.getElementById('update-banner-text'),
+  btnUpdateAction: document.getElementById('btn-update-action'),
+  btnUpdateDismiss: document.getElementById('btn-update-dismiss'),
+  updateProgress: document.getElementById('update-progress'),
+  updateProgressFill: document.getElementById('update-progress-fill'),
+  appVersion: document.getElementById('app-version'),
+  btnCheckUpdates: document.getElementById('btn-check-updates'),
+  updaterSettingsMsg: document.getElementById('updater-settings-msg'),
+  btnSettingsUpdate: document.getElementById('btn-settings-update'),
   btnAcpDiscover: document.getElementById('btn-acp-discover'),
   acpSummary: document.getElementById('acp-summary'),
   acpList: document.getElementById('acp-list')
@@ -496,9 +509,13 @@ function renderProviders() {
   const now = Date.now();
   for (const prov of providers) {
     const card = document.createElement('article');
+    card.dataset.providerId = prov.id;
+    card.dataset.providerName = prov.name;
     const provTint = getProviderTint(prov.id);
     const hasTint = Boolean(provTint);
-    card.className = `provider-card${(prov.sections && prov.sections.length > 1) ? ' has-multi-card' : ''}${hasTint ? ' has-tint' : ''}`;
+    const provAct = state.activity?.[prov.id];
+    const isWorking = Boolean(provAct && provAct.working);
+    card.className = `provider-card${(prov.sections && prov.sections.length > 1) ? ' has-multi-card' : ''}${hasTint ? ' has-tint' : ''}${isWorking ? ' is-working' : ''}`;
     if (hasTint) {
       card.style.setProperty('--prov-tint', provTint);
     }
@@ -573,9 +590,19 @@ function renderProviders() {
       headRight.appendChild(status);
     }
 
-    if (headRight.childNodes.length > 0) {
-      head.appendChild(headRight);
-    }
+    const workingDot = document.createElement('span');
+    workingDot.className = 'working-dot';
+    workingDot.setAttribute('role', 'status');
+    const workTip = isWorking
+      ? (provAct.detail ? `${prov.name} is working · ${provAct.detail}` : `${prov.name} is working`)
+      : '';
+    workingDot.title = workTip;
+    workingDot.setAttribute('aria-label', workTip);
+    workingDot.hidden = !isWorking;
+    headRight.appendChild(workingDot);
+
+    headRight.hidden = !Array.from(headRight.children).some((el) => !el.hidden);
+    head.appendChild(headRight);
 
     card.appendChild(head);
 
@@ -742,6 +769,172 @@ function renderProviders() {
   updateSyncTimestamp();
   renderClaimOverlay();
   updateSpaceAwareLayout();
+}
+
+function formatBytesMb(bytes) {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderUpdaterUi() {
+  const u = state.updater;
+  if (!u) return;
+
+  if (els.appVersion && u.currentVersion) {
+    els.appVersion.textContent = `v${u.currentVersion}`;
+  }
+
+  const busy = u.status === 'checking' || u.status === 'downloading' || u.status === 'verifying' || u.status === 'applying';
+  if (els.btnCheckUpdates) {
+    els.btnCheckUpdates.disabled = busy;
+    els.btnCheckUpdates.textContent = u.status === 'checking' ? 'Checking...' : 'Check';
+  }
+
+  // Settings panel status & button
+  if (els.updaterSettingsMsg && els.btnSettingsUpdate) {
+    els.updaterSettingsMsg.classList.remove('is-error', 'is-ok');
+    els.btnSettingsUpdate.hidden = true;
+    els.btnSettingsUpdate.disabled = false;
+
+    if (u.status === 'checking') {
+      els.updaterSettingsMsg.textContent = 'Checking GitHub Releases...';
+    } else if (u.status === 'up-to-date') {
+      els.updaterSettingsMsg.textContent = `Up to date (v${u.currentVersion})`;
+      els.updaterSettingsMsg.classList.add('is-ok');
+    } else if (u.status === 'available') {
+      els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
+      els.updaterSettingsMsg.title = u.releaseNotes || '';
+      els.btnSettingsUpdate.hidden = false;
+      els.btnSettingsUpdate.textContent = u.canAutoUpdate ? 'Update' : 'GitHub';
+    } else if (u.status === 'downloading') {
+      const pct = u.progress?.percent || 0;
+      const sz = u.progress?.totalBytes ? ` (${formatBytesMb(u.progress.receivedBytes)} / ${formatBytesMb(u.progress.totalBytes)})` : '';
+      els.updaterSettingsMsg.textContent = `Downloading v${u.latestVersion}... ${pct}%${sz}`;
+      els.btnSettingsUpdate.hidden = false;
+      els.btnSettingsUpdate.textContent = 'Cancel';
+    } else if (u.status === 'verifying') {
+      els.updaterSettingsMsg.textContent = `Verifying v${u.latestVersion}...`;
+    } else if (u.status === 'applying') {
+      els.updaterSettingsMsg.textContent = `Installing v${u.latestVersion} & restarting...`;
+    } else if (u.status === 'error') {
+      els.updaterSettingsMsg.textContent = u.error || 'Update check failed.';
+      els.updaterSettingsMsg.classList.add('is-error');
+      if (u.latestVersion) {
+        els.btnSettingsUpdate.hidden = false;
+        els.btnSettingsUpdate.textContent = 'Retry';
+      }
+    } else {
+      els.updaterSettingsMsg.textContent = 'Checks GitHub Releases for 1-click updates.';
+    }
+  }
+
+  // Inline HUD update banner (shown on main view when actionable/in-progress)
+  if (!els.updateBanner) return;
+  const dismissed = Boolean(u.latestVersion && state.dismissedUpdateVersion === u.latestVersion && u.status === 'available');
+  const showBanner = !state.settingsOpen && !dismissed && (
+    u.status === 'available' ||
+    u.status === 'downloading' ||
+    u.status === 'verifying' ||
+    u.status === 'applying' ||
+    (u.status === 'error' && Boolean(u.latestVersion) && state.dismissedUpdateVersion !== '__error__')
+  );
+
+  const wasHidden = els.updateBanner.hidden;
+  els.updateBanner.hidden = !showBanner;
+  els.updateBanner.classList.toggle('is-error', u.status === 'error');
+
+  if (showBanner) {
+    els.updateProgress.hidden = true;
+    els.btnUpdateAction.hidden = false;
+    els.btnUpdateAction.disabled = false;
+    els.btnUpdateDismiss.hidden = false;
+
+    if (u.status === 'available') {
+      els.updateBannerText.textContent = `v${u.latestVersion} available`;
+      els.updateBannerText.title = u.releaseNotes
+        ? `${u.releaseName || `v${u.latestVersion}`}\n${u.releaseNotes}`
+        : `Update to v${u.latestVersion}`;
+      els.btnUpdateAction.textContent = u.canAutoUpdate ? 'Update' : 'GitHub';
+      els.btnUpdateAction.title = u.canAutoUpdate
+        ? 'Download, swap in place, and restart automatically'
+        : 'Open GitHub release page';
+    } else if (u.status === 'downloading') {
+      const pct = u.progress?.percent || 0;
+      els.updateBannerText.textContent = `Updating to v${u.latestVersion}... ${pct}%`;
+      els.updateBannerText.title = u.progress?.totalBytes
+        ? `${formatBytesMb(u.progress.receivedBytes)} of ${formatBytesMb(u.progress.totalBytes)}`
+        : '';
+      els.updateProgress.hidden = false;
+      els.updateProgressFill.style.width = `${pct}%`;
+      els.btnUpdateAction.textContent = 'Cancel';
+      els.btnUpdateDismiss.hidden = true;
+    } else if (u.status === 'verifying') {
+      els.updateBannerText.textContent = `Verifying v${u.latestVersion}...`;
+      els.updateProgress.hidden = false;
+      els.updateProgressFill.style.width = '100%';
+      els.btnUpdateAction.hidden = true;
+      els.btnUpdateDismiss.hidden = true;
+    } else if (u.status === 'applying') {
+      els.updateBannerText.textContent = `Restarting to v${u.latestVersion}...`;
+      els.updateProgress.hidden = false;
+      els.updateProgressFill.style.width = '100%';
+      els.btnUpdateAction.hidden = true;
+      els.btnUpdateDismiss.hidden = true;
+    } else if (u.status === 'error') {
+      els.updateBannerText.textContent = u.error || 'Update failed';
+      els.updateBannerText.title = u.error || '';
+      els.btnUpdateAction.textContent = 'Retry';
+    }
+  }
+
+  if (wasHidden !== els.updateBanner.hidden) {
+    updateSpaceAwareLayout();
+    scheduleAutoFit();
+  }
+}
+
+async function handlePrimaryUpdateAction() {
+  const u = state.updater;
+  if (!u) return;
+  if (u.status === 'downloading') {
+    state.updater = await window.usageWatch.cancelUpdate();
+    renderUpdaterUi();
+    return;
+  }
+  if (u.status === 'available' || u.status === 'error') {
+    if (u.canAutoUpdate) {
+      await window.usageWatch.applyUpdate();
+    } else if (u.releaseUrl) {
+      await window.usageWatch.openExternal(u.releaseUrl);
+    }
+  }
+}
+
+function applyActivityToDom() {
+  const activity = state.activity || {};
+  els.providerList.querySelectorAll('.provider-card[data-provider-id]').forEach((card) => {
+    const pid = card.dataset.providerId;
+    const name = card.dataset.providerName || pid;
+    const act = activity[pid];
+    const isWorking = Boolean(act && act.working);
+    card.classList.toggle('is-working', isWorking);
+
+    const dot = card.querySelector('.working-dot');
+    if (dot) {
+      dot.hidden = !isWorking;
+      const tip = isWorking
+        ? (act.detail ? `${name} is working · ${act.detail}` : `${name} is working`)
+        : '';
+      dot.title = tip;
+      dot.setAttribute('aria-label', tip);
+    }
+
+    const headRight = card.querySelector('.provider-head-right');
+    if (headRight) {
+      headRight.hidden = !Array.from(headRight.children).some((el) => !el.hidden);
+    }
+  });
 }
 
 function closeClaimOverlay() {
@@ -959,8 +1152,9 @@ function measureDesiredWindowHeight() {
   els.providerList.style.zoom = '';
   els.overflowBar.hidden = true;
   const topH = document.querySelector('.topbar').offsetHeight;
+  const bannerH = (els.updateBanner && !els.updateBanner.hidden) ? els.updateBanner.offsetHeight : 0;
   const padH = parseFloat(getComputedStyle(els.mainView).paddingTop || '8') * 2;
-  const desired = topH + els.providerList.scrollHeight + padH + 4;
+  const desired = topH + bannerH + els.providerList.scrollHeight + padH + 4;
   if (prevFit) els.shell.dataset.fit = prevFit;
   els.providerList.style.zoom = prevZoom;
   return desired;
@@ -1001,6 +1195,7 @@ function setSettingsOpen(open) {
   els.mainView.hidden = state.settingsOpen;
   els.btnSettings.classList.toggle('is-active', state.settingsOpen);
   els.btnSettings.setAttribute('aria-expanded', String(state.settingsOpen));
+  renderUpdaterUi();
   updateSpaceAwareLayout();
   if (!state.settingsOpen) scheduleAutoFit();
 }
@@ -1039,6 +1234,34 @@ function wireEvents() {
   els.btnAcpDiscover.addEventListener('click', () => {
     runDiscover();
   });
+
+  if (els.btnCheckUpdates) {
+    els.btnCheckUpdates.addEventListener('click', async () => {
+      state.dismissedUpdateVersion = null;
+      state.updater = await window.usageWatch.checkForUpdates();
+      renderUpdaterUi();
+    });
+  }
+
+  if (els.btnUpdateAction) {
+    els.btnUpdateAction.addEventListener('click', () => {
+      handlePrimaryUpdateAction();
+    });
+  }
+
+  if (els.btnSettingsUpdate) {
+    els.btnSettingsUpdate.addEventListener('click', () => {
+      handlePrimaryUpdateAction();
+    });
+  }
+
+  if (els.btnUpdateDismiss) {
+    els.btnUpdateDismiss.addEventListener('click', () => {
+      const u = state.updater;
+      state.dismissedUpdateVersion = u?.status === 'error' ? '__error__' : (u?.latestVersion || '__dismissed__');
+      renderUpdaterUi();
+    });
+  }
 
   els.btnScrollMore.addEventListener('click', () => {
     els.mainView.scrollBy({ top: Math.max(80, els.mainView.clientHeight * 0.75), behavior: 'smooth' });
@@ -1127,10 +1350,27 @@ function wireEvents() {
   window.usageWatch.onQuotaUpdate((snap) => {
     const prevCount = state.snapshot?.providers?.length || 0;
     state.snapshot = snap;
+    if (snap && snap.activity) {
+      state.activity = snap.activity;
+    }
     renderProviders();
     if ((snap?.providers?.length || 0) !== prevCount) {
       scheduleAutoFit();
     }
+  });
+
+  window.usageWatch.onActivityUpdate((activity) => {
+    state.activity = activity || {};
+    applyActivityToDom();
+  });
+
+  window.usageWatch.onUpdaterState((updaterState) => {
+    const prevVer = state.updater?.latestVersion;
+    state.updater = updaterState;
+    if (updaterState?.latestVersion && updaterState.latestVersion !== prevVer) {
+      state.dismissedUpdateVersion = null;
+    }
+    renderUpdaterUi();
   });
 
   window.usageWatch.onConfigUpdate((cfg) => {
@@ -1155,9 +1395,12 @@ async function init() {
   const initial = await window.usageWatch.getState();
   state.config = initial.config;
   state.snapshot = initial.snapshot;
+  state.activity = initial.activity || initial.snapshot?.activity || {};
+  state.updater = initial.updater || null;
   state.acpDiscovery = initial.acpDiscovery || null;
   applyConfigToDom(state.config);
   renderProviders();
+  renderUpdaterUi();
   scheduleAutoFit();
   setInterval(tickCountdowns, 1000);
 }

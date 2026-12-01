@@ -31,5 +31,18 @@ contextBridge.exposeInMainWorld('usageWatch', {
     const handler = (_e, loading) => cb(loading);
     ipcRenderer.on('quota:loading', handler);
     return () => ipcRenderer.removeListener('quota:loading', handler);
+  },
+  onActivityUpdate: (cb) => {
+    const handler = (_e, activity) => cb(activity);
+    ipcRenderer.on('activity:update', handler);
+    return () => ipcRenderer.removeListener('activity:update', handler);
+  },
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  applyUpdate: () => ipcRenderer.invoke('updater:apply'),
+  cancelUpdate: () => ipcRenderer.invoke('updater:cancel'),
+  onUpdaterState: (cb) => {
+    const handler = (_e, st) => cb(st);
+    ipcRenderer.on('updater:state', handler);
+    return () => ipcRenderer.removeListener('updater:state', handler);
   }
 });

@@ -1,0 +1,68 @@
+name: Release Usage Watch
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0). Defaults to package.json version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Windows portable and unpacked executables
+        run: npm run build:exe
+
+      - name: Stage release assets
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath "dist\win-unpacked\resources\app.asar" -Destination "dist\app.asar" -Force
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = if ("${{ github.event_name }}" -eq "push") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$pkgVer"
+          }
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist\UsageWatch.exe" "dist\app.asar" --clobber
+          } else {
+            gh release create $tag "dist\UsageWatch.exe" "dist\app.asar" `
+              --title "Usage Watch $tag" `
+              --generate-notes
+          }

@@ -73,6 +73,19 @@
       </div>
     </header>
 
+    <div class="update-banner" id="update-banner" role="status" aria-live="polite" hidden>
+      <div class="update-banner-row">
+        <span class="update-banner-text" id="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button type="button" class="btn-update-cta" id="btn-update-action">Update</button>
+          <button type="button" class="btn-update-dismiss" id="btn-update-dismiss" aria-label="Dismiss update notice" title="Dismiss">×</button>
+        </div>
+      </div>
+      <div class="update-progress" id="update-progress" hidden>
+        <div class="update-progress-fill" id="update-progress-fill"></div>
+      </div>
+    </div>
+
     <main class="content" id="main-view">
       <div class="state-box" id="loading-state">
         <p class="state-title">Checking local AI sessions...</p>
@@ -199,6 +212,23 @@
           <button type="button" class="btn-link btn-link-sm" id="btn-reset-tints">Reset colors</button>
         </div>
         <div class="provider-toggles" id="provider-toggles"></div>
+
+        <div class="settings-divider"></div>
+        <div class="settings-subhead-row">
+          <h3 class="settings-subhead">Updates <span class="version-badge tabular" id="app-version"></span></h3>
+          <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">Auto-check</span>
+          <div class="seg-group" role="group" aria-label="Automatically check GitHub releases">
+            <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="true">On</button>
+            <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="false">Off</button>
+          </div>
+        </div>
+        <div class="updater-settings-row" id="updater-settings-row">
+          <span class="acp-summary" id="updater-settings-msg">Checks GitHub Releases for 1-click updates.</span>
+          <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
+        </div>
 
         <div class="settings-divider"></div>
         <div class="settings-subhead-row">

@@ -192,6 +192,125 @@ summary:focus-visible {
   to { transform: rotate(360deg); }
 }
 
+/* Inline GitHub Update Banner */
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  flex-shrink: 0;
+}
+
+.update-banner.is-error {
+  border-bottom-color: color-mix(in srgb, var(--crit) 40%, var(--border));
+  background: color-mix(in srgb, var(--crit) 10%, var(--surface));
+}
+
+.update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.update-banner-text {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-banner.is-error .update-banner-text {
+  color: var(--crit);
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-update-cta {
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.btn-update-cta:hover {
+  filter: brightness(1.08);
+}
+
+.btn-update-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.btn-update-dismiss:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.update-progress {
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 140ms ease;
+}
+
+.version-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-dim);
+  margin-left: 4px;
+}
+
+.updater-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.updater-settings-row .acp-summary.is-ok {
+  color: var(--ok);
+}
+
+.updater-settings-row .acp-summary.is-error {
+  color: var(--crit);
+}
+
 /* Main scrollable content */
 .content,
 .settings-panel {
@@ -321,6 +440,41 @@ summary:focus-visible {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+}
+
+.working-dot {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 1px;
+  border-radius: 999px;
+  background: var(--ok);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 68%, transparent);
+  flex-shrink: 0;
+}
+
+.working-dot::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 999px;
+  border: 1.5px solid var(--ok);
+  opacity: 0;
+  animation: working-pulse 1.6s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+  pointer-events: none;
+}
+
+@keyframes working-pulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.75;
+  }
+  70%,
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
 }
 
 .reset-ticket {
@@ -685,6 +839,12 @@ summary:focus-visible {
 .shell.is-compact .provider-plan,
 .shell[data-fit="micro"] .provider-plan {
   font-size: 10px;
+}
+
+.shell.is-compact .working-dot,
+.shell[data-fit="micro"] .working-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .shell.is-compact .provider-sections,
@@ -1210,11 +1370,13 @@ summary:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   .meter-fill,
+  .update-progress-fill,
   .icon-btn,
   .autosave-note {
     transition: none;
   }
-  .icon-btn.is-loading .refresh-glyph {
+  .icon-btn.is-loading .refresh-glyph,
+  .working-dot::after {
     animation: none;
   }
 }

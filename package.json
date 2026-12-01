@@ -15,7 +15,8 @@
     "test": "node --test test/*.test.js",
     "probe": "node src/core/cli.js",
     "build:icon": "node scripts/make-icon.js",
-    "build:exe": "node scripts/make-icon.js && electron-builder --win portable dir"
+    "build:exe": "node scripts/make-icon.js && electron-builder --win portable dir",
+    "release": "node scripts/release.js"
   },
   "build": {
     "appId": "com.private.usage-watch",

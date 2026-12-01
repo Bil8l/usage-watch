@@ -18,6 +18,7 @@ const { AcpRegistry } = require('./acp_registry');
 const { IconCache } = require('./icon_cache');
 const { ResetCreditCoordinator } = require('./reset_coordinator');
 const { RateTracker } = require('./rate_tracker');
+const { ActivityTracker } = require('./activity_tracker');
 
 const TRANSIENT_GRACE_MS = 5 * 60 * 1000;
 
@@ -28,8 +29,22 @@ class QuotaEngine {
     this.acp = new AcpRegistry({ iconCache: this.iconCache });
     this.resetCoordinator = new ResetCreditCoordinator();
     this.rateTracker = new RateTracker(opts.rateTrackerOpts);
+    this.activityTracker = new ActivityTracker(opts.activityTrackerOpts);
     this.lastGood = new Map();
     this.inFlight = null;
+  }
+
+  async pollActivity(providerIds = null, now = Date.now()) {
+    let ids = providerIds;
+    if (!Array.isArray(ids) || ids.length === 0) {
+      const cfg = this.getConfig();
+      ids = this.buildTasks(cfg).map((t) => t.id);
+      const enabledAcp = cfg.acp?.enabledAgents || {};
+      for (const [acpId, enabled] of Object.entries(enabledAcp)) {
+        if (enabled === true) ids.push(`acp:${acpId}`);
+      }
+    }
+    return this.activityTracker.poll(ids, now);
   }
 
   getConfig() {
@@ -132,10 +147,16 @@ class QuotaEngine {
       // Compute Perfect Rate pacing markers, divisions, and burn-rate depletion estimates
       this.rateTracker.annotateProviders(providers, now);
 
+      const activity = await this.activityTracker.poll(
+        providers.map((p) => p.id),
+        now
+      );
+
       return {
         updatedAt: now,
         durationMs: now - startedAt,
-        providers
+        providers,
+        activity
       };
     };
 

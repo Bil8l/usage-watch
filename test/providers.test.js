@@ -16,6 +16,25 @@ const { summarizeCapabilities } = require('../src/core/acp_probe');
 const { formatDurationMs, formatWindowLabel, recordBackoff, readBackoff, clearBackoff } = require('../src/core/utils');
 const { loadConfig, updateConfig } = require('../src/core/config');
 const { RateTracker, computePerfectRate, computeDivisions } = require('../src/core/rate_tracker');
+const {
+  ActivityTracker,
+  classifyAntigravityConversations,
+  classifyClaudeTail,
+  classifyCodexTail,
+  classifyOpenCodeMessage,
+  classifyCopilotTurn,
+  classifyCopilotEventsTail
+} = require('../src/core/activity_tracker');
+const {
+  AppUpdater,
+  parseRepoSlug,
+  compareSemver,
+  isAllowedDownloadUrl,
+  extractSha256Digest,
+  selectReleaseAsset,
+  buildWindowsSwapScript,
+  detectRuntimeEnvironment
+} = require('../src/core/updater');
 
 test('Antigravity preserves 0.1% precision and flags 5h window gated by exhausted weekly quota', () => {
   const prov = new AntigravityProvider();
@@ -330,4 +349,225 @@ test('Perfect Rate estimates depletion for untimed/custom bars from observed his
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('ActivityTracker classifies Antigravity, Claude, Codex, OpenCode, and Copilot working vs idle states', () => {
+  const now = Date.parse('2026-12-01T18:30:00Z');
+
+  // Antigravity ConversationService runState
+  assert.equal(classifyAntigravityConversations([
+    { id: '1', state: { runState: 'RUN_STATE_IDLE' } }
+  ]).working, false);
+  const agBusy = classifyAntigravityConversations([
+    { id: '1', state: { runState: 'RUN_STATE_RUNNING' } },
+    { id: '2', state: { runState: 'RUN_STATE_RUNNING' } },
+    { id: '3', state: { runState: 'RUN_STATE_IDLE' } }
+  ]);
+  assert.equal(agBusy.working, true);
+  assert.equal(agBusy.activeCount, 2);
+
+  // Claude JSONL tail: active tool_use vs finished turn_duration/end_turn vs stale file
+  assert.equal(classifyClaudeTail([
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use' }] } })
+  ], now - 2000, now).working, true);
+
+  assert.equal(classifyClaudeTail([
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text' }] } }),
+    JSON.stringify({ type: 'attachment' }),
+    JSON.stringify({ type: 'system', subtype: 'stop_hook_summary' }),
+    JSON.stringify({ type: 'cost-state' })
+  ], now - 1000, now).working, false);
+
+  assert.equal(classifyClaudeTail([
+    JSON.stringify({ type: 'progress' })
+  ], now - 180_000, now).working, false); // stale without live PID
+
+  assert.equal(classifyClaudeTail([
+    JSON.stringify({ type: 'progress' })
+  ], now - 180_000, now, { hasLiveSessionPid: true }).working, true); // allowed while PID alive
+
+  // Codex rollout JSONL tail: task_started/function_call vs task_complete
+  assert.equal(classifyCodexTail([
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call' } })
+  ], now - 1500, now).working, true);
+
+  assert.equal(classifyCodexTail([
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant' } }),
+    JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } })
+  ], now - 500, now).working, false);
+
+  // OpenCode message JSON: streaming (no completed) vs completed
+  assert.equal(classifyOpenCodeMessage(
+    { role: 'assistant', time: { created: now - 3000 } },
+    now - 1000,
+    now
+  ).working, true);
+  assert.equal(classifyOpenCodeMessage(
+    { role: 'assistant', time: { created: now - 3000, completed: now - 500 } },
+    now - 500,
+    now
+  ).working, false);
+
+  // Copilot turns & events
+  assert.equal(classifyCopilotTurn({
+    user_message: 'fix bug',
+    assistant_response: null,
+    timestamp: new Date(now - 2000).toISOString()
+  }, now).working, true);
+  assert.equal(classifyCopilotTurn({
+    user_message: 'fix bug',
+    assistant_response: 'done',
+    timestamp: new Date(now - 2000).toISOString()
+  }, now).working, false);
+  assert.equal(classifyCopilotEventsTail([
+    JSON.stringify({ type: 'tool.execution_start' })
+  ], now - 1000, now).working, true);
+  assert.equal(classifyCopilotEventsTail([
+    JSON.stringify({ type: 'assistant.turn_end' })
+  ], now - 1000, now).working, false);
+});
+
+test('ActivityTracker detects live Claude and Codex session files from disk and clears when finished', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'luw-act-'));
+  try {
+    const now = Date.now();
+    const d = new Date(now);
+    const yyyy = String(d.getFullYear());
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+
+    const claudeDir = path.join(tmpHome, '.claude', 'projects', 'demo-proj');
+    const codexDir = path.join(tmpHome, '.codex', 'sessions', yyyy, mm, dd);
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const claudeFile = path.join(claudeDir, 'sess-1.jsonl');
+    const codexFile = path.join(codexDir, 'rollout-1.jsonl');
+
+    fs.writeFileSync(claudeFile, JSON.stringify({ type: 'progress' }) + '\n');
+    fs.writeFileSync(codexFile, JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }) + '\n');
+
+    const tracker = new ActivityTracker({ homeDir: tmpHome });
+    const busy = await tracker.poll(['claude', 'codex'], now);
+    assert.equal(busy.claude.working, true);
+    assert.equal(busy.codex.working, true);
+
+    // Append terminal events and re-poll -> clears immediately
+    fs.appendFileSync(claudeFile, JSON.stringify({ type: 'system', subtype: 'turn_duration' }) + '\n');
+    fs.appendFileSync(codexFile, JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete' } }) + '\n');
+
+    const idle = await tracker.poll(['claude', 'codex'], Date.now());
+    assert.equal(idle.claude.working, false);
+    assert.equal(idle.codex.working, false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('GitHub AppUpdater parses repo slugs, compares semver, enforces HTTPS allowlist, and picks optimal assets', () => {
+  assert.deepEqual(parseRepoSlug({ url: 'https://github.com/Bil8l/usage-watch.git' }), { owner: 'Bil8l', repo: 'usage-watch' });
+  assert.deepEqual(parseRepoSlug('Bil8l/usage-watch'), { owner: 'Bil8l', repo: 'usage-watch' });
+
+  assert.equal(compareSemver('1.1.0', '1.0.0'), 1);
+  assert.equal(compareSemver('v1.0.10', 'v1.0.2'), 1);
+  assert.equal(compareSemver('1.0.0', '1.0.0'), 0);
+  assert.equal(compareSemver('1.0.0-beta.1', '1.0.0'), -1);
+  assert.equal(compareSemver('1.0.0', '1.0.0-beta.1'), 1);
+  assert.equal(compareSemver('invalid', '1.0.0'), 0);
+
+  assert.equal(isAllowedDownloadUrl('https://github.com/Bil8l/usage-watch/releases/download/v1.1.0/UsageWatch.exe'), true);
+  assert.equal(isAllowedDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/123'), true);
+  assert.equal(isAllowedDownloadUrl('http://github.com/Bil8l/usage-watch/releases/download/v1.1.0/UsageWatch.exe'), false);
+  assert.equal(isAllowedDownloadUrl('https://evil.example.com/UsageWatch.exe'), false);
+
+  const sha = '330a10a5ddc98d754abfb64dc1ed03c5f98a4d0686b7e7aced639c84019a901e';
+  assert.equal(extractSha256Digest(`sha256:${sha.toUpperCase()}`), sha);
+  assert.equal(extractSha256Digest('sha256:not-a-hash'), null);
+
+  const mockRelease = {
+    tag_name: 'v1.2.0',
+    assets: [
+      {
+        name: 'UsageWatch.exe',
+        size: 84000000,
+        digest: `sha256:${sha}`,
+        browser_download_url: 'https://github.com/Bil8l/usage-watch/releases/download/v1.2.0/UsageWatch.exe'
+      },
+      {
+        name: 'app.asar',
+        size: 102400,
+        digest: `sha256:${sha}`,
+        browser_download_url: 'https://github.com/Bil8l/usage-watch/releases/download/v1.2.0/app.asar'
+      }
+    ]
+  };
+
+  // Portable mode prefers full UsageWatch.exe; unpacked mode prefers lightweight app.asar
+  const portableAsset = selectReleaseAsset(mockRelease, 'portable');
+  assert.equal(portableAsset.name, 'UsageWatch.exe');
+  assert.equal(portableAsset.kind, 'exe');
+  assert.equal(portableAsset.sha256, sha);
+
+  const unpackedAsset = selectReleaseAsset(mockRelease, 'unpacked');
+  assert.equal(unpackedAsset.name, 'app.asar');
+  assert.equal(unpackedAsset.kind, 'asar');
+
+  // Unpacked falls back to UsageWatch.exe if release only includes portable exe
+  const exeOnlyRelease = { tag_name: 'v1.2.0', assets: [mockRelease.assets[0]] };
+  assert.equal(selectReleaseAsset(exeOnlyRelease, 'unpacked').kind, 'exe');
+
+  // Runtime environment detection & safe PowerShell escaping for paths with spaces/apostrophes
+  assert.equal(detectRuntimeEnvironment({
+    platform: 'win32',
+    isPackaged: true,
+    env: { PORTABLE_EXECUTABLE_FILE: 'C:\\Users\\O\'Brien\\Live Usage watch\\UsageWatch.exe' }
+  }).runtimeMode, 'portable');
+
+  const script = buildWindowsSwapScript({
+    pid: 12345,
+    stagedPath: 'C:\\Temp\\UsageWatch.exe',
+    targetPath: "C:\\Users\\O'Brien\\Live Usage watch\\UsageWatch.exe",
+    launchPath: "C:\\Users\\O'Brien\\Live Usage watch\\UsageWatch.exe",
+    scriptPath: 'C:\\Temp\\apply-update.ps1'
+  });
+  assert.ok(script.includes("$targetPid = 12345"));
+  assert.ok(script.includes("C:\\Users\\O''Brien\\Live Usage watch\\UsageWatch.exe"));
+  assert.ok(script.includes('Start-Process -FilePath $launchPath'));
+
+  // Config autoCheckUpdates defaults true and toggles cleanly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luw-upd-cfg-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'config.json');
+    assert.equal(loadConfig(cfgPath).ui.autoCheckUpdates, true);
+    assert.equal(updateConfig({ ui: { autoCheckUpdates: false } }, cfgPath).ui.autoCheckUpdates, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // AppUpdater resolves portable & unpacked install targets cleanly
+  const portableUpdater = new AppUpdater({
+    currentVersion: '1.0.0',
+    platform: 'win32',
+    isPackaged: true,
+    env: { PORTABLE_EXECUTABLE_FILE: 'C:\\Tools\\UsageWatch.exe' }
+  });
+  assert.deepEqual(portableUpdater.resolveInstallTargets(portableAsset), {
+    targetPath: 'C:\\Tools\\UsageWatch.exe',
+    launchPath: 'C:\\Tools\\UsageWatch.exe'
+  });
+
+  const unpackedUpdater = new AppUpdater({
+    currentVersion: '1.0.0',
+    platform: 'win32',
+    isPackaged: true,
+    env: {},
+    execPath: 'C:\\Tools\\win-unpacked\\Usage Watch.exe',
+    resourcesPath: 'C:\\Tools\\win-unpacked\\resources'
+  });
+  assert.deepEqual(unpackedUpdater.resolveInstallTargets(unpackedAsset), {
+    targetPath: path.join('C:\\Tools\\win-unpacked\\resources', 'app.asar'),
+    launchPath: 'C:\\Tools\\win-unpacked\\Usage Watch.exe'
+  });
 });
