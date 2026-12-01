@@ -24,8 +24,8 @@ const { formatResetCountdown } = require('./utils');
       if (s.label) console.log(`  ${s.label}`);
       for (const b of s.buckets) {
         const val = b.unlimited ? 'Unlimited' : (b.remainingPct !== null ? `${b.remainingPct}% left` : 'Active');
-        const rst = b.resetAt ? `resets in ${formatResetCountdown(b.resetAt)}` : '';
-        const extra = [b.blockedBy, b.detail].filter(Boolean).join(' · ');
+        const rst = b.resetAt ? `resets in ${formatResetCountdown(b.resetAt)}` : (b.rate?.compactEta ? `est ${b.rate.compactEta}` : '');
+        const extra = [b.blockedBy, b.detail, b.rate?.shortNote].filter(Boolean).join(' · ');
         console.log(`    - ${b.label.padEnd(18)} ${val.padEnd(12)} ${rst.padEnd(18)} ${extra}`);
       }
     }

@@ -96,6 +96,14 @@ class CopilotProvider {
     if (!snapshots || typeof snapshots !== 'object') return null;
 
     const resetAt = toIsoString(data.quota_reset_date_utc || data.quota_reset_date);
+    let windowSeconds = 30 * 86400;
+    if (resetAt) {
+      const end = new Date(resetAt);
+      const start = new Date(end.getTime());
+      start.setUTCMonth(start.getUTCMonth() - 1);
+      const diffSec = Math.round((end.getTime() - start.getTime()) / 1000);
+      if (diffSec > 0) windowSeconds = diffSec;
+    }
     const buckets = [];
 
     for (const { key, label } of SNAPSHOT_ORDER) {
@@ -139,6 +147,7 @@ class CopilotProvider {
         usedPct,
         unlimited: false,
         resetAt,
+        windowSeconds,
         detail,
         blockedBy: (snap.overage_count > 0 && !snap.overage_permitted) ? 'Quota reached' : null
       });

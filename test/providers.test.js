@@ -15,6 +15,7 @@ const { ResetCreditCoordinator } = require('../src/core/reset_coordinator');
 const { summarizeCapabilities } = require('../src/core/acp_probe');
 const { formatDurationMs, formatWindowLabel, recordBackoff, readBackoff, clearBackoff } = require('../src/core/utils');
 const { loadConfig, updateConfig } = require('../src/core/config');
+const { RateTracker, computePerfectRate, computeDivisions } = require('../src/core/rate_tracker');
 
 test('Antigravity preserves 0.1% precision and flags 5h window gated by exhausted weekly quota', () => {
   const prov = new AntigravityProvider();
@@ -237,6 +238,95 @@ test('Utils formatting, backoff persistence, and config updates work cleanly', (
     assert.equal(updated.providers.codex.tint, '#4ADE80');
     assert.equal(updated.providers.claude.tint, '#E08B67'); // falls back safely on invalid hex
     assert.equal(updated.providers.copilot.tint, ''); // empty string = None tint
+    assert.equal(def.ui.perfectRate, true);
+    const toggled = updateConfig({ ui: { perfectRate: false } }, cfgPath);
+    assert.equal(toggled.ui.perfectRate, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Perfect Rate divides Weekly into 7 parts, 5h into 5, 3h into 3, Monthly into 4, and computes pace', () => {
+  assert.equal(computeDivisions(7 * 86400), 7);
+  assert.equal(computeDivisions(5 * 3600), 5);
+  assert.equal(computeDivisions(3 * 3600), 3);
+  assert.equal(computeDivisions(30 * 86400), 4);
+  assert.equal(computeDivisions(4 * 86400), 4);
+
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  // Weekly window: 5 days left out of 7 => idealRemaining = 71.4%, idealUsed = 28.6%
+  const resetAt = new Date(now + 5 * 86400 * 1000).toISOString();
+
+  // Ahead of pace: 85% left vs 71.4% ideal
+  const ahead = computePerfectRate({
+    id: 'w1',
+    remainingPct: 85,
+    usedPct: 15,
+    resetAt,
+    windowSeconds: 7 * 86400
+  }, [], now);
+  assert.equal(ahead.mode, 'timed');
+  assert.equal(ahead.divisions, 7);
+  assert.equal(ahead.idealRemainingPct, 71.4);
+  assert.equal(ahead.idealUsedPct, 28.6);
+  assert.equal(ahead.paceStatus, 'ahead');
+  assert.equal(ahead.exhaustsBeforeReset, false);
+  assert.ok(ahead.projectedRemainingAtReset > 40);
+
+  // Burning fast: 40% left (60% used in 2 days = 30%/day) -> ~1.33d left before reset
+  const fast = computePerfectRate({
+    id: 'w2',
+    remainingPct: 40,
+    usedPct: 60,
+    resetAt,
+    windowSeconds: 7 * 86400
+  }, [], now);
+  assert.equal(fast.paceStatus, 'fast');
+  assert.equal(fast.exhaustsBeforeReset, true);
+  assert.ok(fast.paceRatio > 2);
+  assert.ok(fast.estHoursToEmpty > 30 && fast.estHoursToEmpty < 34);
+  assert.ok(fast.shortNote.includes('at pace'));
+});
+
+test('Perfect Rate estimates depletion for untimed/custom bars from observed history and resets on refill', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luw-rate-'));
+  try {
+    const tracker = new RateTracker({ historyPath: path.join(tmpDir, 'history.json') });
+    const t0 = Date.parse('2026-12-01T10:00:00Z');
+
+    // First sample: untimed bar at 80% -> no fabricated burn rate yet
+    const provs0 = [{
+      id: 'custom',
+      status: 'live',
+      sections: [{ buckets: [{ id: 'credits', remainingPct: 80, usedPct: 20, resetAt: null, windowSeconds: null }] }]
+    }];
+    tracker.annotateProviders(provs0, t0);
+    assert.equal(provs0[0].sections[0].buckets[0].rate.mode, 'untimed');
+    assert.equal(provs0[0].sections[0].buckets[0].rate.burnPctPerHour, null);
+
+    // 2 hours later: dropped from 80% -> 60% (10%/h => ~6h remaining)
+    const t1 = t0 + 2 * 3600 * 1000;
+    const provs1 = [{
+      id: 'custom',
+      status: 'live',
+      sections: [{ buckets: [{ id: 'credits', remainingPct: 60, usedPct: 40, resetAt: null, windowSeconds: null }] }]
+    }];
+    tracker.annotateProviders(provs1, t1);
+    const rate1 = provs1[0].sections[0].buckets[0].rate;
+    assert.equal(rate1.burnPctPerHour, 10);
+    assert.equal(rate1.estHoursToEmpty, 6);
+    assert.equal(rate1.compactEta, '~6h');
+    assert.ok(rate1.shortNote.includes('~6h'));
+
+    // Quota refills to 100% -> history resets cleanly without negative/stale burn rate
+    const t2 = t1 + 3600 * 1000;
+    const provs2 = [{
+      id: 'custom',
+      status: 'live',
+      sections: [{ buckets: [{ id: 'credits', remainingPct: 100, usedPct: 0, resetAt: null, windowSeconds: null }] }]
+    }];
+    tracker.annotateProviders(provs2, t2);
+    assert.equal(provs2[0].sections[0].buckets[0].rate.burnPctPerHour, null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

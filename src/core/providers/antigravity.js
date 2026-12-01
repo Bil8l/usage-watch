@@ -279,6 +279,8 @@ class AntigravityProvider {
         const usedPct = remainingPct !== null ? clampPct(100 - remainingPct) : null;
         const resetAt = toIsoString(b.resetTime);
         const is5h = (b.bucketId || '').toLowerCase().includes('5h') || /five\s*hour/i.test(b.displayName || '');
+        const isWeekly = (b.bucketId || '').toLowerCase().includes('weekly') || /weekly/i.test(b.displayName || '');
+        const windowSeconds = is5h ? 5 * 3600 : (isWeekly ? 7 * 86400 : null);
 
         let detail = '';
         let blockedBy = null;
@@ -296,6 +298,7 @@ class AntigravityProvider {
           usedPct,
           unlimited: false,
           resetAt,
+          windowSeconds,
           detail,
           blockedBy
         };

@@ -215,6 +215,9 @@ class CodexProvider {
     }
 
     const label = labelOverride || formatWindowLabel(win.limit_window_seconds);
+    const windowSeconds = (typeof win.limit_window_seconds === 'number' && win.limit_window_seconds > 0)
+      ? win.limit_window_seconds
+      : null;
     return {
       id,
       label,
@@ -222,6 +225,7 @@ class CodexProvider {
       usedPct,
       unlimited: false,
       resetAt,
+      windowSeconds,
       detail: '',
       blockedBy: null
     };

@@ -16,6 +16,8 @@
   --crit: #ef4444;
   --neutral: #64748b;
   --focus-ring: #60a5fa;
+  --meter-tick: rgba(14, 16, 20, 0.72);
+  --pace-line: rgba(241, 245, 249, 0.92);
 }
 
 [data-theme="light"] {
@@ -35,6 +37,8 @@
   --crit: #b91c1c;
   --neutral: #64748b;
   --focus-ring: #2563eb;
+  --meter-tick: rgba(255, 255, 255, 0.85);
+  --pace-line: rgba(20, 23, 28, 0.82);
 }
 
 *,
@@ -536,6 +540,11 @@ summary:focus-visible {
   text-align: right;
 }
 
+.bucket-reset.is-est {
+  font-style: italic;
+  color: var(--text-muted);
+}
+
 .bucket-pct {
   font-size: 11.5px;
   font-weight: 600;
@@ -551,16 +560,24 @@ summary:focus-visible {
 .bucket-pct.lvl-neutral { color: var(--text-muted); }
 
 .meter-track {
+  position: relative;
   width: 100%;
-  height: 4px;
+  height: 5px;
   background: var(--track);
-  border-radius: 2px;
+  border-radius: 2.5px;
+  overflow: visible;
+}
+
+.meter-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
   overflow: hidden;
 }
 
 .meter-fill {
   height: 100%;
-  border-radius: 2px;
+  border-radius: inherit;
   transition: width 220ms ease;
 }
 
@@ -570,6 +587,42 @@ summary:focus-visible {
 .meter-fill.lvl-neutral { background: var(--neutral); }
 .meter-fill.is-gated { opacity: 0.4; }
 
+/* Equal window division lines (e.g. 7 daily segments on Weekly, 5 hourly on 5h) */
+.meter-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--meter-tick);
+  transform: translateX(-0.5px);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Perfect Rate consumption pace needle */
+.meter-pace {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
+  border-radius: 1px;
+  background: var(--pace-line);
+  box-shadow: 0 0 0 0.75px var(--surface);
+  transform: translateX(-0.75px);
+  pointer-events: none;
+  z-index: 3;
+  transition: left 220ms ease;
+}
+
+.meter-pace.is-fast {
+  background: var(--warn);
+}
+
+.meter-pace.is-exhausted {
+  background: var(--text-dim);
+  opacity: 0.75;
+}
+
 .bucket-detail {
   font-size: 10px;
   color: var(--text-dim);
@@ -578,7 +631,8 @@ summary:focus-visible {
   text-overflow: ellipsis;
 }
 
-.bucket-detail.is-gated {
+.bucket-detail.is-gated,
+.bucket-detail.is-fast {
   color: var(--warn);
 }
 
@@ -683,6 +737,13 @@ summary:focus-visible {
   grid-column: 2;
   grid-row: 1;
   height: 4px;
+  border-radius: 2px;
+}
+
+.shell.is-compact .meter-pace,
+.shell[data-fit="micro"] .meter-pace {
+  top: -1.5px;
+  bottom: -1.5px;
 }
 
 .shell.is-compact .bucket-row.has-bar .bucket-reset,

@@ -17,6 +17,7 @@ const { CursorProvider } = require('./providers/cursor');
 const { AcpRegistry } = require('./acp_registry');
 const { IconCache } = require('./icon_cache');
 const { ResetCreditCoordinator } = require('./reset_coordinator');
+const { RateTracker } = require('./rate_tracker');
 
 const TRANSIENT_GRACE_MS = 5 * 60 * 1000;
 
@@ -26,6 +27,7 @@ class QuotaEngine {
     this.iconCache = new IconCache();
     this.acp = new AcpRegistry({ iconCache: this.iconCache });
     this.resetCoordinator = new ResetCreditCoordinator();
+    this.rateTracker = new RateTracker(opts.rateTrackerOpts);
     this.lastGood = new Map();
     this.inFlight = null;
   }
@@ -126,6 +128,9 @@ class QuotaEngine {
       for (const card of acpCards) {
         providers.push(card);
       }
+
+      // Compute Perfect Rate pacing markers, divisions, and burn-rate depletion estimates
+      this.rateTracker.annotateProviders(providers, now);
 
       return {
         updatedAt: now,

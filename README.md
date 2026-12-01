@@ -57,6 +57,13 @@ Drag any edge or corner to fit your workflow — a slim vertical widget tucked b
 | **Cursor IDE** | Local `state.vscdb` via Node's built-in `node:sqlite` → `/api/usage` | Fast requests remaining and real `startOfMonth` billing cycle reset |
 | **ACP Registry Harnesses** | Official [ACP Registry](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json) + local `PATH`/home scan + JSON-RPC `stdio` probe | Detects newly installed CLIs/harnesses (e.g., OpenCode, Kiro CLI, Gemini CLI, Goose, Cline), auto-fetches logos, probes ACP capabilities |
 
+### Perfect Rate & Workload Pacing
+Every timed usage bar includes subtle **equal-part divisions** and a live **Perfect Rate pace marker** so you can read your workload at a glance without doing mental math:
+- **Equal window divisions**: Weekly bars divide cleanly into **7 parts** (1 day per segment), 5-hour windows into **5 parts** (1 hour per segment), 3-hour windows into **3 parts**, and Monthly limits into **4 parts**.
+- **Perfect consumption rate marker**: A crisp vertical line glides across each bar to mark where your usage should be if consumed evenly across the window — neutral when on pace or ahead of budget, warm amber when burning faster than sustainable.
+- **Burn-rate & depletion estimates**: Timed bars calculate pace multiplier, projected remaining quota at reset, and early-exhaustion ETA; bars without a time limit or with custom limits track live local consumption samples to estimate when the quota will run out.
+- Toggle **Perfect rate** (`On` / `Off`) anytime in Settings.
+
 ### Reset Ticket & Direct Claim
 When an account has banked rate-limit reset credits available (such as ChatGPT / Codex `rate_limit_reset_credits` or Claude `cedar_ember`), a minimal **ticket icon** appears in the provider header. Clicking it opens a zero-jitter overlay showing the grant title, available count, and expiry date, with an idempotent **Claim Reset** action (reusing the same idempotency key across transient retries) and a one-click fallback link to the provider's usage page.
 

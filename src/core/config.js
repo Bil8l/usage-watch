@@ -22,6 +22,7 @@ const DEFAULT_CONFIG = {
     compact: false,
     autoFit: true,
     providerTints: true,
+    perfectRate: true,
     opacity: 0.96,
     pollSeconds: 45,
     launchAtLogin: false,
@@ -57,6 +58,7 @@ function mergeConfig(raw) {
   ui.compact = Boolean(ui.compact);
   ui.autoFit = ui.autoFit !== false;
   ui.providerTints = ui.providerTints !== false;
+  ui.perfectRate = ui.perfectRate !== false;
   ui.launchAtLogin = Boolean(ui.launchAtLogin);
   ui.opacity = Math.max(0.65, Math.min(1, Number(ui.opacity) || 0.96));
   ui.pollSeconds = Math.max(15, Math.min(600, Number(ui.pollSeconds) || 45));

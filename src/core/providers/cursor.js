@@ -91,12 +91,15 @@ class CursorProvider {
     const usedPct = clampPct(100 - remainingPct);
 
     let resetAt = null;
+    let windowSeconds = 30 * 86400;
     if (data.startOfMonth) {
       const start = new Date(data.startOfMonth);
       if (!Number.isNaN(start.getTime())) {
         const next = new Date(start);
         next.setUTCMonth(next.getUTCMonth() + 1);
         resetAt = next.toISOString();
+        const spanSec = Math.round((next.getTime() - start.getTime()) / 1000);
+        if (spanSec > 0) windowSeconds = spanSec;
       }
     }
 
@@ -120,6 +123,7 @@ class CursorProvider {
               usedPct,
               unlimited: false,
               resetAt: toIsoString(resetAt),
+              windowSeconds,
               detail: `${remaining.toLocaleString('en-US')} / ${maxReqs.toLocaleString('en-US')} left`,
               blockedBy: remaining === 0 ? 'Fast requests exhausted' : null
             }

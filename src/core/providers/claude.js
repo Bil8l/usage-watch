@@ -254,7 +254,7 @@ class ClaudeProvider {
     const buckets = [];
     const seenIds = new Set();
 
-    const addWindow = (id, label, win, detailExtra = '') => {
+    const addWindow = (id, label, win, detailExtra = '', windowSeconds = null) => {
       if (seenIds.has(id)) return;
       if (!win || typeof win !== 'object') return;
       const rawUtil = win.utilization ?? win.percent;
@@ -272,6 +272,7 @@ class ClaudeProvider {
         usedPct,
         unlimited: false,
         resetAt,
+        windowSeconds,
         detail: detailExtra,
         blockedBy: win.locked_reason || null
       });
@@ -295,18 +296,18 @@ class ClaudeProvider {
       ? data.limits.find((l) => l && (l.kind === 'weekly_all' || l.group === 'weekly'))
       : null;
 
-    addWindow('claude-5h', '5h Window', data.five_hour || sessionLimit);
-    addWindow('claude-7d', 'Weekly', data.seven_day || weeklyLimit, weeklyBreakdown);
-    addWindow('claude-7d-sonnet', 'Sonnet Weekly', data.seven_day_sonnet);
-    addWindow('claude-7d-opus', 'Opus Weekly', data.seven_day_opus);
-    addWindow('claude-7d-cowork', 'Cowork Weekly', data.seven_day_cowork);
+    addWindow('claude-5h', '5h Window', data.five_hour || sessionLimit, '', 5 * 3600);
+    addWindow('claude-7d', 'Weekly', data.seven_day || weeklyLimit, weeklyBreakdown, 7 * 86400);
+    addWindow('claude-7d-sonnet', 'Sonnet Weekly', data.seven_day_sonnet, '', 7 * 86400);
+    addWindow('claude-7d-opus', 'Opus Weekly', data.seven_day_opus, '', 7 * 86400);
+    addWindow('claude-7d-cowork', 'Cowork Weekly', data.seven_day_cowork, '', 7 * 86400);
 
     // Support model_scoped windows (adopted from t3code's claudeUsageLimits.ts)
     if (Array.isArray(data.model_scoped)) {
       for (const m of data.model_scoped) {
         if (!m || typeof m.display_name !== 'string' || m.utilization === null || m.utilization === undefined) continue;
         const slug = m.display_name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-        addWindow(`claude-scoped-${slug}`, m.display_name, m);
+        addWindow(`claude-scoped-${slug}`, m.display_name, m, '', 7 * 86400);
       }
     }
 

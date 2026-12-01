@@ -410,12 +410,34 @@ function updateSyncTimestamp() {
   els.syncMeta.title = `Updated at ${new Date(state.snapshot.updatedAt).toLocaleTimeString()}`;
 }
 
+function computeLivePacePct(resetIso, windowSec, displayMode, now = Date.now()) {
+  if (!resetIso || !windowSec || windowSec <= 0) return null;
+  const resetMs = new Date(resetIso).getTime();
+  if (!Number.isFinite(resetMs)) return null;
+  const windowMs = windowSec * 1000;
+  const remMs = Math.max(0, Math.min(windowMs, resetMs - now));
+  const idealRemaining = (remMs / windowMs) * 100;
+  return displayMode === 'used' ? (100 - idealRemaining) : idealRemaining;
+}
+
 function tickCountdowns() {
   updateSyncTimestamp();
   const now = Date.now();
   document.querySelectorAll('[data-reset-at]').forEach((node) => {
     const iso = node.dataset.resetAt;
     if (iso) node.textContent = formatCountdown(iso, now);
+  });
+  document.querySelectorAll('[data-pace-reset]').forEach((node) => {
+    const iso = node.dataset.paceReset;
+    const winSec = Number(node.dataset.paceWindow);
+    const mode = node.dataset.paceMode || 'remaining';
+    const pct = computeLivePacePct(iso, winSec, mode, now);
+    if (pct === null || pct <= 0.5 || pct >= 99.5) {
+      node.hidden = true;
+    } else {
+      node.hidden = false;
+      node.style.left = `${pct.toFixed(2)}%`;
+    }
   });
 }
 
@@ -449,6 +471,7 @@ function createTicketSvg() {
 function renderProviders() {
   const snap = state.snapshot;
   const displayMode = state.config?.ui?.displayMode || 'remaining';
+  const perfectRateEnabled = state.config?.ui?.perfectRate !== false;
 
   if (!snap) {
     els.loadingState.hidden = false;
@@ -588,9 +611,20 @@ function renderProviders() {
         const row = document.createElement('div');
         row.className = `bucket-row${showBarTrack ? ' has-bar' : ''}`;
 
+        const rate = perfectRateEnabled ? b.rate : null;
         const tooltipParts = [];
         if (b.blockedBy) tooltipParts.push(b.blockedBy);
         if (b.detail) tooltipParts.push(b.detail);
+        if (rate && rate.summary && !b.blockedBy) {
+          if (displayMode === 'used' && rate.mode === 'timed' && rate.idealUsedPct !== null) {
+            tooltipParts.push(rate.summary.replace(
+              /Perfect rate: [^·]+/,
+              `Perfect rate: ${formatPct(rate.idealUsedPct)} used `
+            ));
+          } else {
+            tooltipParts.push(rate.summary);
+          }
+        }
         if (b.resetAt) tooltipParts.push(formatClockTarget(b.resetAt));
         if (tooltipParts.length > 0) row.title = tooltipParts.join(' · ');
 
@@ -611,6 +645,9 @@ function renderProviders() {
         if (b.resetAt) {
           reset.dataset.resetAt = b.resetAt;
           reset.textContent = formatCountdown(b.resetAt, now);
+        } else if (rate && rate.compactEta) {
+          reset.classList.add('is-est');
+          reset.textContent = rate.compactEta;
         }
         right.appendChild(reset);
 
@@ -634,20 +671,59 @@ function renderProviders() {
         if (showBarTrack) {
           const track = document.createElement('div');
           track.className = 'meter-track';
+
+          const clip = document.createElement('div');
+          clip.className = 'meter-clip';
+
           if (hasNumericPct) {
             const fill = document.createElement('div');
             fill.className = `meter-fill ${lvl}${b.blockedBy ? ' is-gated' : ''}`;
             const barVal = displayMode === 'used' ? b.usedPct : b.remainingPct;
             fill.style.width = `${Math.max(0, Math.min(100, barVal))}%`;
-            track.appendChild(fill);
+            clip.appendChild(fill);
           }
+
+          // Subtle equal-part division lines (e.g. 7 daily parts for Weekly, 5 hourly for 5h)
+          if (rate && rate.divisions && rate.divisions >= 2 && !b.blockedBy) {
+            for (let i = 1; i < rate.divisions; i += 1) {
+              const tick = document.createElement('span');
+              tick.className = 'meter-tick';
+              tick.style.left = `${(i / rate.divisions) * 100}%`;
+              clip.appendChild(tick);
+            }
+          }
+
+          track.appendChild(clip);
+
+          // Crisp vertical Perfect Rate pace marker
+          if (rate && rate.mode === 'timed' && !b.blockedBy && b.resetAt && rate.windowSeconds) {
+            const pacePct = computeLivePacePct(b.resetAt, rate.windowSeconds, displayMode, now);
+            const pace = document.createElement('span');
+            pace.className = `meter-pace${rate.paceStatus === 'fast' ? ' is-fast' : rate.paceStatus === 'exhausted' ? ' is-exhausted' : ''}`;
+            pace.dataset.paceReset = b.resetAt;
+            pace.dataset.paceWindow = String(rate.windowSeconds);
+            pace.dataset.paceMode = displayMode;
+            if (pacePct === null || pacePct <= 0.5 || pacePct >= 99.5) {
+              pace.hidden = true;
+            } else {
+              pace.style.left = `${pacePct.toFixed(2)}%`;
+            }
+            track.appendChild(pace);
+          }
+
           row.appendChild(track);
         }
 
-        const subText = b.blockedBy || b.detail;
+        const rateSub = (!b.blockedBy && rate && rate.shortNote) ? rate.shortNote : '';
+        const subText = b.blockedBy
+          ? b.blockedBy
+          : [b.detail, rateSub].filter(Boolean).join(' · ');
         if (subText) {
           const detail = document.createElement('div');
-          detail.className = `bucket-detail ${b.blockedBy ? 'is-gated' : ''}`;
+          const detailClass = b.blockedBy
+            ? 'is-gated'
+            : (rate && rate.paceStatus === 'fast' ? 'is-fast' : '');
+          detail.className = `bucket-detail${detailClass ? ` ${detailClass}` : ''}`;
           detail.textContent = subText;
           row.appendChild(detail);
         }
@@ -991,7 +1067,7 @@ function wireEvents() {
       let val = btn.dataset.value;
       if (val === 'true') val = true;
       else if (val === 'false') val = false;
-      const shouldRefit = key === 'compact' || (key === 'autoFit' && val === true);
+      const shouldRefit = key === 'compact' || key === 'perfectRate' || (key === 'autoFit' && val === true);
       saveConfigAuto({ ui: { [key]: val } }, true, shouldRefit);
     });
   });
