@@ -96,6 +96,7 @@ summary:focus-visible {
 }
 
 .shell {
+  --topbar-h: 32px;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -108,7 +109,7 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 32px;
+  height: var(--topbar-h);
   padding: 0 6px 0 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -312,30 +313,34 @@ summary:focus-visible {
 }
 
 /* Main scrollable content */
-.content,
-.settings-panel {
+.content {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-}
-
-.content {
   padding: 8px;
 }
 
+.settings-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .content::-webkit-scrollbar,
-.settings-panel::-webkit-scrollbar {
+.settings-body::-webkit-scrollbar {
   width: 5px;
 }
 
 .content::-webkit-scrollbar-track,
-.settings-panel::-webkit-scrollbar-track {
+.settings-body::-webkit-scrollbar-track {
   background: transparent;
 }
 
 .content::-webkit-scrollbar-thumb,
-.settings-panel::-webkit-scrollbar-thumb {
+.settings-body::-webkit-scrollbar-thumb {
   background: var(--border);
   border-radius: 3px;
 }
@@ -522,7 +527,7 @@ summary:focus-visible {
 /* Zero-jitter Claim Reset overlay sheet (never resizes or shifts the window) */
 .claim-overlay {
   position: fixed;
-  top: 32px;
+  top: var(--topbar-h);
   left: 1px;
   right: 1px;
   bottom: 1px;
@@ -796,13 +801,46 @@ summary:focus-visible {
   display: none;
 }
 
-.shell[data-narrow="xs"] .topbar {
+.shell[data-narrow="xs"] .topbar,
+.shell[data-narrow="xs"] .settings-header {
   padding: 0 4px 0 8px;
 }
 
 .shell[data-narrow="xs"] .icon-btn {
   width: 22px;
   height: 22px;
+}
+
+.shell[data-narrow="xs"] .settings-body {
+  padding: 6px;
+}
+
+.shell[data-narrow="xs"] .settings-card {
+  padding: 6px 7px;
+}
+
+.shell[data-narrow="xs"] .setting-row {
+  gap: 5px;
+}
+
+.shell[data-narrow="xs"] .seg-btn {
+  padding: 2px 5px;
+  font-size: 10px;
+}
+
+.shell[data-narrow="xs"] .range-input {
+  width: 68px;
+}
+
+.shell[data-narrow="xs"] .corner-btn {
+  width: 22px;
+  height: 20px;
+  font-size: 9.5px;
+}
+
+.shell[data-narrow="xs"] .select-input {
+  padding: 2px 4px;
+  font-size: 10.5px;
 }
 
 /* =========================================================================
@@ -940,14 +978,73 @@ summary:focus-visible {
   font-size: 9.5px;
 }
 
-/* Micro topbar shrink ONLY when height is tiny */
-.shell[data-fit="micro"] .topbar {
+/* Compact topbar shrink ONLY when window height itself is tiny (consistent across Main & Settings) */
+.shell[data-short="true"] {
+  --topbar-h: 26px;
+}
+
+.shell[data-short="true"] .topbar .icon-btn,
+.shell[data-short="true"] .settings-header .icon-btn {
+  width: 21px;
+  height: 21px;
+}
+
+.shell[data-short="true"] .settings-header {
   height: 26px;
 }
 
-.shell[data-fit="micro"] .icon-btn {
-  width: 21px;
-  height: 21px;
+/* Compact density rules for Settings (mirrors Main view card sizing & spacing) */
+.shell.is-compact .settings-header {
+  height: 28px;
+}
+
+.shell.is-compact .settings-body {
+  padding: 6px;
+}
+
+.shell.is-compact .settings-grid {
+  gap: 5px;
+}
+
+.shell.is-compact .settings-card {
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.shell.is-compact .settings-card-head {
+  margin-bottom: 5px;
+}
+
+.shell.is-compact .settings-card-body {
+  gap: 5px;
+}
+
+.shell.is-compact .settings-subhead {
+  font-size: 11.5px;
+}
+
+.shell.is-compact .setting-label {
+  font-size: 11px;
+}
+
+.shell.is-compact .seg-btn {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
+.shell.is-compact .corner-btn {
+  width: 24px;
+  height: 20px;
+}
+
+.shell.is-compact .select-input {
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+
+.shell.is-compact .provider-toggles,
+.shell.is-compact .acp-list {
+  gap: 4px;
 }
 
 /* Wide multi-section side-by-side layout */
@@ -1063,28 +1160,30 @@ summary:focus-visible {
   background: var(--surface-hover);
 }
 
-/* Settings Panel */
-.settings-panel {
-  padding: 8px 10px 14px 10px;
-}
-
+/* Settings Panel (mirrors Main view card language, spacing, and multi-column reflow) */
 .settings-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 10px;
+  height: 30px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg);
+  flex-shrink: 0;
 }
 
 .settings-title-wrap {
   display: flex;
   align-items: baseline;
   gap: 7px;
+  min-width: 0;
 }
 
 .settings-title {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
+  letter-spacing: 0.01em;
   color: var(--text);
 }
 
@@ -1114,9 +1213,46 @@ summary:focus-visible {
 }
 
 .settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--settings-cols, 1), minmax(0, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+.shell[data-settings-cols="2"] .settings-card--wide,
+.shell[data-settings-cols="3"] .settings-card--wide {
+  grid-column: span 2;
+}
+
+.settings-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 9px;
+  min-width: 0;
+}
+
+.settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 7px;
+  min-height: 18px;
+}
+
+.settings-card-body {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 7px;
 }
 
 .setting-row {
@@ -1124,20 +1260,26 @@ summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .setting-label {
   font-size: 11.5px;
   color: var(--text-muted);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .seg-group {
   display: inline-flex;
-  background: var(--surface);
+  background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 5px;
   padding: 2px;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 .seg-btn {
@@ -1148,6 +1290,7 @@ summary:focus-visible {
   font-weight: 500;
   padding: 3px 7px;
   border-radius: 3px;
+  white-space: nowrap;
 }
 
 .seg-btn:hover {
@@ -1162,20 +1305,23 @@ summary:focus-visible {
 .range-input {
   width: 96px;
   accent-color: var(--accent);
+  flex-shrink: 0;
 }
 
 .select-input {
-  background: var(--surface);
+  background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 5px;
   padding: 3px 6px;
   font-size: 11px;
+  flex-shrink: 0;
 }
 
 .corner-grid {
   display: inline-flex;
   gap: 3px;
+  flex-shrink: 0;
 }
 
 .corner-btn {
@@ -1184,7 +1330,7 @@ summary:focus-visible {
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: var(--surface);
+  background: var(--bg);
   color: var(--text-muted);
   font-size: 10px;
   font-weight: 600;
@@ -1196,45 +1342,66 @@ summary:focus-visible {
 }
 
 .toggle-check {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
   width: 15px;
   height: 15px;
-  accent-color: var(--accent);
+  margin: 0;
+  flex-shrink: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.settings-divider {
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
+.toggle-check:hover {
+  border-color: var(--accent);
 }
 
-.settings-subhead-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.toggle-check:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.toggle-check:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 8px;
+  border: solid #ffffff;
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg);
 }
 
 .settings-subhead {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .btn-link-sm {
   font-size: 10.5px;
   font-weight: 500;
   padding: 1px 4px;
+  flex-shrink: 0;
 }
 
 .btn-discover {
-  padding: 3px 8px;
+  padding: 2px 8px;
   font-size: 10.5px;
   font-weight: 600;
   border-radius: 4px;
   border: 1px solid var(--accent);
   background: var(--accent-bg);
   color: var(--accent);
+  flex-shrink: 0;
 }
 
 .btn-discover:hover {
@@ -1259,6 +1426,7 @@ summary:focus-visible {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 1;
 }
 
 .tint-trigger {
@@ -1267,12 +1435,12 @@ summary:focus-visible {
   padding: 0;
   border-radius: 4px;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--bg);
   flex-shrink: 0;
 }
 
 .tint-trigger.is-none {
-  background: linear-gradient(135deg, transparent 44%, var(--text-dim) 45%, var(--text-dim) 55%, transparent 56%), var(--surface);
+  background: linear-gradient(135deg, transparent 44%, var(--text-dim) 45%, var(--text-dim) 55%, transparent 56%), var(--bg);
 }
 
 .tint-palette {
@@ -1282,7 +1450,7 @@ summary:focus-visible {
   gap: 5px;
   padding: 5px 6px;
   border-radius: 5px;
-  background: var(--surface);
+  background: var(--bg);
   border: 1px solid var(--border);
 }
 
@@ -1300,7 +1468,7 @@ summary:focus-visible {
 }
 
 .swatch-btn.is-none {
-  background: linear-gradient(135deg, transparent 44%, var(--text-dim) 45%, var(--text-dim) 55%, transparent 56%), var(--bg);
+  background: linear-gradient(135deg, transparent 44%, var(--text-dim) 45%, var(--text-dim) 55%, transparent 56%), var(--surface);
 }
 
 .swatch-custom {
@@ -1337,8 +1505,9 @@ summary:focus-visible {
   border-radius: 3px;
   border: 1px solid var(--border);
   color: var(--text-dim);
-  background: var(--surface);
+  background: var(--bg);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .acp-row-right {
@@ -1354,7 +1523,7 @@ summary:focus-visible {
   font-weight: 600;
   border-radius: 3px;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--bg);
   color: var(--text-muted);
 }
 
@@ -1372,6 +1541,7 @@ summary:focus-visible {
   .meter-fill,
   .update-progress-fill,
   .icon-btn,
+  .toggle-check,
   .autosave-note {
     transition: none;
   }

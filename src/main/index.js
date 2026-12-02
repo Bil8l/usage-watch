@@ -20,7 +20,7 @@ let latestSnapshot = null;
 let latestActivity = {};
 let lastActivityJson = '';
 
-const ACTIVITY_POLL_MS = 1000;
+const ACTIVITY_POLL_MS = 500;
 const UPDATE_STARTUP_DELAY_MS = 4000;
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
@@ -323,10 +323,14 @@ function stopActivityPolling() {
     clearInterval(activityTimer);
     activityTimer = null;
   }
+  engine.activityTracker.dispose();
 }
 
 function startActivityPolling() {
   stopActivityPolling();
+  engine.activityTracker.startWatchers(() => {
+    runActivityPoll();
+  });
   runActivityPoll();
   activityTimer = setInterval(() => {
     runActivityPoll();

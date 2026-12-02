@@ -106,15 +106,8 @@
       <div class="claim-sheet" id="claim-sheet"></div>
     </div>
 
-    <div class="overflow-bar" id="overflow-bar" hidden>
-      <button type="button" class="overflow-btn" id="btn-scroll-more" aria-label="Scroll down to view more providers">
-        <span id="overflow-text">More below</span>
-      </button>
-      <button type="button" class="overflow-fit" id="btn-fit-height" title="Expand window to fit all providers within screen bounds">Fit</button>
-    </div>
-
     <section class="settings-panel" id="settings-view" aria-label="Settings" hidden>
-      <div class="settings-header">
+      <div class="settings-header" id="settings-header">
         <div class="settings-title-wrap">
           <h2 class="settings-title">Settings</h2>
           <span class="autosave-note" id="autosave-note" aria-live="polite"></span>
@@ -126,119 +119,151 @@
         </button>
       </div>
 
-      <div class="settings-body">
-        <div class="setting-row">
-          <span class="setting-label">Scale</span>
-          <div class="seg-group" role="group" aria-label="Percentage scale">
-            <button type="button" class="seg-btn" data-setting="displayMode" data-value="remaining">% Left</button>
-            <button type="button" class="seg-btn" data-setting="displayMode" data-value="used">% Used</button>
-          </div>
-        </div>
+      <div class="settings-body" id="settings-body">
+        <div class="settings-grid" id="settings-grid">
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <h3 class="settings-subhead">Appearance</h3>
+            </div>
+            <div class="settings-card-body">
+              <div class="setting-row">
+                <span class="setting-label">Scale</span>
+                <div class="seg-group" role="group" aria-label="Percentage scale">
+                  <button type="button" class="seg-btn" data-setting="displayMode" data-value="remaining">% Left</button>
+                  <button type="button" class="seg-btn" data-setting="displayMode" data-value="used">% Used</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Theme</span>
-          <div class="seg-group" role="group" aria-label="Color theme">
-            <button type="button" class="seg-btn" data-setting="theme" data-value="dark">Dark</button>
-            <button type="button" class="seg-btn" data-setting="theme" data-value="light">Light</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <span class="setting-label">Theme</span>
+                <div class="seg-group" role="group" aria-label="Color theme">
+                  <button type="button" class="seg-btn" data-setting="theme" data-value="dark">Dark</button>
+                  <button type="button" class="seg-btn" data-setting="theme" data-value="light">Light</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Density</span>
-          <div class="seg-group" role="group" aria-label="Layout density">
-            <button type="button" class="seg-btn" data-setting="compact" data-value="false">Standard</button>
-            <button type="button" class="seg-btn" data-setting="compact" data-value="true">Compact</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <span class="setting-label">Density</span>
+                <div class="seg-group" role="group" aria-label="Layout density">
+                  <button type="button" class="seg-btn" data-setting="compact" data-value="false">Standard</button>
+                  <button type="button" class="seg-btn" data-setting="compact" data-value="true">Compact</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Auto-fit window</span>
-          <div class="seg-group" role="group" aria-label="Auto-fit window height">
-            <button type="button" class="seg-btn" data-setting="autoFit" data-value="true">On</button>
-            <button type="button" class="seg-btn" data-setting="autoFit" data-value="false">Off</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <span class="setting-label">Provider tints</span>
+                <div class="seg-group" role="group" aria-label="Provider card tints">
+                  <button type="button" class="seg-btn" data-setting="providerTints" data-value="true">On</button>
+                  <button type="button" class="seg-btn" data-setting="providerTints" data-value="false">Off</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Provider tints</span>
-          <div class="seg-group" role="group" aria-label="Provider card tints">
-            <button type="button" class="seg-btn" data-setting="providerTints" data-value="true">On</button>
-            <button type="button" class="seg-btn" data-setting="providerTints" data-value="false">Off</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <span class="setting-label">Perfect rate</span>
+                <div class="seg-group" role="group" aria-label="Perfect consumption rate markers">
+                  <button type="button" class="seg-btn" data-setting="perfectRate" data-value="true">On</button>
+                  <button type="button" class="seg-btn" data-setting="perfectRate" data-value="false">Off</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Perfect rate</span>
-          <div class="seg-group" role="group" aria-label="Perfect consumption rate markers">
-            <button type="button" class="seg-btn" data-setting="perfectRate" data-value="true">On</button>
-            <button type="button" class="seg-btn" data-setting="perfectRate" data-value="false">Off</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <label class="setting-label" for="input-opacity">Opacity <span class="tabular" id="opacity-val">96%</span></label>
+                <input type="range" id="input-opacity" min="70" max="100" step="2" value="96" class="range-input" />
+              </div>
+            </div>
+          </section>
 
-        <div class="setting-row">
-          <label class="setting-label" for="input-opacity">Opacity <span class="tabular" id="opacity-val">96%</span></label>
-          <input type="range" id="input-opacity" min="70" max="100" step="2" value="96" class="range-input" />
-        </div>
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <h3 class="settings-subhead">Window &amp; Sync</h3>
+            </div>
+            <div class="settings-card-body">
+              <div class="setting-row">
+                <span class="setting-label">Auto-fit window</span>
+                <div class="seg-group" role="group" aria-label="Auto-fit window height">
+                  <button type="button" class="seg-btn" data-setting="autoFit" data-value="true">On</button>
+                  <button type="button" class="seg-btn" data-setting="autoFit" data-value="false">Off</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <label class="setting-label" for="select-poll">Refresh every</label>
-          <select id="select-poll" class="select-input">
-            <option value="30">30 sec</option>
-            <option value="45">45 sec</option>
-            <option value="60">1 min</option>
-            <option value="120">2 min</option>
-            <option value="300">5 min</option>
-          </select>
-        </div>
+              <div class="setting-row">
+                <label class="setting-label" for="select-poll">Refresh every</label>
+                <select id="select-poll" class="select-input">
+                  <option value="30">30 sec</option>
+                  <option value="45">45 sec</option>
+                  <option value="60">1 min</option>
+                  <option value="120">2 min</option>
+                  <option value="300">5 min</option>
+                </select>
+              </div>
 
-        <div class="setting-row">
-          <span class="setting-label">Snap to corner</span>
-          <div class="corner-grid" role="group" aria-label="Snap window to corner">
-            <button type="button" class="corner-btn" data-corner="top-left" title="Snap top-left">TL</button>
-            <button type="button" class="corner-btn" data-corner="top-right" title="Snap top-right">TR</button>
-            <button type="button" class="corner-btn" data-corner="bottom-left" title="Snap bottom-left">BL</button>
-            <button type="button" class="corner-btn" data-corner="bottom-right" title="Snap bottom-right">BR</button>
-          </div>
-        </div>
+              <div class="setting-row">
+                <span class="setting-label">Snap to corner</span>
+                <div class="corner-grid" role="group" aria-label="Snap window to corner">
+                  <button type="button" class="corner-btn" data-corner="top-left" title="Snap top-left">TL</button>
+                  <button type="button" class="corner-btn" data-corner="top-right" title="Snap top-right">TR</button>
+                  <button type="button" class="corner-btn" data-corner="bottom-left" title="Snap bottom-left">BL</button>
+                  <button type="button" class="corner-btn" data-corner="bottom-right" title="Snap bottom-right">BR</button>
+                </div>
+              </div>
 
-        <div class="setting-row">
-          <label class="setting-label" for="check-login">Start with Windows</label>
-          <input type="checkbox" id="check-login" class="toggle-check" />
-        </div>
+              <div class="setting-row">
+                <label class="setting-label" for="check-login">Start with Windows</label>
+                <input type="checkbox" id="check-login" class="toggle-check" />
+              </div>
+            </div>
+          </section>
 
-        <div class="settings-divider"></div>
-        <div class="settings-subhead-row">
-          <h3 class="settings-subhead">Providers &amp; Tints</h3>
-          <button type="button" class="btn-link btn-link-sm" id="btn-reset-tints">Reset colors</button>
-        </div>
-        <div class="provider-toggles" id="provider-toggles"></div>
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <h3 class="settings-subhead">Providers &amp; Tints</h3>
+              <button type="button" class="btn-link btn-link-sm" id="btn-reset-tints">Reset colors</button>
+            </div>
+            <div class="settings-card-body">
+              <div class="provider-toggles" id="provider-toggles"></div>
+            </div>
+          </section>
 
-        <div class="settings-divider"></div>
-        <div class="settings-subhead-row">
-          <h3 class="settings-subhead">Updates <span class="version-badge tabular" id="app-version"></span></h3>
-          <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
-        </div>
-        <div class="setting-row">
-          <span class="setting-label">Auto-check</span>
-          <div class="seg-group" role="group" aria-label="Automatically check GitHub releases">
-            <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="true">On</button>
-            <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="false">Off</button>
-          </div>
-        </div>
-        <div class="updater-settings-row" id="updater-settings-row">
-          <span class="acp-summary" id="updater-settings-msg">Checks GitHub Releases for 1-click updates.</span>
-          <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
-        </div>
+          <section class="settings-card">
+            <div class="settings-card-head">
+              <h3 class="settings-subhead">Updates <span class="version-badge tabular" id="app-version"></span></h3>
+              <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
+            </div>
+            <div class="settings-card-body">
+              <div class="setting-row">
+                <span class="setting-label">Auto-check</span>
+                <div class="seg-group" role="group" aria-label="Automatically check GitHub releases">
+                  <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="true">On</button>
+                  <button type="button" class="seg-btn" data-setting="autoCheckUpdates" data-value="false">Off</button>
+                </div>
+              </div>
+              <div class="updater-settings-row" id="updater-settings-row">
+                <span class="acp-summary" id="updater-settings-msg">Checks GitHub Releases for 1-click updates.</span>
+                <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
+              </div>
+            </div>
+          </section>
 
-        <div class="settings-divider"></div>
-        <div class="settings-subhead-row">
-          <h3 class="settings-subhead">ACP Registry</h3>
-          <button type="button" class="btn-discover" id="btn-acp-discover">Discover</button>
+          <section class="settings-card settings-card--wide">
+            <div class="settings-card-head">
+              <h3 class="settings-subhead">ACP Registry</h3>
+              <button type="button" class="btn-discover" id="btn-acp-discover">Discover</button>
+            </div>
+            <div class="settings-card-body">
+              <p class="acp-summary" id="acp-summary">Scan for installed CLIs, harnesses, and models.</p>
+              <div class="acp-list" id="acp-list"></div>
+            </div>
+          </section>
         </div>
-        <p class="acp-summary" id="acp-summary">Scan for installed CLIs, harnesses, and models.</p>
-        <div class="acp-list" id="acp-list"></div>
       </div>
     </section>
+
+    <div class="overflow-bar" id="overflow-bar" hidden>
+      <button type="button" class="overflow-btn" id="btn-scroll-more" aria-label="Scroll down to view more">
+        <span id="overflow-text">More below</span>
+      </button>
+      <button type="button" class="overflow-fit" id="btn-fit-height" title="Expand window to fit content within screen bounds">Fit</button>
+    </div>
   </div>
 
   <script src="app.js"></script>

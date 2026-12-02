@@ -58,6 +58,9 @@ const els = {
   btnEmptyDiscover: document.getElementById('btn-empty-discover'),
   btnEmptySettings: document.getElementById('btn-empty-settings'),
   settingsView: document.getElementById('settings-view'),
+  settingsHeader: document.getElementById('settings-header'),
+  settingsBody: document.getElementById('settings-body'),
+  settingsGrid: document.getElementById('settings-grid'),
   autosaveNote: document.getElementById('autosave-note'),
   btnSettingsClose: document.getElementById('btn-settings-close'),
   inputOpacity: document.getElementById('input-opacity'),
@@ -323,6 +326,7 @@ function renderAcpSection() {
 
     els.acpList.appendChild(wrap);
   }
+  if (state.settingsOpen) updateOverflowBar();
 }
 
 function applyConfigToDom(cfg) {
@@ -1051,7 +1055,23 @@ function renderClaimOverlay() {
 }
 
 function updateOverflowBar() {
-  if (state.settingsOpen || els.providerList.hidden) {
+  if (state.settingsOpen) {
+    const scroller = els.settingsBody;
+    if (!scroller) {
+      els.overflowBar.hidden = true;
+      return;
+    }
+    const remainingScroll = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+    if (remainingScroll <= 6) {
+      els.overflowBar.hidden = true;
+      return;
+    }
+    els.overflowText.textContent = 'More below';
+    els.overflowBar.hidden = false;
+    return;
+  }
+
+  if (els.providerList.hidden) {
     els.overflowBar.hidden = true;
     return;
   }
@@ -1085,7 +1105,24 @@ function updateSpaceAwareLayout() {
   else if (w < 275) els.shell.dataset.narrow = 'sm';
   else delete els.shell.dataset.narrow;
 
-  if (state.settingsOpen || els.providerList.hidden) {
+  if (h < 180) els.shell.dataset.short = 'true';
+  else delete els.shell.dataset.short;
+
+  if (state.settingsOpen) {
+    delete els.shell.dataset.fit;
+    els.providerList.style.zoom = '';
+    const sCols = w >= 740 ? 3 : w >= 480 ? 2 : 1;
+    if (els.settingsGrid) {
+      els.settingsGrid.style.setProperty('--settings-cols', String(sCols));
+    }
+    els.shell.dataset.settingsCols = String(sCols);
+    updateOverflowBar();
+    return;
+  }
+
+  delete els.shell.dataset.settingsCols;
+
+  if (els.providerList.hidden) {
     delete els.shell.dataset.fit;
     els.providerList.style.zoom = '';
     els.overflowBar.hidden = true;
@@ -1146,22 +1183,33 @@ function updateSpaceAwareLayout() {
 }
 
 function measureDesiredWindowHeight() {
+  const topH = document.querySelector('.topbar').offsetHeight;
+  els.overflowBar.hidden = true;
+
+  if (state.settingsOpen) {
+    const headerH = els.settingsHeader ? els.settingsHeader.offsetHeight : 0;
+    const bodyScrollH = els.settingsBody ? els.settingsBody.scrollHeight : 0;
+    const desired = topH + headerH + bodyScrollH + 2;
+    updateOverflowBar();
+    return desired;
+  }
+
   const prevFit = els.shell.dataset.fit;
   const prevZoom = els.providerList.style.zoom;
   delete els.shell.dataset.fit;
   els.providerList.style.zoom = '';
-  els.overflowBar.hidden = true;
-  const topH = document.querySelector('.topbar').offsetHeight;
   const bannerH = (els.updateBanner && !els.updateBanner.hidden) ? els.updateBanner.offsetHeight : 0;
   const padH = parseFloat(getComputedStyle(els.mainView).paddingTop || '8') * 2;
   const desired = topH + bannerH + els.providerList.scrollHeight + padH + 4;
   if (prevFit) els.shell.dataset.fit = prevFit;
   els.providerList.style.zoom = prevZoom;
+  updateOverflowBar();
   return desired;
 }
 
 function requestFitHeight(auto = false) {
-  if (state.settingsOpen || els.providerList.hidden) return;
+  if (auto && (state.settingsOpen || els.providerList.hidden)) return;
+  if (!state.settingsOpen && els.providerList.hidden) return;
   const desired = measureDesiredWindowHeight();
   window.usageWatch.fitHeight(desired, { auto });
 }
@@ -1195,6 +1243,10 @@ function setSettingsOpen(open) {
   els.mainView.hidden = state.settingsOpen;
   els.btnSettings.classList.toggle('is-active', state.settingsOpen);
   els.btnSettings.setAttribute('aria-expanded', String(state.settingsOpen));
+  if (state.settingsOpen && els.settingsBody) {
+    els.settingsBody.scrollTop = 0;
+  }
+  renderClaimOverlay();
   renderUpdaterUi();
   updateSpaceAwareLayout();
   if (!state.settingsOpen) scheduleAutoFit();
@@ -1264,7 +1316,9 @@ function wireEvents() {
   }
 
   els.btnScrollMore.addEventListener('click', () => {
-    els.mainView.scrollBy({ top: Math.max(80, els.mainView.clientHeight * 0.75), behavior: 'smooth' });
+    const scroller = state.settingsOpen ? els.settingsBody : els.mainView;
+    if (!scroller) return;
+    scroller.scrollBy({ top: Math.max(80, scroller.clientHeight * 0.75), behavior: 'smooth' });
   });
 
   els.btnFitHeight.addEventListener('click', () => {
@@ -1278,6 +1332,9 @@ function wireEvents() {
   }
 
   els.mainView.addEventListener('scroll', updateOverflowBar, { passive: true });
+  if (els.settingsBody) {
+    els.settingsBody.addEventListener('scroll', updateOverflowBar, { passive: true });
+  }
 
   const resizeObserver = new ResizeObserver(() => {
     updateSpaceAwareLayout();

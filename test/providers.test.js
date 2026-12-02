@@ -19,11 +19,13 @@ const { RateTracker, computePerfectRate, computeDivisions } = require('../src/co
 const {
   ActivityTracker,
   classifyAntigravityConversations,
+  classifyAntigravitySummaryRows,
   classifyClaudeTail,
   classifyCodexTail,
   classifyOpenCodeMessage,
   classifyCopilotTurn,
-  classifyCopilotEventsTail
+  classifyCopilotEventsTail,
+  stripWinExtendedPrefix
 } = require('../src/core/activity_tracker');
 const {
   AppUpdater,
@@ -366,26 +368,51 @@ test('ActivityTracker classifies Antigravity, Claude, Codex, OpenCode, and Copil
   assert.equal(agBusy.working, true);
   assert.equal(agBusy.activeCount, 2);
 
-  // Claude JSONL tail: active tool_use vs finished turn_duration/end_turn vs stale file
+  // Claude JSONL tail: active tool_use followed by real mid-turn metadata MUST stay working!
   assert.equal(classifyClaudeTail([
     JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }),
-    JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use' }] } })
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use' }] } }),
+    JSON.stringify({ type: 'last-prompt' }),
+    JSON.stringify({ type: 'custom-title' }),
+    JSON.stringify({ type: 'agent-name' }),
+    JSON.stringify({ type: 'session-owner' }),
+    JSON.stringify({ type: 'atis-latch' }),
+    JSON.stringify({ type: 'attachment' })
   ], now - 2000, now).working, true);
 
+  // Claude thinking-only assistant block stays working until final text/stop hook
+  assert.equal(classifyClaudeTail([
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'thinking' }] } })
+  ], now - 1000, now).working, true);
+
+  // Claude end_turn + stop_hook_summary + trailing metadata clears cleanly to idle
   assert.equal(classifyClaudeTail([
     JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text' }] } }),
     JSON.stringify({ type: 'attachment' }),
     JSON.stringify({ type: 'system', subtype: 'stop_hook_summary' }),
+    JSON.stringify({ type: 'last-prompt' }),
     JSON.stringify({ type: 'cost-state' })
   ], now - 1000, now).working, false);
 
   assert.equal(classifyClaudeTail([
     JSON.stringify({ type: 'progress' })
-  ], now - 180_000, now).working, false); // stale without live PID
+  ], now - 6 * 60_000, now).working, false); // stale without live PID (>5m)
 
   assert.equal(classifyClaudeTail([
     JSON.stringify({ type: 'progress' })
-  ], now - 180_000, now, { hasLiveSessionPid: true }).working, true); // allowed while PID alive
+  ], now - 6 * 60_000, now, { hasLiveSessionPid: true }).working, true); // allowed while PID alive (<10m)
+
+  // Antigravity conversation_summaries.db rows (including nested subagent / not_fully_idle)
+  assert.equal(classifyAntigravitySummaryRows([
+    { status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0, killed: 0, nesting_depth: 0, last_modified_time: '2026-12-01 18:29:59+00:00' }
+  ], now).working, false);
+  const agSub = classifyAntigravitySummaryRows([
+    { status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 1, killed: 0, nesting_depth: 1, last_modified_time: '2026-12-01 18:29:59+00:00' }
+  ], now);
+  assert.equal(agSub.working, true);
+  assert.equal(agSub.detail, 'Task running');
+
+  assert.equal(stripWinExtendedPrefix('\\\\?\\C:\\Users\\Test\\.codex\\sessions\\r.jsonl'), 'C:\\Users\\Test\\.codex\\sessions\\r.jsonl');
 
   // Codex rollout JSONL tail: task_started/function_call vs task_complete
   assert.equal(classifyCodexTail([
@@ -461,6 +488,29 @@ test('ActivityTracker detects live Claude and Codex session files from disk and 
     const idle = await tracker.poll(['claude', 'codex'], Date.now());
     assert.equal(idle.claude.working, false);
     assert.equal(idle.codex.working, false);
+
+    // Subagent JSONL inside <sessionId>/subagents/ is also detected
+    const subDir = path.join(claudeDir, 'sess-1', 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+    const subFile = path.join(subDir, 'agent-1.jsonl');
+    fs.writeFileSync(subFile, JSON.stringify({ type: 'user', message: { role: 'user', content: 'subtask' } }) + '\n');
+    tracker.lastClaudeScan = 0; // force rescan
+    const subBusy = await tracker.poll(['claude'], Date.now());
+    assert.equal(subBusy.claude.working, true);
+    assert.equal(subBusy.claude.detail, 'Subagent running');
+
+    // Resumed Codex thread from an older date folder is detected via state_5.sqlite
+    const oldCodexDir = path.join(tmpHome, '.codex', 'sessions', '2025', '01', '10');
+    fs.mkdirSync(oldCodexDir, { recursive: true });
+    const oldRollout = path.join(oldCodexDir, 'rollout-old.jsonl');
+    fs.writeFileSync(oldRollout, JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }) + '\n');
+    const { DatabaseSync } = require('node:sqlite');
+    const stateDb = new DatabaseSync(path.join(tmpHome, '.codex', 'state_5.sqlite'));
+    stateDb.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER, updated_at_ms INTEGER)');
+    stateDb.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)').run('t1', '\\\\?\\' + oldRollout, Math.floor(Date.now() / 1000), Date.now());
+    stateDb.close();
+    const oldThreadBusy = await tracker.poll(['codex'], Date.now());
+    assert.equal(oldThreadBusy.codex.working, true);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
