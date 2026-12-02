@@ -737,9 +737,82 @@ summary:focus-visible {
 }
 
 .meter-fill {
+  position: relative;
+  overflow: hidden;
   height: 100%;
   border-radius: inherit;
   transition: width 220ms ease;
+}
+
+/* Minimal specular light glint sweeping down the active usage bar itself */
+.provider-card.is-working .meter-fill:not(.is-gated)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.2) 25%,
+    rgba(255, 255, 255, 0.6) 50%,
+    rgba(255, 255, 255, 0.2) 75%,
+    transparent 100%
+  );
+  transform: translateX(250%);
+  animation: meter-sweep-down 2.2s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+  pointer-events: none;
+}
+
+[data-theme="light"] .provider-card.is-working .meter-fill:not(.is-gated)::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 25%,
+    rgba(255, 255, 255, 0.72) 50%,
+    rgba(255, 255, 255, 0.28) 75%,
+    transparent 100%
+  );
+}
+
+.shell[data-display-mode="used"] .provider-card.is-working .meter-fill:not(.is-gated)::after {
+  transform: translateX(-120%);
+  animation-name: meter-sweep-up;
+}
+
+@keyframes meter-sweep-down {
+  0% {
+    transform: translateX(250%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  78% {
+    opacity: 0.95;
+  }
+  92%,
+  100% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+}
+
+@keyframes meter-sweep-up {
+  0% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  78% {
+    opacity: 0.95;
+  }
+  92%,
+  100% {
+    transform: translateX(250%);
+    opacity: 0;
+  }
 }
 
 .meter-fill.lvl-ok { background: var(--ok); }
@@ -1546,7 +1619,11 @@ summary:focus-visible {
     transition: none;
   }
   .icon-btn.is-loading .refresh-glyph,
-  .working-dot::after {
+  .working-dot::after,
+  .provider-card.is-working .meter-fill::after {
     animation: none;
+  }
+  .provider-card.is-working .meter-fill::after {
+    display: none;
   }
 }

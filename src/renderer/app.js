@@ -333,6 +333,7 @@ function applyConfigToDom(cfg) {
   if (!cfg) return;
   const ui = cfg.ui || {};
   document.documentElement.dataset.theme = ui.theme === 'light' ? 'light' : 'dark';
+  els.shell.dataset.displayMode = ui.displayMode === 'used' ? 'used' : 'remaining';
   els.shell.classList.toggle('is-compact', Boolean(ui.compact));
 
   els.btnPin.classList.toggle('is-active', Boolean(ui.pinned));
