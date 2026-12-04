@@ -11,7 +11,8 @@ const DEFAULT_TINTS = {
   claude: '#E08B67',
   codex: '#4ADE80',
   copilot: '#A78BFA',
-  cursor: '#38BDF8'
+  cursor: '#38BDF8',
+  capy: '#F59E0B'
 };
 
 const DEFAULT_CONFIG = {
@@ -34,7 +35,8 @@ const DEFAULT_CONFIG = {
     claude: { enabled: true, tint: DEFAULT_TINTS.claude },
     codex: { enabled: true, tint: DEFAULT_TINTS.codex },
     copilot: { enabled: true, tint: DEFAULT_TINTS.copilot },
-    cursor: { enabled: true, tint: DEFAULT_TINTS.cursor }
+    cursor: { enabled: true, tint: DEFAULT_TINTS.cursor },
+    capy: { enabled: true, token: '', tint: DEFAULT_TINTS.capy }
   },
   acp: {
     enabledAgents: {}, // { [acpAgentId]: boolean }

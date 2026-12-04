@@ -3,7 +3,8 @@ const AUTO_PROVIDERS = [
   { id: 'claude', label: 'Claude Code / Pro', defaultTint: '#E08B67' },
   { id: 'codex', label: 'ChatGPT / Codex', defaultTint: '#4ADE80' },
   { id: 'copilot', label: 'GitHub Copilot', defaultTint: '#A78BFA' },
-  { id: 'cursor', label: 'Cursor IDE', defaultTint: '#38BDF8' }
+  { id: 'cursor', label: 'Cursor IDE', defaultTint: '#38BDF8' },
+  { id: 'capy', label: 'Capy', defaultTint: '#F59E0B' }
 ];
 
 const TINT_SWATCHES = [

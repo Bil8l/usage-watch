@@ -9,6 +9,7 @@ const { ClaudeProvider } = require('../src/core/providers/claude');
 const { CodexProvider } = require('../src/core/providers/codex');
 const { CopilotProvider } = require('../src/core/providers/copilot');
 const { CursorProvider } = require('../src/core/providers/cursor');
+const { CapyProvider, formatMoney, formatTokens, utcMonthWindow, reportMatchesWindow } = require('../src/core/providers/capy');
 const { deriveBinaryNames, validateAgentEntry } = require('../src/core/acp_registry');
 const { sanitizeSvg } = require('../src/core/icon_cache');
 const { ResetCreditCoordinator } = require('../src/core/reset_coordinator');
@@ -212,6 +213,82 @@ test('Copilot reads real quota_snapshots and omits has_quota=false tiers', () =>
   assert.equal(payload.sections[0].buckets[0].label, 'Chat');
   assert.equal(payload.sections[0].buckets[0].remainingPct, 75.5);
   assert.equal(payload.sections[0].buckets[0].detail, '151 / 200 left');
+});
+
+test('Capy parses balance and period report, drops non-finite values, and omits the card without a token', () => {
+  const prov = new CapyProvider({ cacheDir: os.tmpdir() });
+  const payload = prov.normalize({
+    balance: {
+      currency: 'USD',
+      remainingDollars: 123.5,
+      unlimited: false,
+      periodStart: '2026-12-01T00:00:00Z',
+      periodEnd: '2027-01-01T00:00:00Z'
+    },
+    report: {
+      from: '2026-12-01T00:00:00Z',
+      to: '2026-12-04T00:00:00Z',
+      totals: {
+        llmDollars: 12.34,
+        imageDollars: 0.5,
+        vmDollars: 3.16,
+        totalDollars: 16,
+        standaloneTokenFeeDollars: 0,
+        billedDollars: 16
+      },
+      tokens: { inputTokens: 1500000, outputTokens: 34000, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    }
+  }, {}, 1764800000000);
+
+  assert.equal(payload.id, 'capy');
+  assert.equal(payload.sections[0].buckets[0].label, 'Credit Balance');
+  assert.equal(payload.sections[0].buckets[0].remainingPct, null);
+  assert.equal(payload.sections[0].buckets[0].detail, '$123.50 spendable left');
+  const usage = payload.sections[0].buckets[1];
+  assert.equal(usage.label, 'Period Usage');
+  assert.equal(usage.detail, '$16.00 billed · LLM $12.34 · VM $3.16 · Img $0.50');
+  assert.equal(usage.resetAt, '2027-01-01T00:00:00.000Z');
+  const tokens = payload.sections[0].buckets[2];
+  assert.equal(tokens.detail, '1.5M in · 34.0k out');
+
+  // Unlimited plan renders an honest unlimited bucket instead of a fake bar
+  const unlimited = prov.normalize({
+    balance: { currency: 'USD', remainingDollars: null, unlimited: true, periodStart: '2026-12-01T00:00:00Z', periodEnd: '2027-01-01T00:00:00Z' }
+  });
+  assert.equal(unlimited.plan, 'Unlimited');
+  assert.equal(unlimited.sections[0].buckets[0].unlimited, true);
+
+  // Non-finite wire values ("Infinity"/"NaN") are never rendered
+  assert.equal(prov.normalize({
+    balance: { currency: 'USD', remainingDollars: 'Infinity', unlimited: false, periodStart: null, periodEnd: null }
+  }), null);
+
+  // Overdrawn balance is flagged, not shown as healthy
+  const overdrawn = prov.normalize({
+    balance: { currency: 'USD', remainingDollars: -2, unlimited: false, periodStart: null, periodEnd: null }
+  });
+  assert.equal(overdrawn.sections[0].buckets[0].blockedBy, 'Balance overdrawn');
+
+  // Without a configured key the provider stays silent (no card)
+  const saved = process.env.CAPY_API_KEY;
+  delete process.env.CAPY_API_KEY;
+  const bare = new CapyProvider({ cacheDir: os.tmpdir() });
+  assert.equal(bare.resolveToken(), null);
+  if (saved !== undefined) process.env.CAPY_API_KEY = saved;
+
+  // A cached report may only be reused when it covers a sub-window of the requested
+  // period: a clamped echo (to capped at "now") still matches, a prior period does not
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), true);
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2026-12-04T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), true);
+  assert.equal(reportMatchesWindow({ from: '2026-11-01T00:00:00Z', to: '2026-12-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), false);
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2027-02-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), false);
+  assert.equal(reportMatchesWindow(null, { from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }), false);
+
+  assert.equal(formatMoney(1234567.89), '$1234.6k');
+  assert.equal(formatTokens(0), null);
+  const win = utcMonthWindow(Date.UTC(2026, 11, 15));
+  assert.equal(win.from, '2026-12-01T00:00:00.000Z');
+  assert.equal(win.to, '2027-01-01T00:00:00.000Z');
 });
 
 test('Cursor computes accurate billing cycle from startOfMonth and skips invalid payloads', () => {
