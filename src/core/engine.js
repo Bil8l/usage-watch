@@ -14,6 +14,7 @@ const { ClaudeProvider } = require('./providers/claude');
 const { CodexProvider } = require('./providers/codex');
 const { CopilotProvider } = require('./providers/copilot');
 const { CursorProvider } = require('./providers/cursor');
+const { CapyProvider } = require('./providers/capy');
 const { AcpRegistry } = require('./acp_registry');
 const { IconCache } = require('./icon_cache');
 const { ResetCreditCoordinator } = require('./reset_coordinator');
@@ -94,6 +95,9 @@ class QuotaEngine {
     }
     if (p.cursor?.enabled !== false) {
       tasks.push({ id: 'cursor', run: () => new CursorProvider({ token: p.cursor?.token }).fetch(opts) });
+    }
+    if (p.capy?.enabled !== false) {
+      tasks.push({ id: 'capy', run: () => new CapyProvider({ token: p.capy?.token }).fetch(opts) });
     }
 
     return tasks;

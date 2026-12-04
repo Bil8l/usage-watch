@@ -22,6 +22,7 @@ const FALLBACK_ICONS = {
   codex: '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35"/><path d="M6.2 5.6L4.2 8L6.2 10.4M9.8 5.6L11.8 8L9.8 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   copilot: '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="2.2" y="4.2" width="11.6" height="7.6" rx="3" stroke="currentColor" stroke-width="1.35"/><circle cx="6" cy="8" r="1.1" fill="currentColor"/><circle cx="10" cy="8" r="1.1" fill="currentColor"/></svg>',
   cursor: '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3 2.2L13.2 7.5L8.4 9L6.8 13.8L3 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>',
+  capy: '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="2.2" y="4.6" width="11.6" height="8" rx="3.4" stroke="currentColor" stroke-width="1.35"/><path d="M4.6 4.9V3.2M11.4 4.9V3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.9" cy="8" r="0.9" fill="currentColor"/><circle cx="10.1" cy="8" r="0.9" fill="currentColor"/></svg>',
   default: '<svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" stroke="currentColor" stroke-width="1.35"/><path d="M5 6.4L7.2 8.2L5 10M8.5 10H11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 };
 

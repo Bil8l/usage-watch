@@ -55,7 +55,10 @@ Drag any edge or corner to fit your workflow — a slim vertical widget tucked b
 | **ChatGPT / OpenAI Codex** | Local Codex/ChatGPT session (`~/.codex/auth.json` → `/backend-api/wham/usage`) | Real plan tier (`Free` / `Go` / `Plus` / `Pro` / `Team`), dynamic window labels (`3h` / `5h` / `Weekly` / `Monthly`), **banked reset ticket badge & direct Claim Reset** |
 | **GitHub Copilot** | Local Copilot config or `gh auth token` → `/copilot_internal/user` | Real `quota_snapshots` (`chat`, `completions`, `premium_interactions`) with exact `remaining / entitlement` counts and reset date |
 | **Cursor IDE** | Local `state.vscdb` via Node's built-in `node:sqlite` → `/api/usage` | Fast requests remaining and real `startOfMonth` billing cycle reset |
+| **Capy** | Official Capy API (`/api/v1/usage/balance` + `/api/v1/usage`) with an org API key; auto-detects the Capy desktop install (`%LOCALAPPDATA%\Programs\Capy\Capy.exe` on Windows) | Spendable credit balance (`unlimited` plans flagged), billed LLM / image / machine totals for the subscription period, and input / output token counts with period reset countdown |
 | **ACP Registry Harnesses** | Official [ACP Registry](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json) + local `PATH`/home scan + JSON-RPC `stdio` probe | Detects newly installed CLIs/harnesses (e.g., OpenCode, Kiro CLI, Gemini CLI, Goose, Cline), auto-fetches logos, probes ACP capabilities |
+
+**Capy setup**: mint an org API key in Capy's **Settings → API**, then set it as `providers.capy.token` in `~/.config/LiveUsageWatch/config.json` or as the `CAPY_API_KEY` environment variable. The Capy desktop app is detected automatically for install status; its local device credentials are never read, and the card stays hidden until a real key is configured.
 
 ### Perfect Rate & Workload Pacing
 Every timed usage bar includes subtle **equal-part divisions** and a live **Perfect Rate pace marker** so you can read your workload at a glance without doing mental math:
