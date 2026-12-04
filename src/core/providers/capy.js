@@ -281,15 +281,33 @@ class CapyProvider {
       ? { from: periodStart, to: periodEnd }
       : utcMonthWindow(now);
 
-    const reportRes = await this.fetchUsageReport(window.from, window.to);
-    const payload = {
-      balance,
-      report: reportRes.ok && reportRes.json ? reportRes.json : null
-    };
+    // Keep the last good report on hand so a report failure can't erase it
+    const prevCache = readJsonSafe(this.cachePath);
+    const prevReport = prevCache && prevCache.data ? prevCache.data.report : null;
 
-    clearBackoff(this.backoffPath);
+    const reportRes = await this.fetchUsageReport(window.from, window.to);
+
+    let report = null;
+    let status = 'live';
+    let statusDetail = '';
+    if (reportRes.ok && reportRes.json) {
+      report = reportRes.json;
+      clearBackoff(this.backoffPath);
+    } else {
+      // Balance succeeded but the report failed: preserve the cached report, surface
+      // the degraded state, and honor backoff so rate-limited polling doesn't continue
+      if (reportRes.status === 429) {
+        const retrySec = Number(reportRes.headers['retry-after']) || 0;
+        recordBackoff(this.backoffPath, retrySec, now);
+      }
+      report = prevReport;
+      status = 'error';
+      statusDetail = `Usage report unavailable (HTTP ${reportRes.status || 'network'})`;
+    }
+
+    const payload = { balance, report };
     writeJsonSafe(this.cachePath, { fetchedAt: now, data: payload });
-    return this.normalize(payload, { fetchedAt: now, status: 'live', source: 'usage_api' }, now);
+    return this.normalize(payload, { fetchedAt: now, status, statusDetail, source: 'usage_api' }, now);
   }
 }
 
