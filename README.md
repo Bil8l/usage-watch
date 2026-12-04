@@ -26,7 +26,7 @@ Tuck it into the corner of any monitor or stretch it into a slim top bar. No tel
 Most quota widgets either eat half your monitor, poll endpoints so aggressively they trigger rate limits, or quietly fabricate `100%` when an auth token expires. **Usage Watch** is built around four rules:
 
 1. **Honest numbers only** — Reads real local RPCs, CLI control channels, and official quota endpoints. Never fabricates `100%` or invents non-existent windows when a provider is offline or rate-limited.
-2. **Space-aware at every window size** — Automatically reflows horizontally (`1` to `4` columns), switches cleanly between Standard and Compact density with pixel-aligned bars, auto-fits height, and scales down dynamically so models never clip out of the window's real estate.
+2. **Space-aware at every window size** — Automatically reflows horizontally (`1` to `4` columns), switches cleanly between Standard and Compact density with pixel-aligned bars, auto-fits height without ever shrinking text, and scrolls gracefully when a window is too short.
 3. **Zero-config detection + ACP Registry** — Detects installed AI tools automatically, syncs with the official Agent Client Protocol (ACP) Registry, auto-fetches sanitized monochrome SVG logos, and supports live ACP JSON-RPC `stdio` capability probing.
 4. **100% local & private** — Zero analytics, zero update phone-home, zero promotional banners, zero third-party branding. Credentials never leave your machine except to authenticate with their own official provider API.
 
@@ -42,7 +42,7 @@ Drag any edge or corner to fit your workflow — a slim vertical widget tucked b
 
 - **Horizontal reflow**: Automatically adapts column count from `1` column up to `4` columns side-by-side.
 - **Aligned compact meters**: Uniform 4-column grid (`label | progress bar | countdown | percentage`) so every bar starts and ends on the exact same vertical lines across every provider.
-- **Auto-fit & screen clamping**: Remembers multi-monitor position/size, snaps to any corner (`TL`, `TR`, `BL`, `BR`), and clamps strictly inside the active display's `workArea` so it never hides behind the taskbar or gets lost if a monitor disconnects.
+- **Readable auto-fit**: Auto-fit adjusts the window height to its content (with a deadband so it never jitters) but never scales text below 100% — when the window is too short, the list scrolls behind a "N more below" overflow bar instead of shrinking. Remembers multi-monitor position/size, snaps to any corner (`TL`, `TR`, `BL`, `BR`), and clamps strictly inside the active display's `workArea` so it never hides behind the taskbar or gets lost if a monitor disconnects.
 
 ---
 

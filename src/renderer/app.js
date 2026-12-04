@@ -1111,8 +1111,6 @@ function updateSpaceAwareLayout() {
   else delete els.shell.dataset.short;
 
   if (state.settingsOpen) {
-    delete els.shell.dataset.fit;
-    els.providerList.style.zoom = '';
     const sCols = w >= 740 ? 3 : w >= 480 ? 2 : 1;
     if (els.settingsGrid) {
       els.settingsGrid.style.setProperty('--settings-cols', String(sCols));
@@ -1125,14 +1123,10 @@ function updateSpaceAwareLayout() {
   delete els.shell.dataset.settingsCols;
 
   if (els.providerList.hidden) {
-    delete els.shell.dataset.fit;
-    els.providerList.style.zoom = '';
     els.overflowBar.hidden = true;
     return;
   }
 
-  // Reset dynamic zoom before measuring natural layout
-  els.providerList.style.zoom = '';
   els.overflowBar.hidden = true;
 
   const provCount = Math.max(1, els.providerList.children.length);
@@ -1152,35 +1146,10 @@ function updateSpaceAwareLayout() {
   if (!spanMulti && perColWidth >= 340) els.shell.dataset.wideSections = 'true';
   else delete els.shell.dataset.wideSections;
 
-  // 2. Respect explicit Standard vs Compact density first; only escalate to micro inline
-  //    when content genuinely overflows the window's real estate vertically.
-  delete els.shell.dataset.fit;
-
-  const availH = els.mainView.clientHeight;
-  const neededNormal = els.mainView.scrollHeight;
-
-  if (neededNormal > availH + 2) {
-    // Engage compact micro layout if still overflowing
-    els.shell.dataset.fit = 'micro';
-    const neededMicro = els.mainView.scrollHeight;
-    if (neededMicro > availH + 2 && availH > 40) {
-      // Dynamically scale content down cleanly so ZERO models clip out of screen real estate
-      const padH = parseFloat(getComputedStyle(els.mainView).paddingTop || '6') * 2;
-      const listH = Math.max(1, els.providerList.scrollHeight);
-      const targetH = Math.max(24, availH - padH - 2);
-      const scale = Math.max(0.42, Math.min(1, targetH / listH));
-      if (scale < 0.99) {
-        els.providerList.style.zoom = String(Math.round(scale * 1000) / 1000);
-        // Fine-tune once if zooming altered wrapping slightly
-        if (els.mainView.scrollHeight > els.mainView.clientHeight + 2) {
-          const refine = Math.max(0.38, Math.min(scale, scale * (els.mainView.clientHeight / els.mainView.scrollHeight) - 0.01));
-          els.providerList.style.zoom = String(Math.round(refine * 1000) / 1000);
-        }
-      }
-    }
-  }
-
-  // Only show overflow bar if even at 0.55x micro scale items still extend below
+  // 2. Content is never scaled or shrunk to squeeze into the window — text stays
+  //    at its full, readable size. When the window is too short the list scrolls
+  //    and the overflow bar reports what's hidden; with auto-fit enabled the
+  //    window itself grows to fit (capped by the screen) instead.
   updateOverflowBar();
 }
 
@@ -1196,15 +1165,9 @@ function measureDesiredWindowHeight() {
     return desired;
   }
 
-  const prevFit = els.shell.dataset.fit;
-  const prevZoom = els.providerList.style.zoom;
-  delete els.shell.dataset.fit;
-  els.providerList.style.zoom = '';
   const bannerH = (els.updateBanner && !els.updateBanner.hidden) ? els.updateBanner.offsetHeight : 0;
   const padH = parseFloat(getComputedStyle(els.mainView).paddingTop || '8') * 2;
   const desired = topH + bannerH + els.providerList.scrollHeight + padH + 4;
-  if (prevFit) els.shell.dataset.fit = prevFit;
-  els.providerList.style.zoom = prevZoom;
   updateOverflowBar();
   return desired;
 }
