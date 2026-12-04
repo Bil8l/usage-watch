@@ -276,9 +276,12 @@ test('Capy parses balance and period report, drops non-finite values, and omits 
   assert.equal(bare.resolveToken(), null);
   if (saved !== undefined) process.env.CAPY_API_KEY = saved;
 
-  // A cached report may only be reused when it covers the exact requested window
+  // A cached report may only be reused when it covers a sub-window of the requested
+  // period: a clamped echo (to capped at "now") still matches, a prior period does not
   assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), true);
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2026-12-04T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), true);
   assert.equal(reportMatchesWindow({ from: '2026-11-01T00:00:00Z', to: '2026-12-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), false);
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2027-02-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), false);
   assert.equal(reportMatchesWindow(null, { from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }), false);
 
   assert.equal(formatMoney(1234567.89), '$1234.6k');

@@ -90,15 +90,22 @@ function utcMonthWindow(now = Date.now()) {
 }
 
 /**
- * True when a cached usage report covers exactly the requested window, so it is
- * safe to fall back to on a transient report failure.
+ * True when a cached usage report covers a sub-window of the requested period, so
+ * it is safe to fall back to on a transient report failure. The API may clamp the
+ * echoed window (e.g. `to` capped at the current time for an in-progress period),
+ * so this checks containment of the report's window rather than exact equality —
+ * while still rejecting any report from a prior period (its start precedes the
+ * requested window's start).
  */
 function reportMatchesWindow(report, win) {
   if (!report || typeof report !== 'object') return false;
   const from = toTimestampMs(report.from);
   const to = toTimestampMs(report.to);
-  if (from === null || to === null) return false;
-  return from === toTimestampMs(win.from) && to === toTimestampMs(win.to);
+  const winFrom = toTimestampMs(win.from);
+  const winTo = toTimestampMs(win.to);
+  if (from === null || to === null || winFrom === null || winTo === null) return false;
+  // Daily usage buckets can extend one day past a period end; allow that slack
+  return from >= winFrom && to <= winTo + 24 * 3600 * 1000;
 }
 
 class CapyProvider {
