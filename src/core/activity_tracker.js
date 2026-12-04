@@ -43,6 +43,17 @@ const CLAUDE_TERMINAL_STOP_REASONS = new Set([
   'max_tokens'
 ]);
 
+// Live session-file statuses (Claude Code >= 2.1 sdk-cli) that mean a turn is
+// actually in flight. Deliberately excludes 'idle', 'waiting' (permission
+// prompt pending — the turn is paused, not working) and 'shell'.
+const CLAUDE_ACTIVE_SESSION_STATUSES = new Set([
+  'working',
+  'running',
+  'busy',
+  'processing',
+  'active'
+]);
+
 const CODEX_TERMINAL_EVENTS = new Set([
   'task_complete',
   'turn_aborted',
@@ -796,7 +807,7 @@ class ActivityTracker {
     // trust the status field for live PIDs the transcript scan couldn't see.
     for (const [sid, info] of liveStatuses) {
       if (countedSessions.has(sid)) continue;
-      if (!info.status || info.status === 'idle') continue;
+      if (!CLAUDE_ACTIVE_SESSION_STATUSES.has(info.status)) continue;
       if (info.statusUpdatedAt && (now - info.statusUpdatedAt) > CLAUDE_LIVE_PID_STALE_MS) continue;
       activeCount += 1;
       if (!detail) detail = info.status.charAt(0).toUpperCase() + info.status.slice(1);
