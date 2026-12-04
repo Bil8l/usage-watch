@@ -265,7 +265,11 @@ function fitWindowToHeight(desiredHeight, opts = {}) {
   const wa = display.workArea;
   const maxH = wa.height - MARGIN * 2;
   const nextH = Math.max(MIN_HEIGHT, Math.min(maxH, Math.ceil(desiredHeight)));
-  if (Math.abs(nextH - cur.height) < 6) return;
+
+  // Automatic fits only react to meaningful changes (24px) so the window doesn't
+  // jitter as content shifts between polls; the manual Fit button stays exact.
+  const deadband = opts.auto ? 24 : 6;
+  if (Math.abs(nextH - cur.height) < deadband) return;
 
   // Keep bottom edge anchored if window sits in the bottom half of the display
   const midY = cur.y + cur.height / 2;
