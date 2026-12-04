@@ -43,6 +43,17 @@ const CLAUDE_TERMINAL_STOP_REASONS = new Set([
   'max_tokens'
 ]);
 
+// Live session-file statuses (Claude Code >= 2.1 sdk-cli) that mean a turn is
+// actually in flight. Deliberately excludes 'idle', 'waiting' (permission
+// prompt pending — the turn is paused, not working) and 'shell'.
+const CLAUDE_ACTIVE_SESSION_STATUSES = new Set([
+  'working',
+  'running',
+  'busy',
+  'processing',
+  'active'
+]);
+
 const CODEX_TERMINAL_EVENTS = new Set([
   'task_complete',
   'turn_aborted',
@@ -656,12 +667,14 @@ class ActivityTracker {
   getClaudeSessionStates() {
     const liveIds = new Set();
     const deadIds = new Set();
+    // sessionId -> { status, statusUpdatedAt } for live daemon-era sessions
+    const liveStatuses = new Map();
     const sessDir = path.join(this.homeDir, '.claude', 'sessions');
     let files;
     try {
       files = fs.readdirSync(sessDir);
     } catch {
-      return { liveIds, deadIds };
+      return { liveIds, deadIds, liveStatuses };
     }
     for (const f of files) {
       if (!f.endsWith('.json')) continue;
@@ -670,11 +683,15 @@ class ActivityTracker {
       const sid = String(data.sessionId);
       if (isPidAlive(data.pid)) {
         liveIds.add(sid);
+        liveStatuses.set(sid, {
+          status: typeof data.status === 'string' ? data.status : '',
+          statusUpdatedAt: Number(data.statusUpdatedAt) || 0
+        });
       } else {
         deadIds.add(sid);
       }
     }
-    return { liveIds, deadIds };
+    return { liveIds, deadIds, liveStatuses };
   }
 
   refreshClaudeHotFiles(now, force = false) {
@@ -736,7 +753,7 @@ class ActivityTracker {
 
   checkClaude(now = Date.now()) {
     this.pruneWatchedFiles(this.watchedClaudeFiles, now);
-    const { liveIds: liveSessionIds, deadIds: deadSessionIds } = this.getClaudeSessionStates();
+    const { liveIds: liveSessionIds, deadIds: deadSessionIds, liveStatuses } = this.getClaudeSessionStates();
     const knownIds = new Set(this.claudeHotFiles.map((f) => f.sessionId));
     let hasUnseenLiveSession = false;
     for (const id of liveSessionIds) {
@@ -765,6 +782,7 @@ class ActivityTracker {
 
     let activeCount = 0;
     let detail = '';
+    const countedSessions = new Set();
 
     for (const item of candidateMap.values()) {
       const hasLivePid = liveSessionIds.has(item.sessionId);
@@ -780,7 +798,19 @@ class ActivityTracker {
       if (res.working) {
         activeCount += 1;
         if (!detail) detail = item.isSubagent ? 'Subagent running' : (res.detail || 'Working');
+        countedSessions.add(item.sessionId);
       }
+    }
+
+    // Daemon-era sessions (Claude Code >= 2.1 `sdk-cli`) report live turn state in
+    // their session file and may never write a project transcript while running —
+    // trust the status field for live PIDs the transcript scan couldn't see.
+    for (const [sid, info] of liveStatuses) {
+      if (countedSessions.has(sid)) continue;
+      if (!CLAUDE_ACTIVE_SESSION_STATUSES.has(info.status)) continue;
+      if (info.statusUpdatedAt && (now - info.statusUpdatedAt) > CLAUDE_LIVE_PID_STALE_MS) continue;
+      activeCount += 1;
+      if (!detail) detail = info.status.charAt(0).toUpperCase() + info.status.slice(1);
     }
 
     if (activeCount > 0) {

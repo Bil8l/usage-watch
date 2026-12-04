@@ -698,3 +698,43 @@ test('GitHub AppUpdater parses repo slugs, compares semver, enforces HTTPS allow
     launchPath: 'C:\\Tools\\win-unpacked\\Usage Watch.exe'
   });
 });
+
+test('Claude live session status lights the working dot for in-flight turns only', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uw-session-status-'));
+  try {
+    const sessDir = path.join(tmp, '.claude', 'sessions');
+    fs.mkdirSync(sessDir, { recursive: true });
+    const now = Date.now();
+    const writeSession = (status) => {
+      fs.writeFileSync(path.join(sessDir, '9999.json'), JSON.stringify({
+        pid: process.pid,
+        sessionId: 'live-status-1',
+        status,
+        statusUpdatedAt: now,
+        updatedAt: now
+      }));
+    };
+
+    const tracker = new ActivityTracker({ homeDir: tmp });
+
+    writeSession('working');
+    assert.deepEqual(tracker.checkClaude(now), { working: true, activeCount: 1, detail: 'Working' });
+
+    writeSession('running');
+    assert.equal(tracker.checkClaude(now).working, true);
+
+    writeSession('idle');
+    assert.deepEqual(tracker.checkClaude(now), { working: false });
+
+    writeSession('waiting');
+    assert.deepEqual(tracker.checkClaude(now), { working: false }, 'permission-prompt waiting is not working');
+
+    writeSession('shell');
+    assert.deepEqual(tracker.checkClaude(now), { working: false });
+
+    writeSession('some-future-status');
+    assert.deepEqual(tracker.checkClaude(now), { working: false }, 'unknown statuses stay dark');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

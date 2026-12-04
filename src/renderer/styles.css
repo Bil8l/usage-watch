@@ -359,6 +359,7 @@ summary:focus-visible {
   border-radius: 7px;
   padding: 8px 9px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .provider-card.has-tint {
@@ -917,138 +918,121 @@ summary:focus-visible {
 }
 
 /* =========================================================================
-   Compact Density & Micro Auto-Fit
+   Compact Density
    Fixed uniform columns so EVERY percentage bar aligns cleanly on the left
    and right across all providers with consistent spacing!
    ========================================================================= */
-.shell.is-compact .content,
-.shell[data-fit="micro"] .content {
+.shell.is-compact .content {
   padding: 6px;
 }
 
-.shell.is-compact .provider-list,
-.shell[data-fit="micro"] .provider-list {
+.shell.is-compact .provider-list {
   gap: 5px;
 }
 
-.shell.is-compact .provider-card,
-.shell[data-fit="micro"] .provider-card {
+.shell.is-compact .provider-card {
   padding: 6px 8px;
   border-radius: 6px;
 }
 
-.shell.is-compact .provider-head,
-.shell[data-fit="micro"] .provider-head {
+.shell.is-compact .provider-head {
   margin-bottom: 4px;
 }
 
-.shell.is-compact .provider-name,
-.shell[data-fit="micro"] .provider-name {
+.shell.is-compact .provider-name {
   font-size: 11.5px;
 }
 
-.shell.is-compact .provider-plan,
-.shell[data-fit="micro"] .provider-plan {
+.shell.is-compact .provider-plan {
   font-size: 10px;
 }
 
-.shell.is-compact .working-dot,
-.shell[data-fit="micro"] .working-dot {
+.shell.is-compact .working-dot {
   width: 6px;
   height: 6px;
 }
 
-.shell.is-compact .provider-sections,
-.shell[data-fit="micro"] .provider-sections {
+.shell.is-compact .provider-sections {
   gap: 5px;
 }
 
-.shell.is-compact .section-block + .section-block,
-.shell[data-fit="micro"] .section-block + .section-block {
+.shell.is-compact .section-block + .section-block {
   padding-top: 4px;
 }
 
-.shell.is-compact .section-label,
-.shell[data-fit="micro"] .section-label {
+.shell.is-compact .section-label {
   font-size: 10px;
   margin-bottom: 3px;
 }
 
-.shell.is-compact .bucket-list,
-.shell[data-fit="micro"] .bucket-list {
+.shell.is-compact .bucket-list {
   gap: 4px;
 }
 
-/* Uniform 4-column alignment: [Label 76px] [Bar 1fr] [Reset 42px] [Pct 36px] */
-.shell.is-compact .bucket-row.has-bar,
-.shell[data-fit="micro"] .bucket-row.has-bar {
+/* Uniform 4-column alignment: [Label] [Bar 1fr] [Reset] [Pct]
+   Tracks are minmax-capped so tight manual widths shrink them instead of
+   letting the row overflow and clip percentages past the card edge. */
+.shell.is-compact .bucket-row.has-bar {
   display: grid;
-  grid-template-columns: 76px minmax(28px, 1fr) 42px 36px;
+  grid-template-columns: minmax(52px, 76px) minmax(24px, 1fr) minmax(36px, 42px) minmax(30px, 36px);
   align-items: center;
   column-gap: 6px;
   row-gap: 0;
 }
 
 .shell.is-compact .bucket-row.has-bar .bucket-top,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-top,
-.shell.is-compact .bucket-row.has-bar .bucket-right,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-right {
+.shell.is-compact .bucket-row.has-bar .bucket-right {
   display: contents;
 }
 
-.shell.is-compact .bucket-row.has-bar .bucket-label,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-label {
+.shell.is-compact .bucket-row.has-bar .bucket-label {
   grid-column: 1;
   grid-row: 1;
   font-size: 11px;
 }
 
-.shell.is-compact .bucket-row.has-bar .meter-track,
-.shell[data-fit="micro"] .bucket-row.has-bar .meter-track {
+.shell.is-compact .bucket-row.has-bar .meter-track {
   grid-column: 2;
   grid-row: 1;
   height: 4px;
   border-radius: 2px;
 }
 
-.shell.is-compact .meter-pace,
-.shell[data-fit="micro"] .meter-pace {
+.shell.is-compact .meter-pace {
   top: -1.5px;
   bottom: -1.5px;
 }
 
-.shell.is-compact .bucket-row.has-bar .bucket-reset,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-reset {
+.shell.is-compact .bucket-row.has-bar .bucket-reset {
   grid-column: 3;
   grid-row: 1;
   font-size: 10px;
   text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.shell.is-compact .bucket-row.has-bar .bucket-pct,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-pct {
+.shell.is-compact .bucket-row.has-bar .bucket-pct {
   grid-column: 4;
   grid-row: 1;
   font-size: 11px;
   min-width: 0;
   text-align: right;
+  overflow: hidden;
 }
 
-.shell.is-compact .bucket-row.has-bar .bucket-detail,
-.shell[data-fit="micro"] .bucket-row.has-bar .bucket-detail {
+.shell.is-compact .bucket-row.has-bar .bucket-detail {
   display: none;
 }
 
 /* Even tighter column sizing when window is extra narrow (< 228px) */
-.shell[data-narrow="xs"].is-compact .bucket-row.has-bar,
-.shell[data-narrow="xs"][data-fit="micro"] .bucket-row.has-bar {
-  grid-template-columns: 60px minmax(24px, 1fr) 36px 34px;
+.shell[data-narrow="xs"].is-compact .bucket-row.has-bar {
+  grid-template-columns: minmax(46px, 60px) minmax(20px, 1fr) minmax(30px, 36px) minmax(28px, 34px);
   column-gap: 4px;
 }
 
-.shell[data-narrow="xs"].is-compact .bucket-reset,
-.shell[data-narrow="xs"][data-fit="micro"] .bucket-reset {
-  font-size: 9.5px;
+.shell[data-narrow="xs"].is-compact .bucket-reset {
+  font-size: 10px;
 }
 
 /* Compact topbar shrink ONLY when window height itself is tiny (consistent across Main & Settings) */
