@@ -25,6 +25,7 @@ const {
   writeJsonSafe,
   httpJsonRequest,
   toIsoString,
+  toTimestampMs,
   formatDurationMs,
   readBackoff,
   recordBackoff,
@@ -86,6 +87,18 @@ function utcMonthWindow(now = Date.now()) {
   const start = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
   const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
   return { from: start.toISOString(), to: end.toISOString() };
+}
+
+/**
+ * True when a cached usage report covers exactly the requested window, so it is
+ * safe to fall back to on a transient report failure.
+ */
+function reportMatchesWindow(report, win) {
+  if (!report || typeof report !== 'object') return false;
+  const from = toTimestampMs(report.from);
+  const to = toTimestampMs(report.to);
+  if (from === null || to === null) return false;
+  return from === toTimestampMs(win.from) && to === toTimestampMs(win.to);
 }
 
 class CapyProvider {
@@ -243,7 +256,13 @@ class CapyProvider {
     if (!force) {
       const cached = readJsonSafe(this.cachePath);
       if (cached && cached.data && cached.fetchedAt && (now - cached.fetchedAt) < SHORT_CACHE_MS) {
-        return this.normalize(cached.data, { fetchedAt: cached.fetchedAt, status: 'live', source: 'usage_api' }, now);
+        // Reuse the persisted status so a degraded reading never resurfaces as live
+        return this.normalize(cached.data, {
+          fetchedAt: cached.fetchedAt,
+          status: cached.data.status || 'live',
+          statusDetail: cached.data.statusDetail || '',
+          source: 'usage_api'
+        }, now);
       }
     }
 
@@ -294,21 +313,26 @@ class CapyProvider {
       report = reportRes.json;
       clearBackoff(this.backoffPath);
     } else {
-      // Balance succeeded but the report failed: preserve the cached report, surface
-      // the degraded state, and honor backoff so rate-limited polling doesn't continue
+      // Balance succeeded but the report failed: keep the cached report only when it
+      // still covers the current window (a period rollover must never show old usage),
+      // surface the degraded state, and honor backoff so rate-limited polling doesn't continue
       if (reportRes.status === 429) {
         const retrySec = Number(reportRes.headers['retry-after']) || 0;
         recordBackoff(this.backoffPath, retrySec, now);
       }
-      report = prevReport;
+      report = reportMatchesWindow(prevReport, window) ? prevReport : null;
       status = 'error';
       statusDetail = `Usage report unavailable (HTTP ${reportRes.status || 'network'})`;
     }
 
     const payload = { balance, report };
+    if (status !== 'live') {
+      payload.status = status;
+      payload.statusDetail = statusDetail;
+    }
     writeJsonSafe(this.cachePath, { fetchedAt: now, data: payload });
     return this.normalize(payload, { fetchedAt: now, status, statusDetail, source: 'usage_api' }, now);
   }
 }
 
-module.exports = { CapyProvider, detectDesktopInstall, finiteNumber, formatMoney, formatTokens, utcMonthWindow };
+module.exports = { CapyProvider, detectDesktopInstall, finiteNumber, formatMoney, formatTokens, utcMonthWindow, reportMatchesWindow };

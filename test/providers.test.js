@@ -9,7 +9,7 @@ const { ClaudeProvider } = require('../src/core/providers/claude');
 const { CodexProvider } = require('../src/core/providers/codex');
 const { CopilotProvider } = require('../src/core/providers/copilot');
 const { CursorProvider } = require('../src/core/providers/cursor');
-const { CapyProvider, formatMoney, formatTokens, utcMonthWindow } = require('../src/core/providers/capy');
+const { CapyProvider, formatMoney, formatTokens, utcMonthWindow, reportMatchesWindow } = require('../src/core/providers/capy');
 const { deriveBinaryNames, validateAgentEntry } = require('../src/core/acp_registry');
 const { sanitizeSvg } = require('../src/core/icon_cache');
 const { ResetCreditCoordinator } = require('../src/core/reset_coordinator');
@@ -275,6 +275,11 @@ test('Capy parses balance and period report, drops non-finite values, and omits 
   const bare = new CapyProvider({ cacheDir: os.tmpdir() });
   assert.equal(bare.resolveToken(), null);
   if (saved !== undefined) process.env.CAPY_API_KEY = saved;
+
+  // A cached report may only be reused when it covers the exact requested window
+  assert.equal(reportMatchesWindow({ from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), true);
+  assert.equal(reportMatchesWindow({ from: '2026-11-01T00:00:00Z', to: '2026-12-01T00:00:00Z' }, { from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }), false);
+  assert.equal(reportMatchesWindow(null, { from: '2026-12-01T00:00:00Z', to: '2027-01-01T00:00:00Z' }), false);
 
   assert.equal(formatMoney(1234567.89), '$1234.6k');
   assert.equal(formatTokens(0), null);
