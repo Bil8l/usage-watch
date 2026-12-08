@@ -297,7 +297,10 @@ class CapyProvider {
     }
 
     if (!balanceRes.ok || !balanceRes.json) {
-      return this.fromCache('error', `Unavailable (HTTP ${balanceRes.status || 'network'})`, now);
+      const detail = balanceRes.status === 401
+        ? 'API key rejected (HTTP 401) · mint a new key in Capy Settings → API'
+        : `Unavailable (HTTP ${balanceRes.status || 'network'})`;
+      return this.fromCache('error', detail, now);
     }
 
     const balance = balanceRes.json;
