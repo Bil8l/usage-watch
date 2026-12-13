@@ -103,6 +103,21 @@ class CursorProvider {
       }
     }
 
+    const resetIso = toIsoString(resetAt);
+    const periodStart = toIsoString(data.startOfMonth);
+    const subscription = resetIso
+      ? {
+          status: 'active',
+          endsAt: resetIso,
+          periodStart,
+          billingPeriod: 'monthly',
+          willRenew: null,
+          estimated: false,
+          source: 'api',
+          actionUrl: 'https://www.cursor.com/settings'
+        }
+      : null;
+
     return {
       id: this.id,
       name: 'Cursor',
@@ -111,6 +126,7 @@ class CursorProvider {
       statusDetail: meta.statusDetail || '',
       fetchedAt: meta.fetchedAt || now,
       source: meta.source || 'oauth_api',
+      subscription,
       sections: [
         {
           id: 'cursor-main',
@@ -122,7 +138,7 @@ class CursorProvider {
               remainingPct,
               usedPct,
               unlimited: false,
-              resetAt: toIsoString(resetAt),
+              resetAt: resetIso,
               windowSeconds,
               detail: `${remaining.toLocaleString('en-US')} / ${maxReqs.toLocaleString('en-US')} left`,
               blockedBy: remaining === 0 ? 'Fast requests exhausted' : null

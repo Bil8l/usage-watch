@@ -17,6 +17,13 @@ const { formatDurationMs, formatWindowLabel, recordBackoff, readBackoff, clearBa
 const { loadConfig, updateConfig } = require('../src/core/config');
 const { RateTracker, computePerfectRate, computeDivisions } = require('../src/core/rate_tracker');
 const {
+  computeMonthlyAnniversaryWindow,
+  resolveManualDateWindow,
+  resolveProviderSubscription,
+  annotateProviderSubscriptions,
+  finalizeSubscription
+} = require('../src/core/subscription');
+const {
   ActivityTracker,
   classifyAntigravityConversations,
   classifyAntigravitySummaryRows,
@@ -62,6 +69,7 @@ test('Antigravity preserves 0.1% precision and flags 5h window gated by exhauste
   }, { userStatus: { planStatus: { planInfo: { planName: 'Pro' } } } }, 'local_rpc', 1000);
 
   assert.equal(payload.plan, 'Pro');
+  assert.equal(payload.paidPlan, true);
   assert.equal(payload.sections.length, 2);
   // 5h sorted before weekly
   assert.equal(payload.sections[0].buckets[0].id, 'gemini-5h');
@@ -78,6 +86,7 @@ test('Antigravity does not fabricate 100% when remainingFraction is missing', ()
     groups: [{ displayName: 'Test', buckets: [{ bucketId: 'b1', displayName: 'Limit' }] }]
   }, {});
   assert.equal(payload.sections[0].buckets[0].remainingPct, null);
+  assert.equal(payload.paidPlan, false);
 });
 
 test('Claude parses 5h, 7d, breakdown, model-specific windows, and retains cached 5h percentage cleanly', () => {
@@ -137,6 +146,24 @@ test('Codex uses dynamic window labels, parses reset credits, and never fabricat
   assert.equal(payload.resetCredits.available, 1);
   assert.equal(payload.resetCredits.applicable, 0);
   assert.equal(payload.resetCredits.claimUrl, 'https://chatgpt.com/codex/settings/usage');
+
+  // Multiple reset credits: picks soonest unexpired expiry and drops already-expired credits
+  const nowMs = Date.parse('2026-12-10T00:00:00Z');
+  const multi = prov.normalize({
+    plan_type: 'plus',
+    rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: 1798066290 } },
+    rate_limit_reset_credits: { available_count: 2, applicable_available_count: 1 }
+  }, {
+    resetCreditDetails: {
+      credits: [
+        { id: 'c-old', status: 'available', expires_at: '2026-12-09T00:00:00Z', title: 'Expired' },
+        { id: 'c-later', status: 'available', expires_at: '2026-12-26T00:00:00Z', title: 'Later' },
+        { id: 'c-soon', status: 'available', expires_at: '2026-12-10T18:00:00Z', title: 'Soonest' }
+      ]
+    }
+  }, nowMs);
+  assert.equal(multi.resetCredits.creditId, 'c-soon');
+  assert.equal(multi.resetCredits.expiresAt, '2026-12-10T18:00:00.000Z');
 });
 
 test('ACP Registry derives CLI binary names and validates strict HTTPS entries', () => {
@@ -659,5 +686,255 @@ test('Claude live session status lights the working dot for in-flight turns only
     assert.deepEqual(tracker.checkClaude(now), { working: false }, 'unknown statuses stay dark');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Subscription resolver handles past_due, canceling, active, trial, manual recurring dates, and precedence', () => {
+  const now = Date.parse('2026-12-09T22:00:00Z');
+
+  // 1. Claude past_due with hosted invoice URL
+  const claude = new ClaudeProvider();
+  const claudePastDue = claude.normalize({
+    seven_day: { utilization: 41, resets_at: '2026-12-14T12:00:00Z' }
+  }, {
+    plan: 'Pro',
+    profile: {
+      organization: {
+        organization_type: 'claude_pro',
+        billing_type: 'stripe_subscription',
+        subscription_status: 'past_due',
+        subscription_created_at: '2026-11-09T19:36:03Z',
+        payment_auth_hosted_invoice_url: 'https://claude.ai/settings/billing/inv-123?action=pay_overdue_invoice'
+      }
+    }
+  }, now);
+  const finPastDue = finalizeSubscription(claudePastDue.subscription, 'claude', now);
+  assert.equal(finPastDue.status, 'past_due');
+  assert.equal(finPastDue.urgency, 'overdue');
+  assert.equal(finPastDue.label, 'Payment due');
+  assert.equal(finPastDue.actionUrl, 'https://claude.ai/settings/billing/inv-123?action=pay_overdue_invoice');
+
+  // 2. Claude active estimates monthly anniversary from subscription_created_at (clamping 31st -> 28th in Feb)
+  const anniv = computeMonthlyAnniversaryWindow('2026-01-31T10:00:00Z', Date.parse('2026-02-15T00:00:00Z'));
+  assert.equal(anniv.endsAt, '2026-02-28T10:00:00.000Z');
+  assert.equal(anniv.periodStart, '2026-01-31T10:00:00.000Z');
+
+  const claudeActive = claude.normalize({
+    seven_day: { utilization: 20, resets_at: '2026-12-14T12:00:00Z' }
+  }, {
+    plan: 'Pro',
+    profile: {
+      organization: {
+        billing_type: 'stripe_subscription',
+        subscription_status: 'active',
+        subscription_created_at: '2026-11-15T12:00:00Z'
+      }
+    }
+  }, now);
+  const finClaudeActive = finalizeSubscription(claudeActive.subscription, 'claude', now);
+  assert.equal(finClaudeActive.status, 'active');
+  assert.equal(finClaudeActive.estimated, true);
+  assert.equal(finClaudeActive.endsAt, '2026-12-15T12:00:00.000Z');
+  assert.ok(finClaudeActive.label.startsWith('~Renews '));
+
+  // 3. Codex canceling (will_renew: false) vs delinquent
+  const codex = new CodexProvider();
+  const codexCanceling = codex.normalize({
+    plan_type: 'go',
+    rate_limit: {
+      primary_window: { used_percent: 27, limit_window_seconds: 2592000, reset_at: 1798890437 }
+    }
+  }, {
+    subscriptionDetails: {
+      plan_type: 'go',
+      is_active: true,
+      active_start: '2026-11-23T22:51:23Z',
+      active_until: '2026-12-23T22:51:23Z',
+      billing_period: 'monthly',
+      will_renew: false,
+      is_delinquent: false,
+      entitlement: { has_active_subscription: true, renews_at: '2026-12-23T22:51:23+00:00' }
+    }
+  }, now);
+  const finCodex = finalizeSubscription(codexCanceling.subscription, 'codex', now);
+  assert.equal(finCodex.status, 'canceling');
+  assert.equal(finCodex.urgency, 'normal');
+  assert.equal(finCodex.label, 'Ends Dec 23');
+  assert.equal(finCodex.willRenew, false);
+
+  const codexDelinquent = codex.parseSubscription({ plan_type: 'plus' }, {
+    is_active: true,
+    is_delinquent: true,
+    grace_period_end_timestamp: '2026-12-12T00:00:00Z'
+  }, now);
+  const finDelinq = finalizeSubscription(codexDelinquent, 'codex', now);
+  assert.equal(finDelinq.status, 'past_due');
+  assert.equal(finDelinq.urgency, 'overdue');
+
+  // 4. Period ending within 5 days triggers 'soon' urgency and infers weekly billing period
+  const finWeeklySoon = finalizeSubscription({
+    status: 'active',
+    periodStart: '2026-12-04T18:47:27Z',
+    endsAt: '2026-12-11T18:47:27Z'
+  }, 'cursor', now);
+  assert.equal(finWeeklySoon.status, 'active');
+  assert.equal(finWeeklySoon.urgency, 'soon');
+  assert.equal(finWeeklySoon.billingPeriod, 'weekly');
+  assert.equal(finWeeklySoon.label, 'Period Dec 11');
+
+  // 5. Copilot omits subscription on free_limited_copilot, emits on paid individual plan
+  const copilot = new CopilotProvider();
+  const freeCopilot = copilot.normalize({
+    copilot_plan: 'individual',
+    access_type_sku: 'free_limited_copilot',
+    quota_reset_date_utc: '2027-01-01T00:00:00Z',
+    quota_snapshots: { chat: { has_quota: true, unlimited: false, percent_remaining: 98, remaining: 196, entitlement: 200 } }
+  }, {}, now);
+  assert.equal(freeCopilot.subscription, null);
+
+  const paidCopilot = copilot.normalize({
+    copilot_plan: 'pro_plus',
+    access_type_sku: 'monthly_subscriber',
+    quota_reset_date_utc: '2027-01-01T00:00:00Z',
+    quota_snapshots: { chat: { has_quota: true, unlimited: true } }
+  }, {}, now);
+  assert.equal(paidCopilot.subscription.endsAt, '2027-01-01T00:00:00.000Z');
+
+  // 6. Manual date auto-advances recurring monthly dates when past, and stops on one-time
+  const manualAuto = resolveManualDateWindow({ dueDate: '2026-11-15', cycle: 'monthly', autoRenew: true }, now);
+  assert.equal(manualAuto.status, 'active');
+  assert.equal(manualAuto.endsAt, '2026-12-15T23:59:59.000Z');
+
+  const manualOnceExpired = resolveManualDateWindow({ dueDate: '2026-12-01', cycle: 'once', autoRenew: false }, now);
+  assert.equal(manualOnceExpired.status, 'expired');
+
+  // 7. Precedence: API past_due cannot be masked by manual date, whereas manual date overrides estimated active date
+  const pastDueKept = resolveProviderSubscription('claude', claudePastDue.subscription, { dueDate: '2027-01-15', cycle: 'monthly', autoRenew: true }, now);
+  assert.equal(pastDueKept.status, 'past_due');
+
+  const manualOverridesEst = resolveProviderSubscription('claude', claudeActive.subscription, { dueDate: '2027-11-09', cycle: 'yearly', autoRenew: true }, now);
+  assert.equal(manualOverridesEst.source, 'manual');
+  assert.equal(manualOverridesEst.billingPeriod, 'yearly');
+  assert.equal(manualOverridesEst.estimated, false);
+
+  // 8. Config persistence & sanitization for subscriptionDue and manual provider subscription
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luw-sub-cfg-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'config.json');
+    const def = loadConfig(cfgPath);
+    assert.equal(def.ui.subscriptionDue, true);
+    assert.equal(def.providers.antigravity.subscription, null);
+
+    const saved = updateConfig({
+      ui: { subscriptionDue: false },
+      providers: {
+        antigravity: { subscription: { dueDate: '2026-12-20', cycle: 'monthly', autoRenew: true } },
+        claude: { subscription: { dueDate: '2026-02-31', cycle: 'monthly', autoRenew: true } } // invalid date -> null
+      }
+    }, cfgPath);
+    assert.equal(saved.ui.subscriptionDue, false);
+    assert.deepEqual(saved.providers.antigravity.subscription, { dueDate: '2026-12-20', cycle: 'monthly', autoRenew: true });
+    assert.equal(saved.providers.claude.subscription, null);
+
+    const providers = [{ id: 'antigravity', subscription: null }];
+    annotateProviderSubscriptions(providers, saved, now);
+    assert.equal(providers[0].subscription.source, 'manual');
+    assert.equal(providers[0].subscription.label, 'Renews Dec 20');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Codex never resurrects stale reset credits when usage reports 0 available, and infers entitlement cancellation', () => {
+  const codex = new CodexProvider();
+  const now = Date.parse('2026-12-13T12:00:00Z');
+
+  // Even if stale resetCreditDetails are passed in, explicit available_count: 0 must hide the reset ticket
+  const noCredits = codex.normalize({
+    email: 'acct-b@example.com',
+    account_id: 'acct-b',
+    plan_type: 'plus',
+    rate_limit: {
+      primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_after_seconds: 12000 }
+    },
+    rate_limit_reset_credits: {
+      available_count: 0,
+      applicable_available_count: 0
+    }
+  }, {
+    resetCreditDetails: {
+      credits: [
+        { id: 'stale-credit-from-acct-a', status: 'available', expires_at: '2026-12-26T00:00:00Z', title: 'Full reset' }
+      ]
+    },
+    subscriptionDetails: {
+      entitlement: {
+        has_active_subscription: true,
+        renews_at: '2027-01-10T15:59:53+00:00',
+        cancels_at: null,
+        billing_period: 'monthly',
+        discount: { cancellation_policy: 'term_end' }
+      }
+    }
+  }, now);
+
+  assert.equal(noCredits.resetCredits, null);
+  assert.equal(noCredits.accountLabel, 'acct-b');
+  assert.equal(noCredits.subscription.status, 'canceling');
+  assert.equal(noCredits.subscription.willRenew, false);
+  const fin = finalizeSubscription(noCredits.subscription, 'codex', now);
+  assert.equal(fin.label, 'Ends Jan 10');
+});
+
+test('Claude free/unbilled accounts with historical canceled status do not fabricate a future end date', () => {
+  const claude = new ClaudeProvider();
+  const now = Date.parse('2026-12-13T12:00:00Z');
+
+  const freeCanceled = claude.parseSubscription({
+    account: { email: 'user@example.com', has_claude_pro: false, has_claude_max: false },
+    organization: {
+      organization_type: 'claude_free',
+      billing_type: 'none',
+      subscription_status: 'canceled',
+      subscription_created_at: '2026-11-09T19:36:03Z'
+    }
+  }, now);
+  assert.equal(freeCanceled, null);
+});
+
+test('AccountRegistry tracks multiple accounts per provider with rename, dismiss, and per-account subscriptions', () => {
+  const { AccountRegistry } = require('../src/core/account_registry');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luw-acct-reg-'));
+  try {
+    const reg = new AccountRegistry({ cacheDir: tmpDir });
+    const now = Date.parse('2026-12-13T12:00:00Z');
+
+    reg.upsert('codex', 'acct-1', { email: 'one@example.com', sourceLabel: 'Codex CLI', isActiveNow: true }, now - 5000);
+    reg.upsert('codex', 'acct-2', { email: 'two@example.com', sourceLabel: 'T3 Code', isActiveNow: true }, now);
+    assert.equal(reg.listByProvider('codex').length, 2);
+
+    reg.rename('codex', 'acct-2', 'Work Codex');
+    assert.equal(reg.get('codex', 'acct-2').alias, 'Work Codex');
+
+    reg.dismiss('codex', 'acct-1');
+    assert.equal(reg.listByProvider('codex').length, 1);
+    assert.equal(reg.listByProvider('codex')[0].accountKey, 'acct-2');
+
+    // Per-account manual subscription override takes precedence without leaking to other accounts
+    const cfgPath = path.join(tmpDir, 'config.json');
+    const saved = updateConfig({
+      accountSubscriptions: {
+        'codex:acct-2': { dueDate: '2026-12-28', cycle: 'monthly', autoRenew: false }
+      }
+    }, cfgPath);
+    const cards = [
+      { id: 'codex', providerType: 'codex', accountKey: 'acct-1', subscription: null },
+      { id: 'codex:1234', providerType: 'codex', accountKey: 'acct-2', subscription: null }
+    ];
+    annotateProviderSubscriptions(cards, saved, now);
+    assert.equal(cards[0].subscription, null);
+    assert.equal(cards[1].subscription.label, 'Ends Dec 28');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

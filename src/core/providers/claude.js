@@ -28,13 +28,17 @@ const {
   readBackoff,
   clearBackoff
 } = require('../utils');
+const { computeMonthlyAnniversaryWindow, sanitizeHttpsUrl } = require('../subscription');
+const { formatAccountHandle, makeAccountCardId } = require('../account_registry');
 
 const BACKGROUND_CACHE_MS = 180 * 1000; // 3 min cooldown coexists cleanly with Claude Code & T3 Code without 429s
 const FORCE_MIN_GAP_MS = 20 * 1000;     // prevent rapid-click 429 bursts
+const PROFILE_CACHE_MS = 15 * 60 * 1000;
 const CLAUDE_BACKOFF_MIN_MS = 60 * 1000;
 const CLAUDE_BACKOFF_MAX_MS = 4 * 60 * 1000;
 const STALE_AFTER_MS = 20 * 60 * 1000;
 const CLAUDE_USAGE_URL = 'https://claude.ai/settings/usage';
+const CLAUDE_BILLING_URL = 'https://claude.ai/settings/billing';
 
 let _cachedClaudeCliVersion = null;
 
@@ -64,8 +68,10 @@ class ClaudeProvider {
   constructor(opts = {}) {
     this.id = 'claude';
     this.explicitToken = (opts.token || '').trim() || null;
+    this.accountRegistry = opts.accountRegistry || null;
     this.cacheDir = opts.cacheDir || CACHE_DIR;
     this.cachePath = path.join(this.cacheDir, 'claude_usage.json');
+    this.profileCachePath = path.join(this.cacheDir, 'claude_profile.json');
     this.backoffPath = path.join(this.cacheDir, 'claude_backoff.json');
     this.tokenCachePath = path.join(this.cacheDir, 'claude_desktop_token.json');
   }
@@ -236,16 +242,111 @@ class ClaudeProvider {
     if (usable.length === 0) return null;
     const totalLeft = usable.reduce((sum, g) => sum + (Number(g.resets_left) || 0), 0);
     const readyCount = usable.filter((g) => g.usable_now === true).reduce((sum, g) => sum + (Number(g.resets_left) || 0), 0);
-    const first = usable.find((g) => g.usable_now === true) || usable[0];
+    const byExpiry = [...usable].sort((a, b) => (toTimestampMs(a.ends_at) || Infinity) - (toTimestampMs(b.ends_at) || Infinity));
+    const first = byExpiry.find((g) => g.usable_now === true) || byExpiry[0];
+    const soonestExpiry = byExpiry.find((g) => toTimestampMs(g.ends_at))?.ends_at || first.ends_at;
     return {
       available: totalLeft,
       applicable: readyCount,
       creditId: first.id || null,
       title: first.gives_back_weekly ? 'Fable reset' : 'Claude usage reset',
       description: '',
-      expiresAt: toIsoString(first.ends_at),
+      expiresAt: toIsoString(soonestExpiry),
       claimUrl: CLAUDE_USAGE_URL
     };
+  }
+
+  parseSubscription(profile, now = Date.now()) {
+    const org = profile?.organization;
+    if (!org || typeof org !== 'object') return null;
+
+    const rawStatus = typeof org.subscription_status === 'string'
+      ? org.subscription_status.trim().toLowerCase()
+      : '';
+    const orgType = typeof org.organization_type === 'string'
+      ? org.organization_type.trim().toLowerCase()
+      : '';
+    const billingType = typeof org.billing_type === 'string'
+      ? org.billing_type.trim().toLowerCase()
+      : '';
+    const invoiceUrl = sanitizeHttpsUrl(org.payment_auth_hosted_invoice_url);
+    const trialEndsAt = toIsoString(org.claude_code_trial_ends_at);
+    const createdAt = toIsoString(org.subscription_created_at);
+    const explicitEnd = toIsoString(
+      org.current_period_end || org.subscription_ends_at || org.cancel_at || org.renews_at || org.ends_at
+    );
+
+    if (
+      rawStatus === 'past_due' ||
+      rawStatus === 'unpaid' ||
+      rawStatus === 'incomplete' ||
+      rawStatus === 'incomplete_expired'
+    ) {
+      return {
+        status: 'past_due',
+        endsAt: explicitEnd,
+        periodStart: createdAt,
+        billingPeriod: null,
+        willRenew: true,
+        estimated: false,
+        source: 'api',
+        actionUrl: invoiceUrl || CLAUDE_BILLING_URL
+      };
+    }
+
+    if (rawStatus === 'trialing' || (trialEndsAt && toTimestampMs(trialEndsAt) > now)) {
+      return {
+        status: 'trialing',
+        endsAt: trialEndsAt || explicitEnd,
+        periodStart: createdAt,
+        billingPeriod: null,
+        willRenew: true,
+        estimated: false,
+        source: 'api',
+        actionUrl: CLAUDE_BILLING_URL
+      };
+    }
+
+    // Free / unbilled accounts with a historical 'canceled' status do NOT have an active subscription
+    if (orgType === 'claude_free' || billingType === 'none') {
+      return null;
+    }
+
+    if (rawStatus === 'canceled' || rawStatus === 'cancelled') {
+      const win = explicitEnd
+        ? { endsAt: explicitEnd, periodStart: createdAt }
+        : (createdAt ? computeMonthlyAnniversaryWindow(createdAt, now) : null);
+      return {
+        status: 'canceling',
+        endsAt: win ? win.endsAt : null,
+        periodStart: win ? win.periodStart : createdAt,
+        billingPeriod: win ? 'monthly' : null,
+        willRenew: false,
+        estimated: Boolean(!explicitEnd && win),
+        source: 'api',
+        actionUrl: CLAUDE_BILLING_URL
+      };
+    }
+
+    if (rawStatus === 'active' && (billingType === 'stripe_subscription' || explicitEnd)) {
+      const win = explicitEnd
+        ? { endsAt: explicitEnd, periodStart: createdAt }
+        : (createdAt ? computeMonthlyAnniversaryWindow(createdAt, now) : null);
+      if (win) {
+        return {
+          status: 'active',
+          endsAt: win.endsAt,
+          periodStart: win.periodStart,
+          billingPeriod: 'monthly',
+          willRenew: true,
+          estimated: !explicitEnd,
+          source: 'api',
+          actionUrl: CLAUDE_BILLING_URL
+        };
+      }
+    }
+
+    return null;
   }
 
   normalize(data, meta = {}, now = Date.now()) {
@@ -338,23 +439,43 @@ class ClaudeProvider {
     const status = meta.status || 'live';
     const statusDetail = meta.statusDetail || '';
     const resetCredits = this.parseCedarEmberCredits(data, now);
+    const subscription = this.parseSubscription(meta.profile, now);
+    const profilePlan = meta.profile?.organization?.organization_type
+      ? formatPlanName(meta.profile.organization.organization_type)
+      : null;
+    const plan = (meta.plan && meta.plan !== 'Desktop') ? meta.plan : (profilePlan || meta.plan || 'Pro');
+
+    const accountEmail = meta.profile?.account?.email || null;
+    const accountName = meta.profile?.account?.display_name || meta.profile?.account?.full_name || null;
+    const accountKey = accountEmail ? accountEmail.toLowerCase() : (meta.profile?.account?.uuid || 'default');
+    const regEntry = (this.accountRegistry && accountKey !== 'default') ? this.accountRegistry.get('claude', accountKey) : null;
+    const accountLabel = regEntry?.alias || formatAccountHandle(accountEmail, accountName, 'Claude');
 
     return {
-      id: this.id,
+      id: meta.cardId || this.id,
+      providerType: 'claude',
       name: 'Claude',
-      plan: meta.plan || 'Pro',
+      plan,
+      accountId: meta.profile?.account?.uuid || accountEmail || null,
+      accountKey,
+      accountEmail,
+      accountLabel,
+      accountSource: meta.source === 'cli_control' ? 'Claude CLI' : 'OAuth',
+      isActiveAccount: meta.isActiveAccount !== false,
       status,
       statusDetail,
       fetchedAt,
       source: meta.source || 'oauth_api',
       resetCredits,
+      subscription,
       sections: [{ id: 'claude-main', label: null, buckets }]
     };
   }
 
-  fromCache(status, statusDetail, plan, now = Date.now()) {
+  fromCache(status, statusDetail, plan, now = Date.now(), profile = null) {
     const cached = readJsonSafe(this.cachePath);
     if (!cached || !cached.data) return null;
+    const effectiveProfile = profile || readJsonSafe(this.profileCachePath)?.data || null;
     const age = now - (cached.fetchedAt || 0);
     const effectiveStatus = status || (age > STALE_AFTER_MS ? 'error' : 'cached');
     return this.normalize(cached.data, {
@@ -362,7 +483,8 @@ class ClaudeProvider {
       status: effectiveStatus,
       statusDetail: statusDetail || (age > STALE_AFTER_MS ? 'Stale cache · re-sign in to Claude' : 'Cached'),
       plan: cached.plan || plan || 'Pro',
-      source: 'cache'
+      source: 'cache',
+      profile: effectiveProfile
     }, now);
   }
 
@@ -403,6 +525,49 @@ class ClaudeProvider {
       },
       timeout: 5500
     });
+  }
+
+  async callProfileApi(token) {
+    const ver = this.getClaudeCliVersion();
+    return httpJsonRequest({
+      protocol: 'https:',
+      hostname: 'api.anthropic.com',
+      path: '/api/oauth/profile',
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'anthropic-beta': 'oauth-2025-04-20',
+        'Accept': 'application/json',
+        'User-Agent': `claude-cli/${ver} (external, cli)`
+      },
+      timeout: 4500
+    });
+  }
+
+  async fetchProfile(force = false, now = Date.now()) {
+    const cached = readJsonSafe(this.profileCachePath);
+    if (!force && cached?.data && cached.fetchedAt && (now - cached.fetchedAt) < PROFILE_CACHE_MS) {
+      return cached.data;
+    }
+
+    const auth = this.resolveAuth(false);
+    if (!auth || !auth.token) return cached?.data || null;
+
+    let res = await this.callProfileApi(auth.token);
+    if ((res.status === 401 || res.status === 403) && !this.explicitToken) {
+      try { fs.rmSync(this.tokenCachePath, { force: true }); } catch {}
+      this.tryCliTokenRefresh();
+      const freshAuth = this.resolveAuth(true);
+      if (freshAuth && freshAuth.token && freshAuth.token !== auth.token) {
+        res = await this.callProfileApi(freshAuth.token);
+      }
+    }
+
+    if (res.ok && res.json) {
+      writeJsonSafe(this.profileCachePath, { fetchedAt: now, data: res.json });
+      return res.json;
+    }
+    return cached?.data || null;
   }
 
   /**
@@ -494,11 +659,74 @@ class ClaudeProvider {
     });
   }
 
+  isFreePlanProfile(profile) {
+    if (!profile || typeof profile !== 'object') return false;
+    const acct = profile.account || {};
+    const org = profile.organization || {};
+    const orgType = String(org.organization_type || '').trim().toLowerCase();
+    const billingType = String(org.billing_type || '').trim().toLowerCase();
+    const hasPaidFlag = acct.has_claude_pro === true || acct.has_claude_max === true;
+    if (hasPaidFlag) return false;
+    if (orgType === 'claude_free') return true;
+    if (billingType === 'none' && (org.subscription_status === 'canceled' || org.subscription_status === 'cancelled' || !org.subscription_status)) {
+      return true;
+    }
+    return false;
+  }
+
+  buildFreePlanCard(profile, now = Date.now()) {
+    const accountEmail = profile?.account?.email || null;
+    const accountName = profile?.account?.display_name || profile?.account?.full_name || null;
+    const accountKey = accountEmail ? accountEmail.toLowerCase() : (profile?.account?.uuid || 'default');
+    const regEntry = (this.accountRegistry && accountKey !== 'default') ? this.accountRegistry.get('claude', accountKey) : null;
+    const accountLabel = regEntry?.alias || formatAccountHandle(accountEmail, accountName, 'Claude');
+    const card = {
+      id: this.id,
+      providerType: 'claude',
+      name: 'Claude',
+      plan: 'Free',
+      accountId: profile?.account?.uuid || accountEmail || null,
+      accountKey,
+      accountEmail,
+      accountLabel,
+      hasNickname: Boolean(regEntry?.alias),
+      accountSource: 'Account',
+      isActiveAccount: true,
+      status: 'live',
+      statusDetail: 'Free plan · no active usage quota',
+      fetchedAt: now,
+      source: 'oauth_profile',
+      resetCredits: null,
+      subscription: null,
+      sections: []
+    };
+    if (this.accountRegistry && accountKey !== 'default') {
+      this.accountRegistry.upsert('claude', accountKey, {
+        accountId: card.accountId,
+        email: accountEmail,
+        sourceLabel: 'Account',
+        isActiveNow: true,
+        lastSnapshot: card
+      }, now);
+    }
+    return card;
+  }
+
   async fetch(opts = {}) {
     const now = Date.now();
     const force = opts.force === true;
     const cached = readJsonSafe(this.cachePath);
     const cachedAge = cached?.fetchedAt ? (now - cached.fetchedAt) : Infinity;
+    const profilePromise = this.fetchProfile(force, now).catch(() => null);
+
+    // Check profile first when available: if the account is on the Free plan,
+    // clear stale Pro usage cache and return a clean Free card (no fake bars, no rate-limit warning).
+    const profileEarly = await profilePromise;
+    if (this.isFreePlanProfile(profileEarly)) {
+      try { fs.rmSync(this.cachePath, { force: true }); } catch {}
+      clearBackoff(this.backoffPath);
+      return this.buildFreePlanCard(profileEarly, now);
+    }
 
     // Smart cooldown: 90s on background polls, 10s min gap on manual force refresh
     const minCacheMs = force ? 10 * 1000 : 90 * 1000;
@@ -507,7 +735,8 @@ class ClaudeProvider {
         fetchedAt: cached.fetchedAt,
         status: 'live',
         plan: cached.plan || 'Pro',
-        source: cached.source || 'cli_control'
+        source: cached.source || 'cli_control',
+        profile: profileEarly
       }, now);
     }
 
@@ -527,7 +756,8 @@ class ClaudeProvider {
           fetchedAt: now,
           status: 'live',
           plan: cliRes.plan,
-          source: 'cli_control'
+          source: 'cli_control',
+          profile: profileEarly
         }, now);
       }
     }
@@ -536,12 +766,12 @@ class ClaudeProvider {
     const backoff = readBackoff(this.backoffPath);
     if (backoff.until > now) {
       const waitStr = formatDurationMs(backoff.until - now);
-      return this.fromCache('rate_limited', `Rate limited · retry in ${waitStr}`, null, now);
+      return this.fromCache('rate_limited', `Rate limited · retry in ${waitStr}`, null, now, profileEarly);
     }
 
     const auth = this.resolveAuth(false);
     if (!auth || !auth.token) {
-      return this.fromCache('cached', 'No active Claude session', null, now);
+      return this.fromCache('cached', 'No active Claude session', null, now, profileEarly);
     }
 
     let res = await this.callUsageApi(auth.token);
@@ -559,7 +789,7 @@ class ClaudeProvider {
       const retrySec = Number(res.headers['retry-after']) || 0;
       const state = recordClaudeBackoff(this.backoffPath, retrySec, now);
       const waitStr = formatDurationMs(state.until - now);
-      return this.fromCache('rate_limited', `Rate limited · retry in ${waitStr}`, auth.plan, now);
+      return this.fromCache('rate_limited', `Rate limited · retry in ${waitStr}`, auth.plan, now, profileEarly);
     }
 
     if (res.ok && res.json) {
@@ -569,14 +799,15 @@ class ClaudeProvider {
         fetchedAt: now,
         status: 'live',
         plan: auth.plan,
-        source: 'oauth_api'
+        source: 'oauth_api',
+        profile: profileEarly
       }, now);
     }
 
     const errMsg = (res.status === 401 || res.status === 403)
       ? 'Auth expired · run "claude auth login"'
       : `Unavailable (HTTP ${res.status || 'network'})`;
-    return this.fromCache('error', errMsg, auth.plan, now) || {
+    return this.fromCache('error', errMsg, auth.plan, now, profileEarly) || {
       id: this.id,
       name: 'Claude',
       plan: auth.plan,
@@ -584,6 +815,7 @@ class ClaudeProvider {
       statusDetail: errMsg,
       fetchedAt: now,
       source: 'oauth_api',
+      subscription: this.parseSubscription(profileEarly, now),
       sections: []
     };
   }

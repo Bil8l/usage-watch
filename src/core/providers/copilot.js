@@ -96,11 +96,13 @@ class CopilotProvider {
     if (!snapshots || typeof snapshots !== 'object') return null;
 
     const resetAt = toIsoString(data.quota_reset_date_utc || data.quota_reset_date);
+    let periodStart = null;
     let windowSeconds = 30 * 86400;
     if (resetAt) {
       const end = new Date(resetAt);
       const start = new Date(end.getTime());
       start.setUTCMonth(start.getUTCMonth() - 1);
+      periodStart = start.toISOString();
       const diffSec = Math.round((end.getTime() - start.getTime()) / 1000);
       if (diffSec > 0) windowSeconds = diffSec;
     }
@@ -155,6 +157,22 @@ class CopilotProvider {
 
     if (buckets.length === 0) return null;
 
+    const rawSku = (data.access_type_sku || '').toLowerCase();
+    const rawPlan = (data.copilot_plan || '').toLowerCase();
+    const isFree = rawSku.includes('free') || rawPlan === 'free';
+    const subscription = (!isFree && resetAt)
+      ? {
+          status: 'active',
+          endsAt: resetAt,
+          periodStart,
+          billingPeriod: 'monthly',
+          willRenew: null,
+          estimated: false,
+          source: 'api',
+          actionUrl: 'https://github.com/settings/billing'
+        }
+      : null;
+
     return {
       id: this.id,
       name: 'GitHub Copilot',
@@ -163,6 +181,7 @@ class CopilotProvider {
       statusDetail: meta.statusDetail || '',
       fetchedAt: meta.fetchedAt || now,
       source: meta.source || 'oauth_api',
+      subscription,
       sections: [{ id: 'copilot-main', label: null, buckets }]
     };
   }

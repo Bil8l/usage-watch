@@ -19,9 +19,25 @@ const { formatResetCountdown } = require('./utils');
     const act = snap.activity?.[p.id];
     const workTag = act && act.working ? `  ● WORKING${act.detail ? ` (${act.detail})` : ''}` : '';
     const ticket = p.resetCredits && p.resetCredits.available > 0
-      ? `  [Reset ticket x${p.resetCredits.available}${p.resetCredits.applicable > 0 ? ', ready' : ''}]`
+      ? (() => {
+          const rc = p.resetCredits;
+          const expMs = rc.expiresAt ? (new Date(rc.expiresAt).getTime() - Date.now()) : null;
+          const expStr = rc.expiresAt ? formatResetCountdown(rc.expiresAt) : '';
+          const expWarn = expMs !== null && Number.isFinite(expMs) && expMs <= 24 * 3600 * 1000;
+          const parts = [`Reset ticket x${rc.available}`];
+          if (rc.applicable > 0) parts.push('ready');
+          if (expStr) parts.push(`${expWarn ? 'EXPIRING ' : ''}${expStr}`);
+          return `  [${parts.join(' · ')}]`;
+        })()
       : '';
-    console.log(`[${p.name}] ${p.plan}  <${tag}>${workTag}${ticket}`);
+    const subTag = p.subscription
+      ? (p.subscription.status === 'past_due'
+          ? '  [PAYMENT DUE]'
+          : p.subscription.endsAt
+            ? `  [${p.subscription.label} · ${formatResetCountdown(p.subscription.endsAt)} left]`
+            : `  [${p.subscription.label}]`)
+      : '';
+    console.log(`[${p.name}] ${p.plan || ''}  <${tag}>${workTag}${ticket}${subTag}`);
     for (const s of p.sections) {
       if (s.label) console.log(`  ${s.label}`);
       for (const b of s.buckets) {

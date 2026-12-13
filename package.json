@@ -1,6 +1,6 @@
 {
   "name": "usage-watch",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "private": false,
   "author": "Bil8l",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/Bil8l/usage-watch.git"
   },
-  "description": "Minimal, space-aware desktop floating HUD for real-time AI usage monitoring and ACP agent discovery.",
+  "description": "A Windows desktop widget for tracking AI usage limits and reset times across accounts.",
   "main": "src/main/index.js",
   "scripts": {
     "start": "electron .",

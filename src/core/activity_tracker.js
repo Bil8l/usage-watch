@@ -390,6 +390,7 @@ class ActivityTracker {
     this.homeDir = opts.homeDir || os.homedir();
     this.antigravity = opts.antigravityProvider || new AntigravityProvider();
     this.cachedAgHubs = [];
+    this.hubEmailCache = new Map(); // pid -> email
     this.lastAgHubScan = 0;
 
     // Hot-file caches to keep 2Hz polling near-zero CPU/IO
@@ -400,6 +401,7 @@ class ActivityTracker {
     this.lastCursorScan = 0;
     this.codexThreadPaths = [];
     this.lastCodexStateMtime = 0;
+    this.codexAuthCache = { mtimeMs: 0, accountKey: null };
     this.dbCheckCache = new Map(); // key -> { mtimeMs, result }
 
     // Real-time fs.watch hint tracking (instant <100ms pickup for brand-new chats & threads)
@@ -550,8 +552,25 @@ class ActivityTracker {
       }, { pageSize: 25, includeArchived: false });
 
       if (res.ok && res.json && Array.isArray(res.json.conversations)) {
+        let email = this.hubEmailCache.get(hub.pid) || null;
+        if (!email) {
+          try {
+            const uRes = await this.antigravity.rpcCall(
+              target.port,
+              hub.csrfToken,
+              '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+              target.https
+            );
+            const rawEmail = uRes?.json?.userStatus?.email;
+            if (typeof rawEmail === 'string' && rawEmail.trim()) {
+              email = rawEmail.trim().toLowerCase();
+              this.hubEmailCache.set(hub.pid, email);
+            }
+          } catch {}
+        }
         return {
           ok: true,
+          email,
           hub: {
             pid: hub.pid,
             csrfToken: hub.csrfToken,
@@ -608,6 +627,37 @@ class ActivityTracker {
     return result;
   }
 
+  mergeAntigravityHubResults(liveResponding, now) {
+    const allConvs = new Map();
+    const activeAccounts = new Set();
+    for (const r of liveResponding) {
+      const hubRes = classifyAntigravityConversations(r.conversations);
+      if (hubRes.working && r.email) activeAccounts.add(r.email);
+      for (const c of r.conversations) {
+        if (c && c.id) allConvs.set(c.id, c);
+      }
+    }
+    const rpcRes = classifyAntigravityConversations(Array.from(allConvs.values()));
+    const dbRes = this.checkAntigravitySummariesDb(now);
+    const primaryEmail = liveResponding.find((r) => r.email)?.email || null;
+    if (dbRes.working && activeAccounts.size === 0 && primaryEmail) {
+      activeAccounts.add(primaryEmail);
+    }
+    const activeAccountKeys = Array.from(activeAccounts);
+
+    if (rpcRes.working && dbRes.working) {
+      const count = Math.max(rpcRes.activeCount || 1, dbRes.activeCount || 1);
+      return {
+        working: true,
+        activeCount: count,
+        activeAccountKeys,
+        detail: count > 1 ? `${count} active runs` : (rpcRes.detail || dbRes.detail)
+      };
+    }
+    const base = rpcRes.working ? rpcRes : dbRes;
+    return base.working ? { ...base, activeAccountKeys } : base;
+  }
+
   async checkAntigravity(now = Date.now()) {
     // 1. Check live daemon hubs (refresh list periodically so newly opened windows are caught)
     let hubs = this.cachedAgHubs.filter((h) => isPidAlive(h.pid));
@@ -618,24 +668,7 @@ class ActivityTracker {
         const results = await Promise.all(discovered.map((h) => this.queryAntigravityHub(h)));
         const liveResponding = results.filter((r) => r && r.ok);
         this.cachedAgHubs = liveResponding.map((r) => r.hub);
-
-        const allConvs = new Map();
-        for (const r of liveResponding) {
-          for (const c of r.conversations) {
-            if (c && c.id) allConvs.set(c.id, c);
-          }
-        }
-        const rpcRes = classifyAntigravityConversations(Array.from(allConvs.values()));
-        const dbRes = this.checkAntigravitySummariesDb(now);
-        if (rpcRes.working && dbRes.working) {
-          const count = Math.max(rpcRes.activeCount || 1, dbRes.activeCount || 1);
-          return {
-            working: true,
-            activeCount: count,
-            detail: count > 1 ? `${count} active runs` : (rpcRes.detail || dbRes.detail)
-          };
-        }
-        return rpcRes.working ? rpcRes : dbRes;
+        return this.mergeAntigravityHubResults(liveResponding, now);
       }
       this.cachedAgHubs = [];
       return { working: false };
@@ -644,24 +677,7 @@ class ActivityTracker {
     const results = await Promise.all(hubs.map((h) => this.queryAntigravityHub(h)));
     const liveResponding = results.filter((r) => r && r.ok);
     this.cachedAgHubs = liveResponding.map((r) => r.hub);
-
-    const allConvs = new Map();
-    for (const r of liveResponding) {
-      for (const c of r.conversations) {
-        if (c && c.id) allConvs.set(c.id, c);
-      }
-    }
-    const rpcRes = classifyAntigravityConversations(Array.from(allConvs.values()));
-    const dbRes = this.checkAntigravitySummariesDb(now);
-    if (rpcRes.working && dbRes.working) {
-      const count = Math.max(rpcRes.activeCount || 1, dbRes.activeCount || 1);
-      return {
-        working: true,
-        activeCount: count,
-        detail: count > 1 ? `${count} active runs` : (rpcRes.detail || dbRes.detail)
-      };
-    }
-    return rpcRes.working ? rpcRes : dbRes;
+    return this.mergeAntigravityHubResults(liveResponding, now);
   }
 
   getClaudeSessionStates() {
@@ -907,12 +923,33 @@ class ActivityTracker {
     return paths;
   }
 
+  getCodexActiveAccountKey() {
+    const authPath = path.join(this.homeDir, '.codex', 'auth.json');
+    const st = statSafe(authPath);
+    if (!st) return null;
+    if (this.codexAuthCache && this.codexAuthCache.mtimeMs === st.mtimeMs) {
+      return this.codexAuthCache.accountKey;
+    }
+    let accountKey = null;
+    try {
+      const parsed = readJsonSafe(authPath);
+      const rawId = parsed?.tokens?.account_id || parsed?.accountId || null;
+      if (typeof rawId === 'string' && rawId.trim()) {
+        accountKey = rawId.trim().toLowerCase();
+      }
+    } catch {}
+    this.codexAuthCache = { mtimeMs: st.mtimeMs, accountKey };
+    return accountKey;
+  }
+
   checkCodex(now = Date.now()) {
     this.pruneWatchedFiles(this.watchedCodexFiles, now);
+    const activeKey = this.getCodexActiveAccountKey();
+    const acctMeta = activeKey ? { activeAccountKeys: [activeKey] } : {};
 
     // 1. Check authoritative Codex Desktop / App Server active_chat_turns & automation_runs
     const dbActive = this.checkCodexSqliteActive(now);
-    if (dbActive.working) return dbActive;
+    if (dbActive.working) return { ...dbActive, ...acctMeta };
 
     // 2. Collect candidate rollout JSONL paths from:
     //    - real-time fs.watch notifications (any thread date)
@@ -970,6 +1007,7 @@ class ActivityTracker {
       return {
         working: true,
         activeCount,
+        ...acctMeta,
         detail: activeCount > 1 ? `${activeCount} active threads` : detail
       };
     }
@@ -1166,11 +1204,18 @@ class ActivityTracker {
       uniqueIds.map(async (id) => {
         try {
           const st = await this.checkProvider(id, now);
-          return [id, st && st.working ? {
-            working: true,
-            activeCount: st.activeCount || 1,
-            detail: st.detail || 'Working'
-          } : { working: false }];
+          if (st && st.working) {
+            const payload = {
+              working: true,
+              activeCount: st.activeCount || 1,
+              detail: st.detail || 'Working'
+            };
+            if (Array.isArray(st.activeAccountKeys) && st.activeAccountKeys.length > 0) {
+              payload.activeAccountKeys = st.activeAccountKeys;
+            }
+            return [id, payload];
+          }
+          return [id, { working: false }];
         } catch {
           return [id, { working: false }];
         }

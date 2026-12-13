@@ -1,8 +1,12 @@
 const path = require('path');
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, shell, safeStorage } = require('electron');
 const { loadConfig, updateConfig } = require('../core/config');
 const { QuotaEngine } = require('../core/engine');
+const { AccountWatcher } = require('../core/account_watcher');
 const { AppUpdater } = require('../core/updater');
+const { createQuotaAlerts } = require('../core/quota_alerts');
+const collectAlerts = createQuotaAlerts();
+const { supportUrl } = require('../project.json');
 const { createTrayIconPng } = require('./tray-icon');
 
 let mainWindow = null;
@@ -14,7 +18,10 @@ let postWorkRefreshTimer = null;
 let updateStartupTimer = null;
 let updateIntervalTimer = null;
 let saveBoundsTimer = null;
+let resizeAnimTimer = null;
+let resizeTarget = null;
 let programmaticResizeUntil = 0;
+let verticalAnchor = null; // 'top' | 'bottom' — remembered from user drag/snap so auto-fit never drifts off a docked corner
 let isQuitting = false;
 let latestSnapshot = null;
 let latestActivity = {};
@@ -24,7 +31,10 @@ const ACTIVITY_POLL_MS = 500;
 const UPDATE_STARTUP_DELAY_MS = 4000;
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-const engine = new QuotaEngine();
+const engine = new QuotaEngine({
+  accountRegistryOpts: { storage: process.platform === 'win32' ? safeStorage : null }
+});
+const accountWatcher = new AccountWatcher();
 const updater = new AppUpdater({
   isPackaged: app.isPackaged,
   onStateChange: (st) => {
@@ -35,10 +45,10 @@ const updater = new AppUpdater({
   }
 });
 
-const DEFAULT_WIDTH = 286;
-const DEFAULT_HEIGHT = 496;
-const MIN_WIDTH = 196;
-const MIN_HEIGHT = 92;
+const DEFAULT_WIDTH = 344;
+const DEFAULT_HEIGHT = 380;
+const MIN_WIDTH = 240;
+const MIN_HEIGHT = 96;
 const MARGIN = 14;
 
 function clampBoundsToDisplay(bounds) {
@@ -114,21 +124,37 @@ function getLowestRemainingPct(snapshot) {
   return lowest;
 }
 
+function getPastDueCount(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.providers)) return 0;
+  let count = 0;
+  for (const p of snapshot.providers) {
+    if (p.subscription && p.subscription.status === 'past_due') count += 1;
+  }
+  return count;
+}
+
 function updateTrayAppearance(snapshot) {
   if (!tray) return;
   const lowest = getLowestRemainingPct(snapshot);
-  let accent = '#22C55E';
-  if (lowest !== null && lowest < 20) accent = '#EF4444';
-  else if (lowest !== null && lowest < 50) accent = '#EAB308';
+  const pastDue = getPastDueCount(snapshot);
+  let accent = '#70EBC0';
+  if (pastDue > 0 || (lowest !== null && lowest < 20)) accent = '#FF828C';
+  else if (lowest !== null && lowest < 50) accent = '#FFC471';
 
   const img = nativeImage.createFromBuffer(createTrayIconPng(accent));
   tray.setImage(img.resize({ width: 16, height: 16 }));
 
   const count = snapshot?.providers?.length || 0;
-  const tip = lowest !== null
-    ? `Usage Watch: ${count} provider${count === 1 ? '' : 's'} (lowest ${Math.round(lowest)}% left)`
-    : 'Usage Watch';
-  tray.setToolTip(tip);
+  const parts = [];
+  if (lowest !== null) {
+    parts.push(`${count} provider${count === 1 ? '' : 's'} (lowest ${Math.round(lowest)}% left)`);
+  } else if (count > 0) {
+    parts.push(`${count} provider${count === 1 ? '' : 's'}`);
+  }
+  if (pastDue > 0) {
+    parts.push(`${pastDue} payment due`);
+  }
+  tray.setToolTip(parts.length > 0 ? `Usage Watch: ${parts.join(' · ')}` : 'Usage Watch');
 }
 
 function rebuildTrayMenu() {
@@ -204,15 +230,32 @@ function rebuildTrayMenu() {
   tray.setContextMenu(menu);
 }
 
-function applyWindowConfig(cfg) {
+function applyWindowConfig(cfg, prev) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.setAlwaysOnTop(Boolean(cfg.ui.pinned), 'floating');
-  mainWindow.setOpacity(cfg.ui.opacity);
-  mainWindow.setBackgroundColor(cfg.ui.theme === 'light' ? '#F7F8FA' : '#111316');
-  try {
-    app.setLoginItemSettings({ openAtLogin: Boolean(cfg.ui.launchAtLogin) });
-  } catch {}
-  rebuildTrayMenu();
+  if (cfg.ui.pinned !== prev.ui.pinned) {
+    mainWindow.setAlwaysOnTop(Boolean(cfg.ui.pinned), 'floating');
+    rebuildTrayMenu();
+  }
+  if (cfg.ui.opacity !== prev.ui.opacity) mainWindow.setOpacity(cfg.ui.opacity);
+  if (cfg.ui.theme !== prev.ui.theme) {
+    mainWindow.setBackgroundColor(cfg.ui.theme === 'light' ? '#EFF2F6' : '#0E1014');
+  }
+  if (cfg.ui.launchAtLogin !== prev.ui.launchAtLogin) {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: Boolean(cfg.ui.launchAtLogin),
+        path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+      });
+    } catch {}
+  }
+}
+
+function rendererConfig(cfg) {
+  const providers = {};
+  for (const [id, { enabled, tint, subscription }] of Object.entries(cfg.providers)) {
+    providers[id] = { enabled, tint, subscription };
+  }
+  return { ...cfg, providers };
 }
 
 function toggleWindowVisibility() {
@@ -229,11 +272,11 @@ function toggleWindowVisibility() {
 function togglePin() {
   const cfg = loadConfig();
   const next = updateConfig({ ui: { pinned: !cfg.ui.pinned } });
-  applyWindowConfig(next);
+  applyWindowConfig(next, cfg);
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('config:updated', next);
+    mainWindow.webContents.send('config:updated', rendererConfig(next));
   }
-  return next;
+  return rendererConfig(next);
 }
 
 function snapWindowToCorner(corner) {
@@ -246,13 +289,22 @@ function snapWindowToCorner(corner) {
 
   let x = wa.x + wa.width - w - MARGIN;
   let y = wa.y + MARGIN;
-  if (corner === 'top-left') { x = wa.x + MARGIN; y = wa.y + MARGIN; }
-  else if (corner === 'bottom-left') { x = wa.x + MARGIN; y = wa.y + wa.height - h - MARGIN; }
-  else if (corner === 'bottom-right') { x = wa.x + wa.width - w - MARGIN; y = wa.y + wa.height - h - MARGIN; }
+  verticalAnchor = 'top';
+  if (corner === 'top-left') { x = wa.x + MARGIN; y = wa.y + MARGIN; verticalAnchor = 'top'; }
+  else if (corner === 'bottom-left') { x = wa.x + MARGIN; y = wa.y + wa.height - h - MARGIN; verticalAnchor = 'bottom'; }
+  else if (corner === 'bottom-right') { x = wa.x + wa.width - w - MARGIN; y = wa.y + wa.height - h - MARGIN; verticalAnchor = 'bottom'; }
 
   const nextBounds = clampBoundsToDisplay({ x, y, width: w, height: h });
   mainWindow.setBounds(nextBounds);
   updateConfig({ ui: { bounds: nextBounds } });
+}
+
+function cancelResizeAnim() {
+  resizeTarget = null;
+  if (resizeAnimTimer) {
+    clearInterval(resizeAnimTimer);
+    resizeAnimTimer = null;
+  }
 }
 
 function fitWindowToHeight(desiredHeight, opts = {}) {
@@ -266,26 +318,65 @@ function fitWindowToHeight(desiredHeight, opts = {}) {
   const maxH = wa.height - MARGIN * 2;
   const nextH = Math.max(MIN_HEIGHT, Math.min(maxH, Math.ceil(desiredHeight)));
 
-  // Automatic fits only react to meaningful changes (24px) so the window doesn't
-  // jitter as content shifts between polls; the manual Fit button stays exact.
-  const deadband = opts.auto ? 24 : 6;
-  if (Math.abs(nextH - cur.height) < deadband) return;
+  if (resizeTarget?.height === nextH && resizeTarget.width === cur.width && !opts.instant) return;
+  cancelResizeAnim();
+  if (Math.abs(nextH - cur.height) < 2) return;
 
-  // Keep bottom edge anchored if window sits in the bottom half of the display
-  const midY = cur.y + cur.height / 2;
-  const waMidY = wa.y + wa.height / 2;
-  const nextY = midY > waMidY ? (cur.y + cur.height - nextH) : cur.y;
+  // Keep docked corner anchored consistently across grow/shrink cycles
+  if (!verticalAnchor) {
+    const distTop = cur.y - wa.y;
+    const distBottom = (wa.y + wa.height) - (cur.y + cur.height);
+    verticalAnchor = distBottom < distTop ? 'bottom' : 'top';
+  }
+  const nextY = verticalAnchor === 'bottom' ? (cur.y + cur.height - nextH) : cur.y;
 
-  const nextBounds = clampBoundsToDisplay({ x: cur.x, y: nextY, width: cur.width, height: nextH });
-  programmaticResizeUntil = Date.now() + 350;
-  mainWindow.setBounds(nextBounds);
-  updateConfig({ ui: { bounds: nextBounds } });
+  const target = clampBoundsToDisplay({ x: cur.x, y: nextY, width: cur.width, height: nextH });
+  const durationMs = Math.abs(nextH - cur.height) > 160 ? 180 : 135;
+  const startTime = Date.now();
+  const startY = cur.y;
+  const startH = cur.height;
+  const deltaY = target.y - startY;
+  const deltaH = target.height - startH;
+
+  programmaticResizeUntil = startTime + durationMs + 220;
+
+  if (opts.instant || !mainWindow.isVisible() || (Math.abs(deltaH) <= 10 && Math.abs(deltaY) <= 10)) {
+    mainWindow.setBounds(target);
+    updateConfig({ ui: { bounds: target } });
+    return;
+  }
+
+  resizeTarget = target;
+  resizeAnimTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      cancelResizeAnim();
+      return;
+    }
+    const elapsed = Date.now() - startTime;
+    const t = Math.min(1, elapsed / durationMs);
+    const ease = 1 - Math.pow(1 - t, 3);
+    const stepBounds = {
+      x: target.x,
+      y: Math.round(startY + deltaY * ease),
+      width: target.width,
+      height: Math.round(startH + deltaH * ease)
+    };
+    programmaticResizeUntil = Date.now() + 180;
+    mainWindow.setBounds(stepBounds);
+    if (t >= 1) {
+      cancelResizeAnim();
+      programmaticResizeUntil = Date.now() + 180;
+      updateConfig({ ui: { bounds: target } });
+    }
+  }, 16);
 }
 
 function scheduleSaveBounds() {
+  if (Date.now() < programmaticResizeUntil) return;
   if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
   saveBoundsTimer = setTimeout(() => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (Date.now() < programmaticResizeUntil) return;
     const bounds = mainWindow.getBounds();
     updateConfig({ ui: { bounds } });
   }, 350);
@@ -346,7 +437,7 @@ async function runActivityPoll() {
   activityInFlight = true;
   try {
     const providerIds = Array.isArray(latestSnapshot?.providers) && latestSnapshot.providers.length > 0
-      ? latestSnapshot.providers.map((p) => p.id)
+      ? Array.from(new Set(latestSnapshot.providers.map((p) => p.providerType || p.id)))
       : null;
     const prev = latestActivity;
     const next = await engine.pollActivity(providerIds);
@@ -384,6 +475,14 @@ async function runActivityPoll() {
   }
 }
 
+function publishSnapshot(cfg = loadConfig()) {
+  const snapshot = engine.visibleSnapshot(latestSnapshot, cfg);
+  if (!snapshot) return null;
+  updateTrayAppearance(snapshot);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', snapshot);
+  return snapshot;
+}
+
 async function runPoll(opts = {}) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('quota:loading', true);
@@ -401,11 +500,19 @@ async function runPoll(opts = {}) {
         }
       }
     }
-    updateTrayAppearance(snap);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('quota:update', snap);
+    const cfg = loadConfig();
+    const visible = publishSnapshot(cfg);
+    if (tray && process.platform === 'win32') {
+      const content = collectAlerts(visible.providers, cfg.ui.alertThreshold);
+      if (content) {
+        try {
+          tray.displayBalloon({ title: 'Usage Watch · Low quota', content, noSound: true });
+        } catch (error) {
+          console.warn('Unable to display quota alert', error.message);
+        }
+      }
     }
-    return snap;
+    return visible;
   } finally {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('quota:loading', false);
@@ -416,7 +523,7 @@ async function runPoll(opts = {}) {
 function createWindow() {
   const cfg = loadConfig();
   const bounds = getWindowBoundsForConfig(cfg);
-  const icon = nativeImage.createFromBuffer(createTrayIconPng('#22C55E'));
+  const icon = nativeImage.createFromBuffer(createTrayIconPng('#70EBC0'));
 
   mainWindow = new BrowserWindow({
     x: bounds.x,
@@ -430,7 +537,7 @@ function createWindow() {
     maximizable: false,
     fullscreenable: false,
     alwaysOnTop: Boolean(cfg.ui.pinned),
-    backgroundColor: cfg.ui.theme === 'light' ? '#F7F8FA' : '#111316',
+    backgroundColor: cfg.ui.theme === 'light' ? '#EFF2F6' : '#0E1014',
     opacity: cfg.ui.opacity,
     icon,
     title: 'Usage Watch',
@@ -459,6 +566,8 @@ function createWindow() {
   mainWindow.on('hide', () => stopActivityPolling());
   mainWindow.on('minimize', () => stopActivityPolling());
 
+  mainWindow.on('will-resize', cancelResizeAnim);
+  mainWindow.on('will-move', cancelResizeAnim);
   mainWindow.on('move', scheduleSaveBounds);
   mainWindow.on('resize', scheduleSaveBounds);
 
@@ -467,6 +576,11 @@ function createWindow() {
     if (Date.now() < programmaticResizeUntil) return;
     const cur = mainWindow.getBounds();
     const clamped = clampBoundsToDisplay(cur);
+    const disp = screen.getDisplayMatching(clamped) || screen.getPrimaryDisplay();
+    const wa = disp.workArea;
+    const distTop = clamped.y - wa.y;
+    const distBottom = (wa.y + wa.height) - (clamped.y + clamped.height);
+    verticalAnchor = distBottom < distTop ? 'bottom' : 'top';
     if (
       clamped.x !== cur.x ||
       clamped.y !== cur.y ||
@@ -491,10 +605,17 @@ function createWindow() {
 }
 
 function createTray() {
-  const icon = nativeImage.createFromBuffer(createTrayIconPng('#22C55E')).resize({ width: 16, height: 16 });
+  const icon = nativeImage.createFromBuffer(createTrayIconPng('#70EBC0')).resize({ width: 16, height: 16 });
   tray = new Tray(icon);
   tray.setToolTip('Usage Watch');
   tray.on('click', () => toggleWindowVisibility());
+  tray.on('balloon-click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+      rebuildTrayMenu();
+    }
+  });
   rebuildTrayMenu();
 }
 
@@ -510,23 +631,22 @@ async function runAcpDiscovery(force = true) {
 function registerIpc() {
   ipcMain.handle('app:get-state', async () => {
     const cfg = loadConfig();
-    if (!latestSnapshot) {
-      latestSnapshot = await runPoll({ force: false });
-    }
-    let acpDiscovery = engine.getAcpDiscovery();
-    const needsIcons = !engine.iconCache.readCached('antigravity-acp');
-    if (!acpDiscovery || needsIcons) {
+    // Startup already owns the first poll. Let the renderer show preferences
+    // immediately and receive the pending snapshot via quota:update.
+    const acpDiscovery = engine.getAcpDiscovery();
+    if (!acpDiscovery) {
       // Kick off background ACP discovery + official logo prefetch without delaying initial render
       engine.discoverAcp({ force: false }).then(async (d) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('acp:updated', d);
         }
-        await runPoll({ force: false });
+        if (latestSnapshot) await runPoll({ force: false });
       }).catch(() => {});
     }
     return {
-      config: cfg,
-      snapshot: latestSnapshot,
+      config: rendererConfig(cfg),
+      supportUrl: URL.canParse(supportUrl) && new URL(supportUrl).protocol === 'https:' ? supportUrl : null,
+      snapshot: engine.visibleSnapshot(latestSnapshot, cfg),
       acpDiscovery,
       activity: latestActivity,
       updater: updater.getState()
@@ -565,14 +685,63 @@ function registerIpc() {
     return res;
   });
 
-  ipcMain.handle('quota:claim-reset', async (_e, { providerId, creditId }) => {
-    const res = await engine.claimReset(providerId, creditId);
+  ipcMain.handle('quota:claim-reset', async (_e, { providerId, creditId, accountKey }) => {
+    const res = await engine.claimReset(providerId, creditId, accountKey || null);
     if (res && res.ok) {
       // Refresh immediately and re-check once after 1.5s (t3code refreshAfterRedemption pattern)
       await runPoll({ force: true });
       setTimeout(() => runPoll({ force: true }), 1500);
     }
     return res;
+  });
+
+  ipcMain.handle('account:dismiss', async (_e, { providerType, accountKey }) => {
+    const known = latestSnapshot?.providers.some(p =>
+      (p.providerType || p.id) === providerType && p.accountKey === accountKey
+    ) || engine.accountRegistry.get(providerType, accountKey);
+    if (!known || !engine.dismissAccount(providerType, accountKey)) return { ok: false };
+    const order = loadConfig().ui.accountOrder[providerType] || [];
+    const next = updateConfig({
+      accountSubscriptions: { [providerType + ':' + accountKey]: null },
+      ui: { accountOrder: { [providerType]: order.filter(id => id !== accountKey) } }
+    });
+    if (latestSnapshot) {
+      latestSnapshot.providers = latestSnapshot.providers.filter(p =>
+        (p.providerType || p.id) !== providerType || p.accountKey !== accountKey
+      );
+    }
+    mainWindow.webContents.send('config:updated', rendererConfig(next));
+    publishSnapshot(next);
+    return { ok: true };
+  });
+
+  ipcMain.handle('account:restore', async (_e, { providerType, accountKey }) => {
+    if (!engine.accountRegistry.restore(providerType, accountKey)) return { ok: false };
+    publishSnapshot();
+    await runPoll({ force: true });
+    return { ok: true };
+  });
+
+  ipcMain.handle('account:rename', async (_e, { providerType, accountKey, alias }) => {
+    const ok = engine.renameAccount(providerType, accountKey, alias);
+    if (ok && latestSnapshot) {
+      const cleanAlias = typeof alias === 'string' ? alias.trim().slice(0, 48) : '';
+      latestSnapshot = {
+        ...latestSnapshot,
+        providers: (latestSnapshot.providers || []).map((p) => {
+          if ((p.providerType || p.id) === providerType && p.accountKey === accountKey) {
+            const fallback = p.accountEmail && p.accountEmail.includes('@')
+              ? p.accountEmail.split('@')[0]
+              : (p.accountLabel || p.name);
+            return { ...p, accountLabel: cleanAlias || fallback, hasNickname: Boolean(cleanAlias) };
+          }
+          return p;
+        }),
+        accounts: engine.getKnownAccounts()
+      };
+      publishSnapshot();
+    }
+    return { ok };
   });
 
   ipcMain.handle('shell:open-external', async (_e, url) => {
@@ -586,9 +755,9 @@ function registerIpc() {
   ipcMain.handle('config:update', async (_e, patch) => {
     const prev = loadConfig();
     const next = updateConfig(patch);
-    applyWindowConfig(next);
+    applyWindowConfig(next, prev);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('config:updated', next);
+      mainWindow.webContents.send('config:updated', rendererConfig(next));
     }
     if (prev.ui.pollSeconds !== next.ui.pollSeconds) {
       scheduleNextPoll();
@@ -596,19 +765,43 @@ function registerIpc() {
     if (prev.ui.autoCheckUpdates !== next.ui.autoCheckUpdates) {
       scheduleUpdateChecks();
     }
+    if (prev.ui.alertThreshold !== next.ui.alertThreshold) {
+      collectAlerts([], 0);
+    }
     let needsPoll = false;
+    let subscriptionChanged = false;
+    let disabledIds = [];
     if (patch.providers) {
-      needsPoll = Object.values(patch.providers).some(
-        (v) => v && ('enabled' in v || 'token' in v)
-      );
+      for (const [k, v] of Object.entries(patch.providers)) {
+        if (!v) continue;
+        if ('enabled' in v) {
+          if (v.enabled === false) {
+            disabledIds.push(k);
+          } else {
+            needsPoll = true;
+          }
+        }
+        if ('token' in v) needsPoll = true;
+        if ('subscription' in v) subscriptionChanged = true;
+      }
+    }
+    if (patch.accountSubscriptions) {
+      subscriptionChanged = true;
     }
     if (patch.acp && patch.acp.enabledAgents) {
       needsPoll = true;
     }
+    if (latestSnapshot) {
+      if (subscriptionChanged) engine.reapplySubscriptions(latestSnapshot, next);
+      if (disabledIds.length || subscriptionChanged || patch.acp?.enabledAgents ||
+          next.ui.showAntigravityClaudeGpt !== prev.ui.showAntigravityClaudeGpt) {
+        publishSnapshot(next);
+      }
+    }
     if (needsPoll) {
       runPoll({ force: false });
     }
-    return next;
+    return rendererConfig(next);
   });
 
   ipcMain.handle('window:toggle-pin', () => togglePin());
@@ -628,7 +821,7 @@ function registerIpc() {
     if (typeof payload === 'number') {
       fitWindowToHeight(payload, { auto: false });
     } else if (payload && typeof payload.height === 'number') {
-      fitWindowToHeight(payload.height, { auto: Boolean(payload.auto) });
+      fitWindowToHeight(payload.height, { auto: Boolean(payload.auto), instant: Boolean(payload.instant) });
     }
   });
 }
@@ -652,6 +845,9 @@ if (!gotLock) {
     runPoll({ force: false });
     scheduleNextPoll();
     scheduleUpdateChecks();
+    accountWatcher.start(() => {
+      runPoll({ force: true });
+    });
 
     const ensureOnScreen = () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -668,8 +864,10 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    cancelResizeAnim();
     if (pollTimer) clearInterval(pollTimer);
     stopActivityPolling();
+    accountWatcher.dispose();
     if (postWorkRefreshTimer) clearTimeout(postWorkRefreshTimer);
     if (updateStartupTimer) clearTimeout(updateStartupTimer);
     if (updateIntervalTimer) clearInterval(updateIntervalTimer);
