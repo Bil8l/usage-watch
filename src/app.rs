@@ -23,15 +23,13 @@ use crate::json::Json;
 use crate::json_obj;
 use crate::time::now_ms;
 use crate::utils::format_account_handle;
-use crate::win32::process::{
+use crate::platform::process::{
     acquire_single_instance_lock, attach_parent_console, notify_existing_instance,
     open_external_url, set_launch_at_login,
 };
-use crate::win32::tray::{TrayCommand, TrayMenuState};
-use crate::win32::webview::WebViewEvent;
-use crate::win32::window::{
-    get_window_bounds_for_config, post_ui_task, AppWindow, DipRect, WindowCallbacks,
-    WINDOW_CLASS_NAME, WM_APP_ACTIVATE,
+use crate::platform::window::{
+    get_window_bounds_for_config, post_ui_task, show_error_box, AppWindow, DipRect, TrayCommand,
+    TrayMenuState, WebViewEvent, WindowCallbacks, WINDOW_CLASS_NAME, WM_APP_ACTIVATE,
 };
 
 const ACTIVITY_POLL_MS: u64 = 500;
@@ -1063,6 +1061,20 @@ pub fn entry() {
         std::process::exit(code);
     }
 
+    // Hidden packaging helper: render the Glass Burn icon PNG at any resolution (`--render-icon <size> <out.png>`)
+    if let Some(pos) = args.iter().position(|a| a == "--render-icon") {
+        let size = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(256)
+            .clamp(16, 1024);
+        let out_path = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("icon.png");
+        let rgba = crate::platform::icon::render_glass_burn_rgba("#70EBC0", size);
+        let png = crate::platform::icon::encode_rgba_png(&rgba, size, size);
+        let code = if fs::write(out_path, png).is_ok() { 0 } else { 1 };
+        std::process::exit(code);
+    }
+
     // CLI probe mode (`UsageWatch.exe --probe [--force] [--json]`)
     if args.iter().any(|a| a == "--probe") {
         attach_parent_console();
@@ -1071,10 +1083,14 @@ pub fn entry() {
     }
 
     // Single-instance lock
-    let _single_instance = match acquire_single_instance_lock("Local\\UsageWatchSingleInstance") {
+    let single_instance_name = "Local\\UsageWatchSingleInstance";
+    let _single_instance = match acquire_single_instance_lock(single_instance_name) {
         Some(guard) => guard,
         None => {
+            #[cfg(windows)]
             let _ = notify_existing_instance(WINDOW_CLASS_NAME, WM_APP_ACTIVATE);
+            #[cfg(not(windows))]
+            let _ = notify_existing_instance(single_instance_name, WM_APP_ACTIVATE);
             return;
         }
     };
@@ -1379,6 +1395,18 @@ pub fn entry() {
     updater_hwnd.store(hwnd as i64, Ordering::Release);
     win_handle.set(window.clone());
 
+    #[cfg(not(windows))]
+    {
+        let st_act = state.clone();
+        let wh_act = win_handle.clone();
+        crate::platform::process::register_activate_callback(Arc::new(move || {
+            let wh_ui = wh_act.clone();
+            st_act.post_ui(move || {
+                wh_ui.with_window(|w| w.borrow().show_and_focus());
+            });
+        }));
+    }
+
     // Initial quota poll on background thread
     {
         let st = state.clone();
@@ -1500,19 +1528,7 @@ pub fn entry() {
             }));
     }
 
-    // Run Win32 message loop until quit
+    // Run native UI event loop until quit
     window.borrow().run_message_loop();
     win_handle.clear();
-}
-
-fn show_error_box(title: &str, text: &str) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, u_type: u32) -> i32;
-    }
-    let t = crate::win32::process::to_wide(title);
-    let m = crate::win32::process::to_wide(text);
-    unsafe {
-        MessageBoxW(0, m.as_ptr(), t.as_ptr(), 0x10); // MB_ICONERROR
-    }
 }

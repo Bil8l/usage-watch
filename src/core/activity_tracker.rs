@@ -25,10 +25,11 @@ use crate::json::Json;
 use crate::json_obj;
 use crate::time::{civil_from_days, now_ms, parse_date_ms};
 use crate::utils::{home_dir, read_json_safe, short_hash, strip_win_extended_prefix};
-use crate::win32::http::json_request;
-use crate::win32::process::{get_listening_tcp_port_pids, is_pid_alive};
-use crate::win32::sqlite::{SqlParam, SqlValue, SqliteDb};
-use crate::win32::watcher::{watch_dir, DirWatcher};
+use crate::platform::http::json_request;
+use crate::platform::paths::{user_config_root, user_local_data_root};
+use crate::platform::process::{get_listening_tcp_port_pids, is_pid_alive};
+use crate::platform::sqlite::{SqlParam, SqlValue, SqliteDb};
+use crate::platform::watcher::{watch_dir, DirWatcher};
 
 pub const DEFAULT_STALE_MS: i64 = 300_000;
 const CLAUDE_LIVE_PID_STALE_MS: i64 = 10 * 60 * 1000;
@@ -767,7 +768,7 @@ impl ActivityTracker {
         self.disposed = Arc::new(AtomicBool::new(false));
         self.hint_pending = Arc::new(AtomicBool::new(false));
 
-        let supports_recursive = cfg!(windows) || cfg!(target_os = "macos");
+        let supports_recursive = cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux");
 
         if supports_recursive {
             let claude_proj = self.home_dir.join(".claude").join("projects");
@@ -925,16 +926,8 @@ impl ActivityTracker {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home_dir.clone());
-        let local_app = std::env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-        let app_data = std::env::var("APPDATA")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+        let local_app = user_local_data_root(None);
+        let app_data = user_config_root(None);
 
         let candidates = [
             self.home_dir
@@ -946,7 +939,9 @@ impl ActivityTracker {
                 .join("antigravity")
                 .join("daemon"),
             local_app.join("Antigravity").join("daemon"),
+            local_app.join("antigravity").join("daemon"),
             app_data.join("Antigravity").join("daemon"),
+            app_data.join("antigravity").join("daemon"),
             self.home_dir.join(".antigravity").join("daemon"),
         ];
 

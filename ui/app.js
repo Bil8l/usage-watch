@@ -931,7 +931,8 @@ function applyConfigToDom(cfg) {
 
   els.btnPin.classList.toggle('is-active', Boolean(ui.pinned));
   els.btnPin.setAttribute('aria-pressed', String(Boolean(ui.pinned)));
-  els.btnPin.dataset.tip = ui.pinned ? 'Unpin (Ctrl+P)' : 'Pin on top (Ctrl+P)';
+  const modKey = (window.usageWatch && window.usageWatch.platform === 'darwin') ? '⌘' : 'Ctrl+';
+  els.btnPin.dataset.tip = ui.pinned ? `Unpin (${modKey}P)` : `Pin on top (${modKey}P)`;
   els.btnPin.setAttribute('aria-label', ui.pinned ? 'Unpin window' : 'Pin window on top');
 
   document.querySelectorAll('.seg-btn[data-setting]').forEach((btn) => {
@@ -2905,7 +2906,8 @@ function setSettingsOpen(open, targetTab = null) {
   els.settingsView.hidden = !state.settingsOpen;
   els.mainView.hidden = state.settingsOpen;
   els.btnSettings.classList.toggle('is-active', state.settingsOpen);
-  els.btnSettings.dataset.tip = open ? 'Close settings (Esc)' : 'Settings (Ctrl+,)';
+  const modKey = (window.usageWatch && window.usageWatch.platform === 'darwin') ? '⌘' : 'Ctrl+';
+  els.btnSettings.dataset.tip = open ? 'Close settings (Esc)' : `Settings (${modKey},)`;
   els.btnSettings.setAttribute('aria-expanded', String(state.settingsOpen));
   els.btnSettings.setAttribute('aria-label', open ? 'Close settings' : 'Open settings');
   if (state.settingsOpen && state.config) {
@@ -2942,7 +2944,7 @@ function wireTips() {
 
   function show(node) {
     if (!node.isConnected || !node.getClientRects().length || node.closest('[inert]')) return hide();
-    const [label, shortcut] = node.dataset.tip.split(/\s+\((Ctrl\+.+|Esc)\)$/);
+    const [label, shortcut] = node.dataset.tip.split(/\s+\(((?:Ctrl\+|⌘).+|Esc)\)$/);
     heading.textContent = label;
     hint.textContent = node.dataset.hint || shortcut || '';
     hint.hidden = !hint.textContent;
@@ -3321,6 +3323,18 @@ function wireProjectLinks(supportUrl) {
 }
 
 async function init() {
+  const plat = (window.usageWatch && window.usageWatch.platform) || 'win32';
+  const loginLabel = document.getElementById('label-login');
+  if (loginLabel) {
+    loginLabel.textContent = plat === 'darwin'
+      ? 'Launch at login'
+      : (plat === 'linux' ? 'Start at login' : 'Start with Windows');
+  }
+  if (plat === 'darwin') {
+    if (els.btnRefresh) els.btnRefresh.dataset.tip = 'Refresh now (⌘R)';
+    if (els.btnSettings) els.btnSettings.dataset.tip = 'Settings (⌘,)';
+    if (els.btnHide) els.btnHide.dataset.tip = 'Hide to menu bar';
+  }
   wireEvents();
   const initial = await window.usageWatch.getState();
   state.config = initial.config;

@@ -26,8 +26,9 @@ use crate::utils::{
     make_account_card_id, parse_retry_after, percent_encode_component, read_backoff,
     read_json_safe, record_backoff, short_hash, slugify, write_json_safe,
 };
-use crate::win32::crypto::random_uuid_v4;
-use crate::win32::http::json_request;
+use crate::platform::crypto::random_uuid_v4;
+use crate::platform::http::json_request;
+use crate::platform::paths::{user_config_root, user_local_data_root};
 
 const SHORT_CACHE_MS: i64 = 35 * 1000;
 const RESET_CREDITS_CACHE_MS: i64 = 5 * 60 * 1000;
@@ -85,10 +86,13 @@ fn first_iso(candidates: &[Option<&Json>]) -> Option<String> {
 }
 
 fn normalize_path_key(p: &Path) -> String {
-    p.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let s = p.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(target_os = "linux") {
+        trimmed.to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 fn cache_matches_account(cached: &Json, account_id: Option<&str>) -> bool {
@@ -923,8 +927,8 @@ impl CodexProvider {
             (
                 custom_home.clone(),
                 custom_home.clone(),
-                custom_home.join("AppData").join("Roaming"),
-                custom_home.join("AppData").join("Local"),
+                user_config_root(Some(custom_home)),
+                user_local_data_root(Some(custom_home)),
             )
         } else {
             let h = home_dir();
@@ -933,20 +937,22 @@ impl CodexProvider {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| h.clone());
-            let ad = std::env::var("APPDATA")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| up.join("AppData").join("Roaming"));
-            let la = std::env::var("LOCALAPPDATA")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| up.join("AppData").join("Local"));
+            let ad = user_config_root(None);
+            let la = user_local_data_root(None);
             (h, up, ad, la)
         };
 
-        let mut file_candidates: Vec<(PathBuf, String)> = vec![
+        let mut file_candidates: Vec<(PathBuf, String)> = Vec::new();
+        if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+            let trimmed = codex_home.trim();
+            if !trimmed.is_empty() {
+                file_candidates.push((
+                    PathBuf::from(trimmed).join("auth.json"),
+                    "Codex CLI".to_string(),
+                ));
+            }
+        }
+        file_candidates.extend([
             (home.join(".codex").join("auth.json"), "Codex CLI".to_string()),
             (
                 user_profile.join(".codex").join("auth.json"),
@@ -960,7 +966,11 @@ impl CodexProvider {
                 local_app.join("ChatGPT").join("auth.json"),
                 "ChatGPT".to_string(),
             ),
-        ];
+            (
+                app_data.join("com.openai.chat").join("auth.json"),
+                "ChatGPT".to_string(),
+            ),
+        ]);
 
         // Scan T3 Code provider instances for custom CODEX_HOME or isolated codex provider dirs
         let t3_userdata = home.join(".t3").join("userdata");

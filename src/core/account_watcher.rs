@@ -11,8 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::platform::paths::user_config_root;
+use crate::platform::watcher::{watch_dir, DirWatcher};
 use crate::utils::home_dir;
-use crate::win32::watcher::{watch_dir, DirWatcher};
 
 const DEBOUNCE_MS: u64 = 450;
 
@@ -160,10 +161,7 @@ impl AccountWatcher {
         let debouncer = Debouncer::new();
         self.debounce_thread = spawn_debounce_thread(Arc::clone(&debouncer), on_change);
 
-        let app_data = std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.home_dir.join("AppData").join("Roaming"));
+        let app_data = user_config_root(None);
 
         let specs: Vec<(PathBuf, FileFilter, &'static str)> = vec![
             // Codex CLI auth.json switch

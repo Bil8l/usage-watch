@@ -2,7 +2,7 @@
 name = "usage-watch"
 version = "1.4.0"
 edition = "2021"
-description = "Portable native Windows widget for tracking AI usage limits and reset times across accounts."
+description = "Portable native desktop widget for tracking AI usage limits and reset times across accounts on Windows, macOS, and Linux."
 license = "MIT"
 repository = "https://github.com/Bil8l/usage-watch"
 build = "build.rs"

@@ -15,11 +15,10 @@ use crate::json_obj;
 use crate::time::{
     add_utc_months_clamped, now_ms, to_iso_string_json, to_iso_string_ms, to_timestamp_ms_json,
 };
-use crate::utils::{
-    clamp_pct, format_int_commas, home_dir, read_json_safe, write_json_safe,
-};
-use crate::win32::http::json_request;
-use crate::win32::sqlite::SqliteDb;
+use crate::utils::{clamp_pct, format_int_commas, read_json_safe, write_json_safe};
+use crate::platform::http::json_request;
+use crate::platform::paths::{user_config_root, user_local_data_root};
+use crate::platform::sqlite::SqliteDb;
 
 const SHORT_CACHE_MS: i64 = 60 * 1000;
 const CURSOR_SETTINGS_URL: &str = "https://www.cursor.com/settings";
@@ -147,48 +146,15 @@ impl CursorProvider {
     }
 
     pub fn get_db_candidates(&self) -> Vec<PathBuf> {
-        if let Some(ref custom_home) = self.home_dir {
-            return vec![
-                custom_home
-                    .join("AppData")
-                    .join("Roaming")
-                    .join("Cursor")
-                    .join("User")
-                    .join("globalStorage")
-                    .join("state.vscdb"),
-                custom_home
-                    .join("AppData")
-                    .join("Local")
-                    .join("Cursor")
-                    .join("User")
-                    .join("globalStorage")
-                    .join("state.vscdb"),
-            ];
-        }
-
-        let home = home_dir();
-        let appdata = std::env::var("APPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
-        let local = std::env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData").join("Local"));
-        vec![
-            appdata
-                .join("Cursor")
-                .join("User")
-                .join("globalStorage")
-                .join("state.vscdb"),
-            local
-                .join("Cursor")
-                .join("User")
-                .join("globalStorage")
-                .join("state.vscdb"),
-        ]
+        let (cfg_root, local_root) = match self.home_dir.as_deref() {
+            Some(h) => (user_config_root(Some(h)), user_local_data_root(Some(h))),
+            None => (user_config_root(None), user_local_data_root(None)),
+        };
+        let suffix = Path::new("Cursor")
+            .join("User")
+            .join("globalStorage")
+            .join("state.vscdb");
+        vec![cfg_root.join(&suffix), local_root.join(&suffix)]
     }
 
     pub fn resolve_token(&self) -> Option<String> {

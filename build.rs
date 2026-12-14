@@ -1,12 +1,11 @@
 use std::env;
-use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(windows)]
 mod win_compress {
-    use super::*;
+    use std::ffi::c_void;
     pub const COMPRESS_ALGORITHM_LZMS: u32 = 5;
 
     #[link(name = "cabinet")]
@@ -69,6 +68,45 @@ mod win_compress {
     }
 }
 
+#[cfg(not(windows))]
+mod unix_compress {
+    #[link(name = "z")]
+    extern "C" {
+        fn compressBound(source_len: std::ffi::c_ulong) -> std::ffi::c_ulong;
+        fn compress2(
+            dest: *mut u8,
+            dest_len: *mut std::ffi::c_ulong,
+            source: *const u8,
+            source_len: std::ffi::c_ulong,
+            level: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    pub fn compress_zlib(data: &[u8]) -> Option<Vec<u8>> {
+        if data.is_empty() {
+            return Some(Vec::new());
+        }
+        unsafe {
+            let bound = compressBound(data.len() as std::ffi::c_ulong) as usize;
+            let mut out = vec![0u8; bound];
+            let mut dest_len = bound as std::ffi::c_ulong;
+            let rc = compress2(
+                out.as_mut_ptr(),
+                &mut dest_len,
+                data.as_ptr(),
+                data.len() as std::ffi::c_ulong,
+                9,
+            );
+            if rc != 0 {
+                return None;
+            }
+            out.truncate(dest_len as usize);
+            Some(out)
+        }
+    }
+}
+
+#[cfg(windows)]
 fn find_msvc_rc() -> Option<PathBuf> {
     if Command::new("rc.exe").arg("/?").output().is_ok() {
         return Some(PathBuf::from("rc.exe"));
@@ -128,11 +166,148 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
+fn build_macos_native_ui(manifest_dir: &Path, out_dir: &Path) {
+    let src = manifest_dir
+        .join("src")
+        .join("platform")
+        .join("macos")
+        .join("native_ui.m");
+    println!("cargo:rerun-if-changed={}", src.display());
+
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => panic!("Unsupported macOS arch: {}", other),
+    };
+
+    let obj = out_dir.join("uw_macos_ui.o");
+    let lib = out_dir.join("libuw_macos_ui.a");
+
+    let status = Command::new("clang")
+        .args([
+            "-c",
+            "-fobjc-arc",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wno-deprecated-declarations",
+            "-mmacosx-version-min=11.0",
+            "-arch",
+            arch,
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .expect("Failed to invoke clang for macOS native UI");
+    assert!(status.success(), "clang failed compiling native_ui.m");
+
+    let ar_status = Command::new("ar")
+        .arg("rcs")
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("Failed to invoke ar for macOS native UI");
+    assert!(ar_status.success(), "ar failed archiving libuw_macos_ui.a");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=uw_macos_ui");
+    println!("cargo:rustc-link-lib=framework=Cocoa");
+    println!("cargo:rustc-link-lib=framework=WebKit");
+    println!("cargo:rustc-link-lib=framework=CoreServices");
+}
+
+fn probe_pkg_config(pkgs: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    let cflags_out = Command::new("pkg-config")
+        .arg("--cflags")
+        .args(pkgs)
+        .output()
+        .ok()?;
+    if !cflags_out.status.success() {
+        return None;
+    }
+    let libs_out = Command::new("pkg-config")
+        .arg("--libs")
+        .args(pkgs)
+        .output()
+        .ok()?;
+    if !libs_out.status.success() {
+        return None;
+    }
+    let cflags = String::from_utf8_lossy(&cflags_out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let libs = String::from_utf8_lossy(&libs_out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    Some((cflags, libs))
+}
+
+fn build_linux_native_ui(manifest_dir: &Path, out_dir: &Path) {
+    let src = manifest_dir
+        .join("src")
+        .join("platform")
+        .join("linux")
+        .join("native_ui.c");
+    println!("cargo:rerun-if-changed={}", src.display());
+
+    let (cflags, libs) = probe_pkg_config(&["gtk+-3.0", "webkit2gtk-4.1"])
+        .or_else(|| probe_pkg_config(&["gtk+-3.0", "webkit2gtk-4.0"]))
+        .expect(
+            "pkg-config could not find gtk+-3.0 and webkit2gtk-4.1 (or webkit2gtk-4.0). \
+             Install libgtk-3-dev and libwebkit2gtk-4.1-dev (or libwebkit2gtk-4.0-dev).",
+        );
+
+    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let obj = out_dir.join("uw_linux_ui.o");
+    let lib = out_dir.join("libuw_linux_ui.a");
+
+    let mut cmd = Command::new(&cc);
+    cmd.args(["-c", "-O2", "-fPIC", "-Wall", "-Wextra", "-Wno-deprecated-declarations"])
+        .args(&cflags)
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj);
+    let status = cmd
+        .status()
+        .expect("Failed to invoke C compiler for Linux native UI");
+    assert!(status.success(), "C compiler failed compiling native_ui.c");
+
+    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let ar_status = Command::new(&ar)
+        .arg("rcs")
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("Failed to invoke ar for Linux native UI");
+    assert!(ar_status.success(), "ar failed archiving libuw_linux_ui.a");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=uw_linux_ui");
+
+    for flag in libs {
+        if let Some(dir) = flag.strip_prefix("-L") {
+            if !dir.is_empty() {
+                println!("cargo:rustc-link-search=native={}", dir);
+            }
+        } else if let Some(l) = flag.strip_prefix("-l") {
+            if !l.is_empty() {
+                println!("cargo:rustc-link-lib={}", l);
+            }
+        }
+    }
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-link-lib=m");
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    // Read metadata directly from Cargo.toml env vars (single source of truth)
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.0".to_string());
     let repo = env::var("CARGO_PKG_REPOSITORY").unwrap_or_default();
     let support_url = env::var("UW_SUPPORT_URL").unwrap_or_default();
@@ -141,7 +316,7 @@ fn main() {
     println!("cargo:rustc-env=UW_SUPPORT_URL={}", support_url);
     println!("cargo:rerun-if-env-changed=UW_SUPPORT_URL");
 
-    // Pack ui/* into a single LZMS-compressed blob embedded inside the executable
+    // Pack ui/* into a single compressed blob embedded inside the executable
     let ui_dir = manifest_dir.join("ui");
     let mut files = Vec::new();
     collect_files(&ui_dir, &ui_dir, &mut files);
@@ -149,9 +324,6 @@ fn main() {
         println!("cargo:rerun-if-changed={}", p.display());
     }
 
-    // Build concatenated raw bundle and index table:
-    // Compressing all renderer files together into one LZMS stream gives strong
-    // cross-file dictionary compression without risking hand-rolled JS/CSS minifier bugs.
     let mut bundle_raw: Vec<u8> = Vec::new();
     let mut entries_meta: Vec<(String, &'static str, usize, usize)> = Vec::new();
     for (rel, path) in &files {
@@ -168,20 +340,33 @@ fn main() {
 
     let raw_len = bundle_raw.len();
     #[cfg(windows)]
-    let (compressed_bytes, is_lzms) = match win_compress::compress_lzms(&bundle_raw) {
-        Some(c) if c.len() < bundle_raw.len() => (c, true),
-        _ => (bundle_raw.clone(), false),
+    let (compressed_bytes, codec) = if target_os == "windows" {
+        match win_compress::compress_lzms(&bundle_raw) {
+            Some(c) if c.len() < bundle_raw.len() => (c, "lzms"),
+            _ => (bundle_raw.clone(), "raw"),
+        }
+    } else {
+        (bundle_raw.clone(), "raw")
     };
     #[cfg(not(windows))]
-    let (compressed_bytes, is_lzms) = (bundle_raw.clone(), false);
+    let (compressed_bytes, codec) = if target_os != "windows" {
+        match unix_compress::compress_zlib(&bundle_raw) {
+            Some(c) if c.len() < bundle_raw.len() => (c, "zlib"),
+            _ => (bundle_raw.clone(), "raw"),
+        }
+    } else {
+        (bundle_raw.clone(), "raw")
+    };
 
     let blob_path = out_dir.join("renderer_bundle.bin");
     fs::write(&blob_path, &compressed_bytes).expect("write renderer bundle");
 
     let mut code = String::new();
-    code.push_str(&format!("pub const BUNDLE_IS_LZMS: bool = {};\n", is_lzms));
+    code.push_str(&format!("pub const BUNDLE_CODEC: &str = {:?};\n", codec));
     code.push_str(&format!("pub const BUNDLE_RAW_LEN: usize = {};\n", raw_len));
-    code.push_str("pub const BUNDLE_DATA: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/renderer_bundle.bin\"));\n");
+    code.push_str(
+        "pub const BUNDLE_DATA: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/renderer_bundle.bin\"));\n",
+    );
     code.push_str("pub const ASSET_ENTRIES: &[(&str, &str, usize, usize)] = &[\n");
     for (rel, mime, offset, len) in &entries_meta {
         code.push_str(&format!(
@@ -192,48 +377,52 @@ fn main() {
     code.push_str("];\n");
     fs::write(out_dir.join("embedded_assets.rs"), code).expect("write embedded_assets.rs");
 
-    // Compile Windows resource (icon) via windres (GNU) or rc.exe (MSVC)
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows" {
-        let rc_path = manifest_dir.join("assets").join("app.rc");
-        let ico_path = manifest_dir.join("assets").join("icon.ico");
-        println!("cargo:rerun-if-changed={}", rc_path.display());
-        println!("cargo:rerun-if-changed={}", ico_path.display());
+        #[cfg(windows)]
+        {
+            let rc_path = manifest_dir.join("assets").join("app.rc");
+            let ico_path = manifest_dir.join("assets").join("icon.ico");
+            println!("cargo:rerun-if-changed={}", rc_path.display());
+            println!("cargo:rerun-if-changed={}", ico_path.display());
 
-        if rc_path.exists() && ico_path.exists() {
-            if target_env == "gnu" {
-                let res_obj = out_dir.join("app_rc.o");
-                let status = Command::new("windres")
-                    .arg(&rc_path)
-                    .arg("-O")
-                    .arg("coff")
-                    .arg("-o")
-                    .arg(&res_obj)
-                    .current_dir(manifest_dir.join("assets"))
-                    .status();
-                if let Ok(st) = status {
-                    if st.success() {
-                        println!("cargo:rustc-link-arg-bin=UsageWatch={}", res_obj.display());
-                    }
-                }
-            } else if target_env == "msvc" {
-                if let Some(rc_exe) = find_msvc_rc() {
-                    let res_file = out_dir.join("app.res");
-                    let status = Command::new(rc_exe)
-                        .arg("/nologo")
-                        .arg("/fo")
-                        .arg(&res_file)
+            if rc_path.exists() && ico_path.exists() {
+                if target_env == "gnu" {
+                    let res_obj = out_dir.join("app_rc.o");
+                    let status = Command::new("windres")
                         .arg(&rc_path)
+                        .arg("-O")
+                        .arg("coff")
+                        .arg("-o")
+                        .arg(&res_obj)
                         .current_dir(manifest_dir.join("assets"))
                         .status();
                     if let Ok(st) = status {
                         if st.success() {
-                            println!("cargo:rustc-link-arg-bin=UsageWatch={}", res_file.display());
+                            println!("cargo:rustc-link-arg-bin=UsageWatch={}", res_obj.display());
+                        }
+                    }
+                } else if target_env == "msvc" {
+                    if let Some(rc_exe) = find_msvc_rc() {
+                        let res_file = out_dir.join("app.res");
+                        let status = Command::new(rc_exe)
+                            .arg("/nologo")
+                            .arg("/fo")
+                            .arg(&res_file)
+                            .arg(&rc_path)
+                            .current_dir(manifest_dir.join("assets"))
+                            .status();
+                        if let Ok(st) = status {
+                            if st.success() {
+                                println!("cargo:rustc-link-arg-bin=UsageWatch={}", res_file.display());
+                            }
                         }
                     }
                 }
             }
         }
+    } else if target_os == "macos" {
+        build_macos_native_ui(&manifest_dir, &out_dir);
+    } else if target_os == "linux" {
+        build_linux_native_ui(&manifest_dir, &out_dir);
     }
 }

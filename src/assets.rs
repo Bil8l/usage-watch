@@ -5,12 +5,12 @@ include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 static DECOMPRESSED_BUNDLE: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn bundle_bytes() -> &'static [u8] {
-    if !BUNDLE_IS_LZMS {
+    if BUNDLE_CODEC == "raw" {
         return BUNDLE_DATA;
     }
     DECOMPRESSED_BUNDLE
         .get_or_init(|| {
-            crate::win32::compress::decompress_lzms(BUNDLE_DATA, BUNDLE_RAW_LEN)
+            crate::platform::compress::decompress_bundle(BUNDLE_DATA, BUNDLE_RAW_LEN, BUNDLE_CODEC)
                 .unwrap_or_else(|| BUNDLE_DATA.to_vec())
         })
         .as_slice()

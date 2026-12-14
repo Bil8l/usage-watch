@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use crate::json::Json;
 use crate::json_obj;
-use crate::win32::crypto::random_uuid_v4;
+use crate::platform::crypto::random_uuid_v4;
 
 #[derive(Debug, Default)]
 struct AccountState {

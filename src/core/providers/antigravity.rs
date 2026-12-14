@@ -29,8 +29,9 @@ use crate::utils::{
     clamp_pct, format_account_handle, format_int_commas, make_account_card_id,
     percent_encode_component, read_json_safe, short_hash, slugify, write_json_safe,
 };
-use crate::win32::http::json_request;
-use crate::win32::process::{
+use crate::platform::http::json_request;
+use crate::platform::paths::{user_config_root, user_local_data_root};
+use crate::platform::process::{
     find_processes_matching, get_listening_tcp_port_pids, is_pid_alive, run_hidden_cmd,
     spawn_hidden_command,
 };
@@ -1047,16 +1048,8 @@ impl AntigravityProvider {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.home_dir.clone());
-        let local_app = std::env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-        let app_data = std::env::var("APPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+        let local_app = user_local_data_root(None);
+        let app_data = user_config_root(None);
 
         let candidates = [
             self.home_dir
@@ -1068,14 +1061,20 @@ impl AntigravityProvider {
                 .join("antigravity")
                 .join("daemon"),
             local_app.join("Antigravity").join("daemon"),
+            local_app.join("antigravity").join("daemon"),
             app_data.join("Antigravity").join("daemon"),
+            app_data.join("antigravity").join("daemon"),
             self.home_dir.join(".antigravity").join("daemon"),
         ];
 
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for dir in candidates {
-            let key = dir.to_string_lossy().to_ascii_lowercase();
+            let key = if cfg!(target_os = "linux") {
+                dir.to_string_lossy().into_owned()
+            } else {
+                dir.to_string_lossy().to_ascii_lowercase()
+            };
             if seen.insert(key) && dir.exists() {
                 out.push(dir);
             }
@@ -1157,7 +1156,7 @@ impl AntigravityProvider {
         token: &str,
         rpc_path: &str,
         use_https: bool,
-    ) -> crate::win32::http::HttpResponse {
+    ) -> crate::platform::http::HttpResponse {
         let scheme = if use_https { "https" } else { "http" };
         let url = format!("{}://127.0.0.1:{}{}", scheme, port, rpc_path);
         let headers = [
@@ -1257,14 +1256,28 @@ impl AntigravityProvider {
                 .join("antigravity")
                 .join("bin")
                 .join("language_server_windows_x64.exe"),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/language_server_macos_arm64"),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/language_server_macos_x64"),
             PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm64"),
             PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_x64"),
+            self.home_dir.join("Applications/Antigravity.app/Contents/Resources/app/bin/language_server_macos_arm64"),
+            self.home_dir.join("Applications/Antigravity.app/Contents/Resources/app/bin/language_server_macos_x64"),
+            self.home_dir.join(".gemini/antigravity/bin/language_server_macos_arm64"),
+            self.home_dir.join(".gemini/antigravity/bin/language_server_macos_x64"),
+            self.home_dir.join(".gemini/antigravity/bin/language_server_linux_x64"),
+            self.home_dir.join(".gemini/antigravity/bin/language_server_linux_arm64"),
+            self.home_dir.join(".local/share/antigravity/bin/language_server_linux_x64"),
+            self.home_dir.join(".local/share/antigravity/bin/language_server_linux_arm64"),
             self.home_dir
                 .join(".local")
                 .join("share")
                 .join("antigravity")
                 .join("bin")
                 .join("language_server"),
+            PathBuf::from("/usr/share/antigravity/resources/app/bin/language_server_linux_x64"),
+            PathBuf::from("/usr/share/antigravity/resources/app/bin/language_server_linux_arm64"),
+            PathBuf::from("/opt/Antigravity/resources/app/bin/language_server_linux_x64"),
+            PathBuf::from("/opt/Antigravity/resources/app/bin/language_server_linux_arm64"),
         ];
 
         candidates.into_iter().find(|p| p.exists())

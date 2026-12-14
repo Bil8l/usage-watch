@@ -509,7 +509,7 @@ fn fetch_text_https(url: &str, max_redirects: u8) -> Option<String> {
         if !is_safe_https_url(&current_url) {
             return None;
         }
-        let resp = crate::win32::http::request(&crate::win32::http::HttpRequest {
+        let resp = crate::platform::http::request(&crate::platform::http::HttpRequest {
             method: "GET".to_string(),
             url: current_url.clone(),
             headers: vec![(

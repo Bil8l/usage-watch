@@ -9,10 +9,11 @@ use std::sync::OnceLock;
 
 use crate::json::Json;
 use crate::json_obj;
-use crate::utils::{home_dir, read_json_safe, write_json_safe};
-use crate::win32::crypto::{
-    aes_256_gcm_decrypt, base64_decode, base64_encode, dpapi_protect, dpapi_unprotect,
+use crate::platform::crypto::{
+    aes_256_gcm_decrypt, base64_decode, base64_encode, os_secret_available, os_secret_protect,
+    os_secret_unprotect,
 };
+use crate::utils::{home_dir, read_json_safe, write_json_safe};
 
 pub use crate::utils::{
     decode_jwt_payload, format_account_handle, make_account_card_id, short_hash,
@@ -21,8 +22,10 @@ pub use crate::utils::{
 const REGISTRY_VERSION: i64 = 1;
 const MAX_ACCOUNTS_PER_PROVIDER: usize = 8;
 
+#[cfg(windows)]
 static ELECTRON_OSCRYPT_KEY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
+#[cfg(windows)]
 fn load_electron_oscrypt_key() -> Option<&'static [u8]> {
     ELECTRON_OSCRYPT_KEY
         .get_or_init(|| {
@@ -46,7 +49,7 @@ fn load_electron_oscrypt_key() -> Option<&'static [u8]> {
                 if key_buf.len() <= 5 || &key_buf[0..5] != b"DPAPI" {
                     continue;
                 }
-                if let Some(master_key) = dpapi_unprotect(&key_buf[5..]) {
+                if let Some(master_key) = crate::platform::crypto::dpapi_unprotect(&key_buf[5..]) {
                     if master_key.len() == 32 {
                         return Some(master_key);
                     }
@@ -57,6 +60,7 @@ fn load_electron_oscrypt_key() -> Option<&'static [u8]> {
         .as_deref()
 }
 
+#[cfg(windows)]
 fn decrypt_electron_v10_bytes(ciphertext: &[u8]) -> Option<String> {
     if ciphertext.len() <= 31 {
         return None;
@@ -72,29 +76,37 @@ fn decrypt_electron_v10_bytes(ciphertext: &[u8]) -> Option<String> {
     String::from_utf8(plain).ok()
 }
 
+#[cfg(not(windows))]
+fn decrypt_electron_v10_bytes(_ciphertext: &[u8]) -> Option<String> {
+    let _ = (&home_dir, &aes_256_gcm_decrypt, &OnceLock::<()>::new);
+    None
+}
+
 pub trait TokenStorage: Send + Sync {
     fn is_available(&self) -> bool;
     fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>>;
     fn decrypt(&self, ciphertext: &[u8]) -> Option<String>;
 }
 
+/// Cross-platform OS-backed secret token storage:
+/// Windows DPAPI, macOS Keychain + AES-256-GCM, Linux Secret Service + AES-256-GCM.
 pub struct DpapiTokenStorage;
 
 impl TokenStorage for DpapiTokenStorage {
     fn is_available(&self) -> bool {
-        true
+        os_secret_available()
     }
 
     fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>> {
-        dpapi_protect(plaintext.as_bytes())
+        os_secret_protect(plaintext.as_bytes())
     }
 
     fn decrypt(&self, ciphertext: &[u8]) -> Option<String> {
-        // Support existing Electron safeStorage (Chromium OSCrypt v10/v11) tokens seamlessly
+        // Support existing Windows Electron safeStorage (Chromium OSCrypt v10/v11) tokens seamlessly
         if let Some(plain) = decrypt_electron_v10_bytes(ciphertext) {
             return Some(plain);
         }
-        let bytes = dpapi_unprotect(ciphertext)?;
+        let bytes = os_secret_unprotect(ciphertext)?;
         String::from_utf8(bytes).ok()
     }
 }
@@ -846,14 +858,16 @@ mod tests {
             Some("Work Codex")
         );
 
-        // Verify DPAPI round-trip across reopen
+        // Verify OS secret storage round-trip across reopen (and zero plaintext if unavailable in headless CI)
         let mut reg2 = AccountRegistry::new(dir.clone(), Some(Box::new(DpapiTokenStorage)));
-        assert_eq!(
-            reg2.get("codex", "acct-1")
-                .and_then(|e| e.get_str("token").map(str::to_string))
-                .as_deref(),
-            Some("dpapi-secret-1")
-        );
+        let reopened_tok = reg2
+            .get("codex", "acct-1")
+            .and_then(|e| e.get_str("token").map(str::to_string));
+        if DpapiTokenStorage.is_available() {
+            assert_eq!(reopened_tok.as_deref(), Some("dpapi-secret-1"));
+        } else {
+            assert!(reopened_tok.is_none());
+        }
 
         assert!(reg2.dismiss("codex", "acct-1"));
         let remaining = reg2.list_by_provider("codex", false);

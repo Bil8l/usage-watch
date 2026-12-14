@@ -16,8 +16,8 @@ use crate::json::Json;
 use crate::json_obj;
 use crate::time::now_ms;
 use crate::utils::{home_dir, read_json_safe, sanitize_https_url, write_json_safe};
-use crate::win32::http::json_request;
-use crate::win32::process::run_hidden_cmd;
+use crate::platform::http::json_request;
+use crate::platform::process::run_hidden_cmd;
 
 pub const ACP_REGISTRY_HOST: &str = "cdn.agentclientprotocol.com";
 pub const ACP_REGISTRY_PATH: &str = "/registry/v1/latest/registry.json";

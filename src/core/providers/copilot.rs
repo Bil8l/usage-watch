@@ -20,8 +20,9 @@ use crate::utils::{
     clamp_pct, clear_backoff, format_int_commas, home_dir, parse_retry_after, read_backoff,
     read_json_safe, record_backoff, write_json_safe,
 };
-use crate::win32::http::json_request;
-use crate::win32::process::run_hidden_cmd;
+use crate::platform::http::json_request;
+use crate::platform::paths::{user_config_root, user_local_data_root};
+use crate::platform::process::run_hidden_cmd;
 
 const SHORT_CACHE_MS: i64 = 45 * 1000;
 const COPILOT_BILLING_URL: &str = "https://github.com/settings/billing";
@@ -127,21 +128,13 @@ impl CopilotProvider {
         // 1. Check github-copilot hosts.json / apps.json
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(ref custom_home) = self.home_dir {
-            dirs.push(
-                custom_home
-                    .join("AppData")
-                    .join("Local")
-                    .join("github-copilot"),
-            );
+            dirs.push(user_local_data_root(Some(custom_home)).join("github-copilot"));
+            dirs.push(user_config_root(Some(custom_home)).join("github-copilot"));
             dirs.push(custom_home.join(".config").join("github-copilot"));
         } else {
             let home = home_dir();
-            let local_app = std::env::var("LOCALAPPDATA")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("AppData").join("Local"));
-            dirs.push(local_app.join("github-copilot"));
+            dirs.push(user_local_data_root(None).join("github-copilot"));
+            dirs.push(user_config_root(None).join("github-copilot"));
             dirs.push(home.join(".config").join("github-copilot"));
         }
 

@@ -932,6 +932,7 @@ const PRELOAD_SCRIPT: &str = r#"(function () {
 
   Object.defineProperty(window, 'usageWatch', {
     value: Object.freeze({
+      platform: 'win32',
       getState: () => invoke('app:get-state'),
       refresh: (force = true) => invoke('quota:refresh', { force }),
       discoverAcp: (force = true) => invoke('acp:discover', { force }),

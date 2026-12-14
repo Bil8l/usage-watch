@@ -1,8 +1,8 @@
 # Usage Watch
 
-See how much AI usage you have left and when your limits reset. Usage Watch is a lightweight (~1.2 MB), portable native Windows widget built in Rust + Win32 + WebView2 for Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, and Cursor.
+See how much AI usage you have left and when your limits reset. Usage Watch is a lightweight (~1.3 MB), portable native desktop widget built in zero-dependency Rust for **Windows**, **macOS**, and **Linux** — tracking Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, Cursor, and ACP CLI agents.
 
-**[Download for Windows (x64)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch.exe)** · [Release notes](https://github.com/Bil8l/usage-watch/releases/latest)
+**[Download for Windows (x64)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch.exe)** · **[Download for macOS (Apple Silicon & Intel)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg)** · **[Download for Linux (.deb)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-linux-amd64.deb)** · **[Linux Portable (x64)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-linux-x86_64.tar.gz)** · [All downloads & release notes](https://github.com/Bil8l/usage-watch/releases/latest)
 
 <p align="center">
   <img src="assets/usage-watch.png" width="400" alt="Usage Watch showing five-hour and weekly limits for sample Antigravity and Codex accounts">
@@ -10,30 +10,60 @@ See how much AI usage you have left and when your limits reset. Usage Watch is a
 
 ## Get started
 
-1. Open `UsageWatch.exe`. No installation is required (uses the built-in Microsoft Edge WebView2 runtime on Windows 10/11).
+### Windows (10 / 11)
+1. Download and open `UsageWatch.exe`. No installation required (uses the built-in Microsoft Edge WebView2 runtime).
 2. Sign in to your AI tools on this computer, then press `Ctrl+R` to refresh.
-3. Open **Settings → Accounts** to choose providers, rename accounts, and track renewal dates.
 
-Press `Ctrl+P` to keep the widget on top. Double-click any account or provider name on the main screen to rename it, or double-click the title bar to fit the window to its contents.
+### macOS (11+ · Apple Silicon & Intel Universal)
+1. Open `UsageWatch-macOS.dmg` and drag **Usage Watch** to **Applications**.
+2. First launch: if macOS Gatekeeper warns about an unsigned developer app, right-click **Usage Watch** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/UsageWatch.app`).
+3. Click the menu bar icon anytime to toggle the widget, or right-click for options. Use `⌘R` to refresh and `⌘P` to pin on top.
+
+### Linux (X11 & Wayland · x86_64 & ARM64)
+- **Debian / Ubuntu / Pop!_OS / Mint**:
+  ```sh
+  sudo apt install ./UsageWatch-linux-amd64.deb
+  ```
+- **Portable (any distro)**:
+  ```sh
+  tar -xzf UsageWatch-linux-x86_64.tar.gz
+  ./UsageWatch-linux-x86_64/install.sh
+  ```
+  Requires `gtk3`, `webkit2gtk` (`4.1` or `4.0`), `libcurl`, and `sqlite3` (preinstalled on most desktop distros; optional `libayatana-appindicator3` for GNOME/KDE tray icons).
+
+Open **Settings → Accounts** to choose providers, rename accounts, and track renewal dates. Press `Ctrl+P` / `⌘P` to keep the widget on top, double-click any account or provider name on the main screen to rename it, or double-click the title bar to fit the window to its contents.
 
 ## Privacy
 
-Usage Watch reads local sessions and contacts enabled providers for usage data. It stores settings and encrypted account data in `%USERPROFILE%\.config\LiveUsageWatch`. Keep that folder private.
+Usage Watch reads local sessions and contacts enabled providers for usage data. It stores settings and encrypted account data (Windows DPAPI, macOS Keychain, Linux Secret Service) in `~/.config/LiveUsageWatch` (`%USERPROFILE%\.config\LiveUsageWatch` on Windows). Keep that folder private.
 
 ## Development
 
-Requires Rust (stable) on Windows. Zero external crate dependencies.
+Requires Rust (stable). Zero external Cargo crate dependencies.
 
 ```sh
 cargo test
 cargo run --release
 ```
 
-Build and stage the portable executable:
+### Packaging
 
-```sh
-cargo build --release
-powershell -ExecutionPolicy Bypass -File scripts/stage.ps1
-```
+- **Windows**:
+  ```sh
+  cargo build --release
+  powershell -ExecutionPolicy Bypass -File scripts/stage.ps1
+  ```
+- **macOS (Universal)**:
+  ```sh
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  cargo build --release --target aarch64-apple-darwin
+  cargo build --release --target x86_64-apple-darwin
+  bash scripts/package-macos.sh
+  ```
+- **Linux** (install `libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config zlib1g-dev` on Debian/Ubuntu, or `gtk3-devel webkit2gtk4.1-devel` on Fedora):
+  ```sh
+  cargo build --release
+  bash scripts/package-linux.sh
+  ```
 
 [MIT License](LICENSE)

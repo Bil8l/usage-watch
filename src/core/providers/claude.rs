@@ -35,9 +35,12 @@ use crate::utils::{
     clamp_pct, clear_backoff, format_account_handle, home_dir, parse_retry_after, read_backoff,
     read_json_safe, sanitize_https_url, slugify, write_json_safe, BackoffState,
 };
-use crate::win32::crypto::{aes_256_gcm_decrypt, base64_decode, dpapi_unprotect};
-use crate::win32::http::{json_request, HttpResponse};
-use crate::win32::process::run_hidden_cmd;
+use crate::platform::crypto::{
+    aes_128_cbc_decrypt, aes_256_gcm_decrypt, base64_decode, pbkdf2_hmac_sha1,
+    read_macos_keychain_password,
+};
+use crate::platform::http::{json_request, HttpResponse};
+use crate::platform::process::run_hidden_cmd;
 
 const PROFILE_CACHE_MS: i64 = 15 * 60 * 1000;
 const CLAUDE_BACKOFF_MIN_MS: i64 = 60 * 1000;
@@ -421,33 +424,78 @@ pub fn is_free_plan_profile(profile: Option<&Json>) -> bool {
     false
 }
 
-/// Native Windows Electron `safeStorage` decryption (v10 + DPAPI master key + AES-256-GCM).
-/// Zero PowerShell subprocess!
+/// Cross-platform Electron `safeStorage` decryption:
+/// - Windows: `v10` + `Local State` DPAPI master key + AES-256-GCM
+/// - macOS: `v10` + Keychain `"Claude Safe Storage"` -> PBKDF2-HMAC-SHA1 (1003 iters) + AES-128-CBC
+/// - Linux: `v10`/`v11` + Secret Service / `"peanuts"` -> PBKDF2-HMAC-SHA1 (1 iter) + AES-128-CBC
 pub fn decrypt_electron_safe_storage(enc_base64: &str, desktop_dir: &Path) -> Option<String> {
     if enc_base64.is_empty() {
         return None;
     }
     let buf = base64_decode(enc_base64)?;
-    if buf.len() <= 31 || &buf[0..3] != b"v10" {
-        return None;
+    #[cfg(windows)]
+    {
+        if buf.len() <= 31 || &buf[0..3] != b"v10" {
+            return None;
+        }
+        let local_state = read_json_safe(&desktop_dir.join("Local State"))?;
+        let enc_key_b64 = local_state
+            .get("os_crypt")
+            .and_then(|c| c.get_str("encrypted_key"))?;
+        let key_buf = base64_decode(enc_key_b64)?;
+        if key_buf.len() <= 5 || &key_buf[0..5] != b"DPAPI" {
+            return None;
+        }
+        let master_key = crate::platform::crypto::dpapi_unprotect(&key_buf[5..])?;
+        if master_key.len() != 32 {
+            return None;
+        }
+        let iv = &buf[3..15];
+        let ciphertext = &buf[15..buf.len() - 16];
+        let tag = &buf[buf.len() - 16..];
+        let plaintext = aes_256_gcm_decrypt(&master_key, iv, ciphertext, tag)?;
+        let _ = (&aes_128_cbc_decrypt, &pbkdf2_hmac_sha1, &read_macos_keychain_password);
+        String::from_utf8(plaintext).ok()
     }
-    let local_state = read_json_safe(&desktop_dir.join("Local State"))?;
-    let enc_key_b64 = local_state
-        .get("os_crypt")
-        .and_then(|c| c.get_str("encrypted_key"))?;
-    let key_buf = base64_decode(enc_key_b64)?;
-    if key_buf.len() <= 5 || &key_buf[0..5] != b"DPAPI" {
-        return None;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (desktop_dir, &aes_256_gcm_decrypt);
+        if buf.len() <= 19 || &buf[0..3] != b"v10" {
+            return None;
+        }
+        let secret = read_macos_keychain_password("Claude Safe Storage", None)?;
+        let key = pbkdf2_hmac_sha1(secret.as_bytes(), b"saltysalt", 1003, 16);
+        let iv = [b' '; 16];
+        let plain = aes_128_cbc_decrypt(&key, &iv, &buf[3..])?;
+        String::from_utf8(plain).ok()
     }
-    let master_key = dpapi_unprotect(&key_buf[5..])?;
-    if master_key.len() != 32 {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (desktop_dir, &aes_256_gcm_decrypt, &read_macos_keychain_password);
+        if buf.len() <= 19 || (&buf[0..3] != b"v10" && &buf[0..3] != b"v11") {
+            return None;
+        }
+        let mut passwords: Vec<String> = Vec::new();
+        if &buf[0..3] == b"v11" {
+            if let Some(s) = crate::platform::crypto::read_linux_secret("application", "Claude") {
+                passwords.push(s);
+            }
+            if let Some(s) = crate::platform::crypto::read_linux_secret("application", "claude") {
+                passwords.push(s);
+            }
+        }
+        passwords.push("peanuts".to_string());
+        let iv = [b' '; 16];
+        for pw in passwords {
+            let key = pbkdf2_hmac_sha1(pw.as_bytes(), b"saltysalt", 1, 16);
+            if let Some(plain) = aes_128_cbc_decrypt(&key, &iv, &buf[3..]) {
+                if let Ok(s) = String::from_utf8(plain) {
+                    return Some(s);
+                }
+            }
+        }
+        None
     }
-    let iv = &buf[3..15];
-    let ciphertext = &buf[15..buf.len() - 16];
-    let tag = &buf[buf.len() - 16..];
-    let plaintext = aes_256_gcm_decrypt(&master_key, iv, ciphertext, tag)?;
-    String::from_utf8(plaintext).ok()
 }
 
 pub struct ClaudeProvider {
@@ -490,7 +538,7 @@ impl ClaudeProvider {
 
     fn find_claude_binary(&self) -> Option<PathBuf> {
         let home = self.effective_home();
-        let candidates: Vec<PathBuf> = if cfg!(windows) {
+        let mut candidates: Vec<PathBuf> = if cfg!(windows) {
             let local_app = if self.home_dir.is_some() {
                 home.join("AppData").join("Local")
             } else {
@@ -509,9 +557,16 @@ impl ClaudeProvider {
                 home.join(".local").join("bin").join("claude"),
                 PathBuf::from("/usr/local/bin/claude"),
                 PathBuf::from("/opt/homebrew/bin/claude"),
+                home.join(".npm-global").join("bin").join("claude"),
             ]
         };
-        candidates.into_iter().find(|p| p.exists())
+        if let Some(path_os) = std::env::var_os("PATH") {
+            let bin_name = if cfg!(windows) { "claude.exe" } else { "claude" };
+            for dir in std::env::split_paths(&path_os) {
+                candidates.push(dir.join(bin_name));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     fn try_cli_token_refresh(&self) {
@@ -521,14 +576,29 @@ impl ClaudeProvider {
     }
 
     fn read_credentials_file(&self) -> Option<AuthCredential> {
-        let file = self.effective_home().join(".claude").join(".credentials.json");
-        let mut parsed = read_json_safe(&file)?;
-        let oauth = parsed.get("claudeAiOauth").filter(|v| v.is_object())?;
         let now = now_ms();
+        let file = self.effective_home().join(".claude").join(".credentials.json");
+        let parsed_opt = read_json_safe(&file).or_else(|| {
+            if cfg!(target_os = "macos") && self.home_dir.is_none() {
+                let raw = read_macos_keychain_password("Claude Code-credentials", None)?;
+                Json::parse(&raw).ok()
+            } else {
+                None
+            }
+        });
+        let mut parsed = parsed_opt?;
+        let oauth = parsed.get("claudeAiOauth").filter(|v| v.is_object())?;
         if let Some(exp) = oauth.get_i64("expiresAt") {
             if exp > 0 && now >= exp - 60_000 && self.home_dir.is_none() {
                 self.try_cli_token_refresh();
-                if let Some(refreshed) = read_json_safe(&file) {
+                if let Some(refreshed) = read_json_safe(&file).or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        read_macos_keychain_password("Claude Code-credentials", None)
+                            .and_then(|raw| Json::parse(&raw).ok())
+                    } else {
+                        None
+                    }
+                }) {
                     parsed = refreshed;
                 }
             }

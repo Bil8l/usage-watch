@@ -198,7 +198,7 @@ pub fn format_account_handle(email: Option<&str>, name: Option<&str>, fallback: 
 }
 
 pub fn short_hash(s: &str, len: usize) -> String {
-    let hex = crate::win32::crypto::sha256_hex(s.as_bytes());
+    let hex = crate::platform::crypto::sha256_hex(s.as_bytes());
     hex.chars().take(len).collect()
 }
 
@@ -214,7 +214,7 @@ pub fn decode_jwt_payload(token: &str) -> Option<Json> {
     let mut parts = token.split('.');
     let _hdr = parts.next()?;
     let payload_b64 = parts.next()?;
-    let bytes = crate::win32::crypto::base64url_decode(payload_b64)?;
+    let bytes = crate::platform::crypto::base64url_decode(payload_b64)?;
     let s = String::from_utf8(bytes).ok()?;
     let parsed = Json::parse(&s).ok()?;
     if parsed.is_object() {

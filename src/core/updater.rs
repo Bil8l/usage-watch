@@ -23,11 +23,11 @@ use std::os::windows::process::CommandExt;
 
 use crate::json::Json;
 use crate::json_obj;
+use crate::platform::crypto::{random_bytes, sha256_file_hex};
+use crate::platform::http::{download_to_file, json_request};
+use crate::platform::process::{get_parent_pid, is_pid_alive};
 use crate::time::now_ms;
 use crate::utils::percent_encode_component;
-use crate::win32::crypto::{random_bytes, sha256_file_hex};
-use crate::win32::http::{download_to_file, json_request};
-use crate::win32::process::{get_parent_pid, is_pid_alive};
 
 const DEFAULT_OWNER: &str = "Bil8l";
 const DEFAULT_REPO: &str = "usage-watch";
@@ -275,10 +275,65 @@ fn normalize_asset(a: &Json, kind: &str) -> Option<Json> {
     })
 }
 
-pub fn select_release_asset(release: &Json, runtime_mode: &str) -> Option<Json> {
+pub fn select_release_asset_for_platform(
+    release: &Json,
+    runtime_mode: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Option<Json> {
     let assets = release.get("assets")?.as_array()?;
     if assets.is_empty() {
         return None;
+    }
+
+    if target_os == "macos" {
+        if runtime_mode == "macos-app" {
+            let exact = assets.iter().find(|a| {
+                let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+                n == "usagewatch-macos-app.zip" || (n.contains("macos") && n.ends_with(".zip"))
+            });
+            if let Some(a) = exact {
+                return normalize_asset(a, "macos-app-zip");
+            }
+        }
+        let arch_tag = if target_arch == "aarch64" { "arm64" } else { "x86_64" };
+        let bin = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            n == "usagewatch-macos-universal"
+                || n == format!("usagewatch-macos-{}", arch_tag)
+        });
+        if let Some(a) = bin {
+            return normalize_asset(a, "unix-bin");
+        }
+        let dmg = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            n.ends_with(".dmg")
+        });
+        return dmg.and_then(|a| normalize_asset(a, "dmg"));
+    }
+
+    if target_os == "linux" {
+        let arch_tag = if target_arch == "aarch64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let exact = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            n == format!("usagewatch-linux-{}", arch_tag)
+        });
+        if let Some(a) = exact {
+            return normalize_asset(a, "unix-bin");
+        }
+        let fallback = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            n.contains("linux")
+                && n.contains(arch_tag)
+                && !n.ends_with(".deb")
+                && !n.ends_with(".tar.gz")
+                && !n.ends_with(".sha256")
+        });
+        return fallback.and_then(|a| normalize_asset(a, "unix-bin"));
     }
 
     let find_exe = || -> Option<Json> {
@@ -313,6 +368,17 @@ pub fn select_release_asset(release: &Json, runtime_mode: &str) -> Option<Json> 
     } else {
         find_exe().or_else(find_asar)
     }
+}
+
+pub fn select_release_asset(release: &Json, runtime_mode: &str) -> Option<Json> {
+    let target_os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    select_release_asset_for_platform(release, runtime_mode, target_os, std::env::consts::ARCH)
 }
 
 pub fn summarize_release_notes(body: &str) -> String {
@@ -388,15 +454,43 @@ fn verify_downloaded_binary(file_path: &Path, asset: &Json) -> Result<(), String
             expected_size
         ));
     }
-    if asset.get_str("kind") == Some("exe") {
-        let mut f = File::open(file_path)
-            .map_err(|e| format!("Failed to inspect downloaded binary: {}", e))?;
-        let mut magic = [0u8; 2];
-        f.read_exact(&mut magic)
-            .map_err(|_| "Downloaded file is not a valid Windows executable.".to_string())?;
-        if magic != [0x4d, 0x5a] {
-            return Err("Downloaded file is not a valid Windows executable.".to_string());
+    match asset.get_str("kind") {
+        Some("exe") => {
+            let mut f = File::open(file_path)
+                .map_err(|e| format!("Failed to inspect downloaded binary: {}", e))?;
+            let mut magic = [0u8; 2];
+            f.read_exact(&mut magic)
+                .map_err(|_| "Downloaded file is not a valid Windows executable.".to_string())?;
+            if magic != [0x4d, 0x5a] {
+                return Err("Downloaded file is not a valid Windows executable.".to_string());
+            }
         }
+        Some("unix-bin") => {
+            let mut f = File::open(file_path)
+                .map_err(|e| format!("Failed to inspect downloaded binary: {}", e))?;
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)
+                .map_err(|_| "Downloaded file is not a valid native executable.".to_string())?;
+            let is_elf = magic == [0x7f, b'E', b'L', b'F'];
+            let is_macho = magic == [0xcf, 0xfa, 0xed, 0xfe]
+                || magic == [0xfe, 0xed, 0xfa, 0xcf]
+                || magic == [0xca, 0xfe, 0xba, 0xbe]
+                || magic == [0xbe, 0xba, 0xfe, 0xca];
+            if !is_elf && !is_macho {
+                return Err("Downloaded file is not a valid native executable.".to_string());
+            }
+        }
+        Some("macos-app-zip") => {
+            let mut f = File::open(file_path)
+                .map_err(|e| format!("Failed to inspect downloaded archive: {}", e))?;
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)
+                .map_err(|_| "Downloaded file is not a valid macOS app archive.".to_string())?;
+            if magic != [0x50, 0x4b, 0x03, 0x04] {
+                return Err("Downloaded file is not a valid macOS app archive.".to_string());
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -412,8 +506,31 @@ fn remove_dir_with_retries(dir: &Path) {
     }
 }
 
+fn find_enclosing_macos_app(exec_path: &Path) -> Option<PathBuf> {
+    // `<dir>/UsageWatch.app/Contents/MacOS/UsageWatch`
+    let macos_dir = exec_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|e| e.to_str()) == Some("app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
-    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("UsageWatch.exe"));
+    let default_name = if cfg!(windows) {
+        "UsageWatch.exe"
+    } else {
+        "UsageWatch"
+    };
+    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(default_name));
 
     if let Ok(portable_env) = std::env::var("PORTABLE_EXECUTABLE_FILE") {
         let trimmed = portable_env.trim();
@@ -427,7 +544,12 @@ fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
         }
     }
 
-    if cfg!(windows) && !cfg!(debug_assertions) {
+    if !cfg!(debug_assertions) {
+        if cfg!(target_os = "macos") {
+            if let Some(app_bundle) = find_enclosing_macos_app(&exec_path) {
+                return ("macos-app".to_string(), Some(app_bundle), exec_path, false);
+            }
+        }
         return (
             "portable".to_string(),
             Some(exec_path.clone()),
@@ -600,9 +722,15 @@ impl AppUpdater {
 
     fn resolve_install_targets(&self, asset: Option<&Json>) -> Option<(PathBuf, PathBuf)> {
         let asset = asset?;
-        if self.runtime_mode == "portable" && asset.get_str("kind") == Some("exe") {
+        let kind = asset.get_str("kind")?;
+        if self.runtime_mode == "portable" && (kind == "exe" || kind == "unix-bin") {
             let target = self.portable_exe_path.clone()?;
             return Some((target.clone(), target));
+        }
+        if self.runtime_mode == "macos-app" && kind == "macos-app-zip" {
+            let app_bundle = self.portable_exe_path.clone()?;
+            let launch_bin = app_bundle.join("Contents").join("MacOS").join("UsageWatch");
+            return Some((app_bundle, launch_bin));
         }
         None
     }
@@ -944,7 +1072,11 @@ impl AppUpdater {
             work_dir_opt = Some(work_dir.clone());
 
             let part_path = work_dir.join("download.part");
-            let helper_exe = work_dir.join("updater.exe");
+            let helper_exe = work_dir.join(if cfg!(windows) {
+                "updater.exe"
+            } else {
+                "updater"
+            });
             let handoff_path = work_dir.join("handoff.json");
 
             self.apply_patch(json_obj! {
@@ -1026,21 +1158,28 @@ impl AppUpdater {
                 }
             }
 
-            // Copy our own executable into staging as `updater.exe`
+            // Copy our own executable into staging as the update helper
             fs::copy(&self.exec_path, &helper_exe).map_err(|_| {
                 "Could not start the update helper. Usage Watch is still running.".to_string()
             })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755));
+            }
 
             let wrapper_pid = if self.has_wrapper_parent {
                 get_parent_pid()
             } else {
                 0
             };
+            let asset_kind_str = asset.get_str("kind").unwrap_or("exe").to_string();
             let handoff = json_obj! {
                 "pid" => std::process::id() as i64,
                 "wrapperPid" => wrapper_pid as i64,
                 "targetPath" => target_path.to_string_lossy().into_owned(),
                 "launchPath" => launch_path.to_string_lossy().into_owned(),
+                "assetKind" => asset_kind_str,
                 "expectedHash" => expected_sha.to_ascii_lowercase(),
                 "version" => latest_version,
                 "workDir" => work_dir.to_string_lossy().into_owned(),
@@ -1194,19 +1333,19 @@ fn schedule_self_cleanup(helper_exe: Option<&Path>, work_dir: &Path) {
     #[cfg(not(windows))]
     {
         let _ = helper_exe;
+        let dir_s = work_dir.to_string_lossy().replace('\'', "'\\''");
+        let script = format!("sleep 1; rm -rf '{}'", dir_s);
+        let _ = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 
-/// Self-contained native atomic swap helper (invoked as `updater.exe --apply-update <handoff.json>`).
-///
-/// Protocol matches `apply-update.cjs` 100%:
-/// 1. Re-verifies staged file SHA-256 and checks parent PID is still alive.
-/// 2. Exclusively copies current target executable to `previous.bin`.
-/// 3. Exclusively creates `ready` file so the main app knows it is safe to exit.
-/// 4. Waits up to 30s for main PID (and up to 10s for wrapper PID) to exit.
-/// 5. Atomically renames staged binary over target with up to 60x 250ms retries.
-/// 6. Launches updated app with `USAGE_WATCH_UPDATED_TO` + `USAGE_WATCH_UPDATE_FOLDER` and
-///    monitors up to 20s for `started`; automatically rolls back to `previous.bin` on failure.
+/// Self-contained native atomic swap helper (invoked as `updater --apply-update <handoff.json>`).
 pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
     let raw = if handoff_path.trim_start().starts_with('{') {
         handoff_path.to_string()
@@ -1243,6 +1382,7 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
     let Some(version) = handoff.get_str("version").filter(|s| !s.is_empty()) else {
         return 1;
     };
+    let asset_kind = handoff.get_str("assetKind").unwrap_or("exe");
 
     let target_path = PathBuf::from(target_path_str);
     let launch_path = PathBuf::from(launch_path_str);
@@ -1264,6 +1404,8 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
 
     let staged = work_dir.join("download.part");
     let backup = work_dir.join("previous.bin");
+    let backup_app = work_dir.join("previous.app");
+    let extract_dir = work_dir.join("extracted");
     let ready = work_dir.join("ready");
     let started = work_dir.join("started");
     let handoff_file = work_dir.join("handoff.json");
@@ -1276,9 +1418,46 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
         return 1;
     }
 
-    // 2. Exclusive backup of current target executable
-    if copy_file_exclusive(&target_path, &backup).is_err() {
-        return 1;
+    // 2. Prepare backup / extract staged macOS .app before signalling ready
+    let is_macos_app = asset_kind == "macos-app-zip";
+    let mut extracted_app_path: Option<PathBuf> = None;
+    if is_macos_app {
+        if fs::create_dir_all(&extract_dir).is_err() {
+            return 1;
+        }
+        let ok = Command::new("/usr/bin/ditto")
+            .arg("-xk")
+            .arg(&staged)
+            .arg(&extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return 1;
+        }
+        let found_app = fs::read_dir(&extract_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app"))
+            });
+        let Some(app_p) = found_app else {
+            return 1;
+        };
+        extracted_app_path = Some(app_p);
+    } else {
+        if copy_file_exclusive(&target_path, &backup).is_err() {
+            return 1;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+        }
     }
 
     // 3. Signal ready
@@ -1313,25 +1492,49 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
 
     // 5. Atomic swap + 20s startup monitor + automatic rollback
     let mut swapped = false;
-    let outcome: Result<(), String> = (|| {
-        replace_file_with_retry(&staged, &target_path)
-            .map_err(|e| format!("Swap failed: {}", e))?;
-        swapped = true;
-        launch_and_monitor(&launch_path, version, &work_dir, &started)?;
-        Ok(())
-    })();
+    let outcome: Result<(), String> = if is_macos_app {
+        (|| {
+            let new_app = extracted_app_path
+                .as_ref()
+                .ok_or_else(|| "Missing extracted app".to_string())?;
+            replace_file_with_retry(&target_path, &backup_app)
+                .map_err(|e| format!("Backup app failed: {}", e))?;
+            if let Err(e) = replace_file_with_retry(new_app, &target_path) {
+                let _ = replace_file_with_retry(&backup_app, &target_path);
+                return Err(format!("Swap app failed: {}", e));
+            }
+            swapped = true;
+            launch_and_monitor(&launch_path, version, &work_dir, &started)?;
+            Ok(())
+        })()
+    } else {
+        (|| {
+            replace_file_with_retry(&staged, &target_path)
+                .map_err(|e| format!("Swap failed: {}", e))?;
+            swapped = true;
+            launch_and_monitor(&launch_path, version, &work_dir, &started)?;
+            Ok(())
+        })()
+    };
 
     if outcome.is_err() {
         if swapped {
-            let _ = replace_file_with_retry(&backup, &target_path);
+            if is_macos_app {
+                let _ = fs::remove_dir_all(&target_path);
+                let _ = replace_file_with_retry(&backup_app, &target_path);
+            } else {
+                let _ = replace_file_with_retry(&backup, &target_path);
+            }
         }
         let _ = launch_and_monitor(&launch_path, "rollback", &work_dir, &started);
     }
 
-    // 6. Clean up staging files and schedule removal of updater.exe + work_dir
+    // 6. Clean up staging files and schedule removal of updater + work_dir
     for f in [&ready, &started, &backup, &staged, &handoff_file] {
         let _ = fs::remove_file(f);
     }
+    let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_dir_all(&backup_app);
     let self_exe = std::env::current_exe().ok();
     schedule_self_cleanup(self_exe.as_deref(), &work_dir);
 
@@ -1421,14 +1624,64 @@ mod tests {
             ],
         };
 
-        let portable = select_release_asset(&release, "portable").unwrap();
+        let portable =
+            select_release_asset_for_platform(&release, "portable", "windows", "x86_64").unwrap();
         assert_eq!(portable.get_str("name"), Some("UsageWatch.exe"));
         assert_eq!(portable.get_str("kind"), Some("exe"));
         assert_eq!(portable.get_str("sha256"), Some(sha));
 
-        let unpacked = select_release_asset(&release, "unpacked").unwrap();
+        let unpacked =
+            select_release_asset_for_platform(&release, "unpacked", "windows", "x86_64").unwrap();
         assert_eq!(unpacked.get_str("name"), Some("app.asar"));
         assert_eq!(unpacked.get_str("kind"), Some("asar"));
+
+        // Verify cross-platform macOS and Linux asset selection
+        let multi_release = json_obj! {
+            "tag_name" => "v1.5.0",
+            "assets" => vec![
+                json_obj! {
+                    "name" => "UsageWatch.exe",
+                    "size" => 1_300_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch.exe",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-macOS-app.zip",
+                    "size" => 1_800_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-macOS-app.zip",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64",
+                    "size" => 1_400_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-linux-x86_64",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-aarch64",
+                    "size" => 1_400_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-linux-aarch64",
+                },
+            ],
+        };
+        let mac_app =
+            select_release_asset_for_platform(&multi_release, "macos-app", "macos", "aarch64")
+                .unwrap();
+        assert_eq!(mac_app.get_str("name"), Some("UsageWatch-macOS-app.zip"));
+        assert_eq!(mac_app.get_str("kind"), Some("macos-app-zip"));
+
+        let linux_x64 =
+            select_release_asset_for_platform(&multi_release, "portable", "linux", "x86_64")
+                .unwrap();
+        assert_eq!(linux_x64.get_str("name"), Some("UsageWatch-linux-x86_64"));
+        assert_eq!(linux_x64.get_str("kind"), Some("unix-bin"));
+
+        let linux_arm =
+            select_release_asset_for_platform(&multi_release, "portable", "linux", "aarch64")
+                .unwrap();
+        assert_eq!(linux_arm.get_str("name"), Some("UsageWatch-linux-aarch64"));
+        assert_eq!(linux_arm.get_str("kind"), Some("unix-bin"));
 
         let notes = summarize_release_notes("<!-- comment -->\r\n- Fix A\r\n\r\n- Fix B\r\n");
         assert_eq!(notes, "- Fix A\n- Fix B");
