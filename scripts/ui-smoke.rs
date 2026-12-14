@@ -33,6 +33,12 @@ fn main() {
                         }
                         "app:get-state" => json_obj! {
                             "config" => default_config(),
+                            "architecture" => std::env::consts::ARCH,
+                            "updater" => json_obj! {
+                                "currentVersion" => env!("CARGO_PKG_VERSION"),
+                                "runtimeMode" => "portable",
+                                "error" => "PRIVATE_TEST_DATA"
+                            },
                             "snapshot" => json_obj! { "providers" => Json::array() }
                         },
                         "quota:refresh" => {

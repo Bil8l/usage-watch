@@ -56,6 +56,16 @@
       check(els.settingsBody.clientHeight > 230, 'clipped controls');
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
+      if (tab.dataset.settingsTab === 'preferences') {
+        const details = document.getElementById('diagnostics');
+        details.open = true;
+        const lines = document.getElementById('diagnostic-preview').value.split('\n');
+        check(lines.length === 4 && /^Usage Watch \d+\.\d+\.\d+$/.test(lines[0]), 'app version');
+        check(/^(Windows|macOS|Linux) (x86_64|aarch64)$/.test(lines[1]), 'platform');
+        check(lines[2] === 'Install: Portable' && /^(Edge [\d.]+|WebKit [\d.]+|Engine unavailable)$/.test(lines[3]), 'diagnostic allowlist');
+        check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'diagnostic overflow');
+        details.open = false;
+      }
     }
     els.btnSettings.click();
     await waitForHeight(start);

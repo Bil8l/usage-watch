@@ -3363,10 +3363,49 @@ function wireEvents() {
   });
 }
 
+function wireDiagnostics(initial) {
+  const preview = document.getElementById('diagnostic-preview');
+  const result = document.getElementById('copy-result');
+  const mac = window.usageWatch.platform === 'darwin';
+  const os = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[window.usageWatch.platform];
+  const arch = ['aarch64', 'x86_64'].includes(initial.architecture) ? initial.architecture : '';
+  const version = initial.updater?.currentVersion;
+  const mode = initial.systemInstall ? 'System' : {
+    'macos-app': 'App bundle', portable: 'Portable', source: 'Development'
+  }[initial.updater?.runtimeMode];
+  const engine = navigator.userAgent.match(/Edg\/([\d.]+)/) || navigator.userAgent.match(/AppleWebKit\/([\d.]+)/);
+  const summary = [
+    'Usage Watch ' + (/^\d+\.\d+\.\d+$/.test(version) ? version : 'development'),
+    [os, arch].filter(Boolean).join(' '),
+    'Install: ' + (mode || 'Unknown'),
+    engine ? engine[0].replace('Edg/', 'Edge ').replace('AppleWebKit/', 'WebKit ') : 'Engine unavailable'
+  ].join('\n');
+  preview.value = summary;
+  document.getElementById('btn-copy-diagnostics').addEventListener('click', async () => {
+    preview.select();
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(summary);
+      else if (!document.execCommand('copy')) throw new Error();
+      result.textContent = 'Copied';
+    } catch {
+      preview.focus();
+      preview.select();
+      result.textContent = mac ? 'Press ⌘C to copy' : 'Press Ctrl+C to copy';
+    }
+  });
+}
+
 function wireProjectLinks(supportUrl) {
   const repo = 'https://github.com/Bil8l/usage-watch';
   const error = document.getElementById('link-error');
-  for (const [id, url] of [['btn-guide', repo + '#readme'], ['btn-issues', repo + '/issues'], ['btn-support', supportUrl]]) {
+  for (const [id, url] of [
+    ['btn-guide', repo + '#readme'],
+    ['btn-releases', repo + '/releases'],
+    ['btn-issues', repo + '/issues/new?template=bug.yml'],
+    ['btn-feature', repo + '/issues/new?template=feature.yml'],
+    ['btn-security', repo + '/security/advisories/new'],
+    ['btn-support', supportUrl]
+  ]) {
     if (id === 'btn-support') {
       if (typeof url !== 'string' || !/^https:\/\/[^/?#]/i.test(url) || /^https:\/\/[^/?#]*@/i.test(url) || /[\s\\]/.test(url)) continue;
       try {
@@ -3409,6 +3448,7 @@ async function init() {
   state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
   wireProjectLinks(initial.supportUrl);
+  wireDiagnostics(initial);
   state.acpDiscovery = initial.acpDiscovery || null;
   applyConfigToDom(state.config);
   renderProviders();

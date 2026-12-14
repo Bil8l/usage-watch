@@ -595,6 +595,9 @@ fn handle_invoke(
             let resp = json_obj! {
                 "config" => renderer_config(&cfg),
                 "supportUrl" => support_url().map(Json::Str).unwrap_or(Json::Null),
+                "architecture" => std::env::consts::ARCH,
+                "systemInstall" => cfg!(target_os = "linux") && std::env::current_exe()
+                    .is_ok_and(|path| path.starts_with("/usr/bin")),
                 "snapshot" => snap,
                 "acpDiscovery" => acp_disc.unwrap_or(Json::Null),
                 "activity" => activity,

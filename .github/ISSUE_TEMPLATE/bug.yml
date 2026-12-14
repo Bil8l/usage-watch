@@ -1,0 +1,22 @@
+name: Report a bug
+description: Tell us what went wrong in Usage Watch.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Leave out accounts, tokens, logs and private screenshots.
+        [Report security issues privately](https://github.com/Bil8l/usage-watch/security/advisories/new).
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and system
+      description: Paste the reviewed summary from Preferences → Diagnostics or enter your app version, OS and installation method.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include what you expected and what actually happened.
+    validations:
+      required: true
