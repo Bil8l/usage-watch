@@ -1,0 +1,23 @@
+[package]
+name = "usage-watch"
+version = "1.4.0"
+edition = "2021"
+description = "Portable native Windows widget for tracking AI usage limits and reset times across accounts."
+license = "MIT"
+repository = "https://github.com/Bil8l/usage-watch"
+build = "build.rs"
+
+[lib]
+name = "usage_watch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "UsageWatch"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

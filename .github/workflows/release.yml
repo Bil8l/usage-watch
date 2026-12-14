@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0). Defaults to package.json version.'
+        description: 'Release tag (e.g. v1.5.0). Defaults to Cargo.toml version.'
         required: false
         type: string
 
@@ -23,32 +23,43 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Run unit tests
-        run: npm test
+        run: cargo test
 
-      - name: Build Windows portable and unpacked executables
-        run: npm run build:exe
+      - name: Build Windows release binary
+        run: cargo build --release
 
       - name: Stage release assets
         shell: pwsh
         run: |
-          Copy-Item -LiteralPath "dist\win-unpacked\resources\app.asar" -Destination "dist\app.asar" -Force
-          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath "target\release\UsageWatch.exe" -Destination "dist\UsageWatch.exe" -Force
+          $bytes = (Get-Item -LiteralPath "dist\UsageWatch.exe").Length
+          Write-Host ("Staged dist\UsageWatch.exe ({0:N0} bytes | {1:N1} KB | {2:N2} MB)" -f $bytes, ($bytes / 1KB), ($bytes / 1MB))
+
+          $cargoVer = $null
+          $inPackage = $false
+          foreach ($line in (Get-Content Cargo.toml)) {
+            $t = $line.Trim()
+            if ($t -match '^\[') { $inPackage = ($t -eq '[package]'); continue }
+            if ($inPackage -and $t -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVer = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVer) {
+            throw "Could not read [package] version from Cargo.toml"
+          }
+
           $tag = if ("${{ github.event_name }}" -eq "push") {
             "${{ github.ref_name }}"
           } elseif ("${{ inputs.tag }}") {
             "${{ inputs.tag }}"
           } else {
-            "v$pkgVer"
+            "v$cargoVer"
           }
           echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
 
@@ -60,9 +71,9 @@ jobs:
           $tag = $env:RELEASE_TAG
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist\UsageWatch.exe" "dist\app.asar" --clobber
+            gh release upload $tag "dist\UsageWatch.exe" --clobber
           } else {
-            gh release create $tag "dist\UsageWatch.exe" "dist\app.asar" `
+            gh release create $tag "dist\UsageWatch.exe" `
               --title "Usage Watch $tag" `
               --generate-notes
           }

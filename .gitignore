@@ -1,7 +1,12 @@
-node_modules/
+target/
 dist/
 out/
+node_modules/
 *.log
 .DS_Store
 Thumbs.db
 .scratch/
+.agents/
+.claude/
+.impeccable/
+skills-lock.json

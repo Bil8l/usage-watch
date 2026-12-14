@@ -1,0 +1,1498 @@
+//! Self-Contained GitHub Releases App Updater
+//!
+//! Designed for portable single-file `UsageWatch.exe` (and compatible with Electron v1.4.0's
+//! `USAGE_WATCH_UPDATED_TO` + `USAGE_WATCH_UPDATE_FOLDER` / `started` handshake so v1.4.0
+//! Electron users auto-update seamlessly into the native Rust binary):
+//! - Checks official GitHub Releases API (`releases/latest`) over strict HTTPS.
+//! - Streams downloads with progress reporting and cancellation, validates binary magic +
+//!   GitHub SHA-256 digest.
+//! - Atomically replaces the running executable via a self-copied `updater.exe --apply-update`
+//!   helper with backup, PID wait, retry swap, 20s startup monitor, and automatic rollback.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use crate::json::Json;
+use crate::json_obj;
+use crate::time::now_ms;
+use crate::utils::percent_encode_component;
+use crate::win32::crypto::{random_bytes, sha256_file_hex};
+use crate::win32::http::{download_to_file, json_request};
+use crate::win32::process::{get_parent_pid, is_pid_alive};
+
+const DEFAULT_OWNER: &str = "Bil8l";
+const DEFAULT_REPO: &str = "usage-watch";
+const MAX_REDIRECTS: u32 = 5;
+
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Semver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<String>,
+}
+
+fn is_slug_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn valid_slug_part(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_slug_char)
+}
+
+pub fn parse_repo_slug(repository: &str) -> (String, String) {
+    let raw = repository.trim();
+    if !raw.is_empty() {
+        let lower = raw.to_ascii_lowercase();
+        if let Some(pos) = lower.find("github.com") {
+            let after = &raw[pos + "github.com".len()..];
+            if let Some(rest) = after.strip_prefix('/').or_else(|| after.strip_prefix(':')) {
+                let mut parts = rest.split('/');
+                if let (Some(owner), Some(repo_part)) = (parts.next(), parts.next()) {
+                    let repo_clean = repo_part
+                        .split('#')
+                        .next()
+                        .unwrap_or(repo_part)
+                        .split('?')
+                        .next()
+                        .unwrap_or(repo_part);
+                    let repo_no_git = if repo_clean.len() > 4
+                        && repo_clean[repo_clean.len() - 4..].eq_ignore_ascii_case(".git")
+                    {
+                        &repo_clean[..repo_clean.len() - 4]
+                    } else {
+                        repo_clean
+                    };
+                    if valid_slug_part(owner) && valid_slug_part(repo_no_git) {
+                        return (owner.to_string(), repo_no_git.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some((owner, repo)) = raw.split_once('/') {
+            if !repo.contains('/') && valid_slug_part(owner) && valid_slug_part(repo) {
+                return (owner.to_string(), repo.to_string());
+            }
+        }
+    }
+
+    (DEFAULT_OWNER.to_string(), DEFAULT_REPO.to_string())
+}
+
+pub fn parse_semver(raw: &str) -> Option<Semver> {
+    let trimmed = raw.trim();
+    let no_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let cleaned = no_v.split('+').next().unwrap_or(no_v);
+
+    let (core, pre_str) = match cleaned.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (cleaned, None),
+    };
+
+    let mut nums = core.split('.');
+    let major_s = nums.next()?;
+    let minor_s = nums.next()?;
+    let patch_s = nums.next()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    if major_s.is_empty()
+        || minor_s.is_empty()
+        || patch_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        || !patch_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let major: u64 = major_s.parse().ok()?;
+    let minor: u64 = minor_s.parse().ok()?;
+    let patch: u64 = patch_s.parse().ok()?;
+
+    let pre = if let Some(p) = pre_str {
+        if p.is_empty()
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        p.split('.').map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+
+    Some(Semver {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn compare_semver(a: &str, b: &str) -> i32 {
+    let (Some(pa), Some(pb)) = (parse_semver(a), parse_semver(b)) else {
+        return 0;
+    };
+
+    if pa.major != pb.major {
+        return if pa.major > pb.major { 1 } else { -1 };
+    }
+    if pa.minor != pb.minor {
+        return if pa.minor > pb.minor { 1 } else { -1 };
+    }
+    if pa.patch != pb.patch {
+        return if pa.patch > pb.patch { 1 } else { -1 };
+    }
+
+    if pa.pre.is_empty() && pb.pre.is_empty() {
+        return 0;
+    }
+    if pa.pre.is_empty() {
+        return 1;
+    }
+    if pb.pre.is_empty() {
+        return -1;
+    }
+
+    let len = pa.pre.len().max(pb.pre.len());
+    for i in 0..len {
+        let x = pa.pre.get(i);
+        let y = pb.pre.get(i);
+        match (x, y) {
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some(xs), Some(ys)) => {
+                let x_num = !xs.is_empty() && xs.bytes().all(|b| b.is_ascii_digit());
+                let y_num = !ys.is_empty() && ys.bytes().all(|b| b.is_ascii_digit());
+                if x_num && y_num {
+                    if let (Ok(xn), Ok(yn)) = (xs.parse::<u64>(), ys.parse::<u64>()) {
+                        if xn != yn {
+                            return if xn > yn { 1 } else { -1 };
+                        }
+                    }
+                } else if xs != ys {
+                    return if xs > ys { 1 } else { -1 };
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    0
+}
+
+pub fn is_allowed_download_url(url_str: &str) -> bool {
+    let trimmed = url_str.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if trimmed.len() < 9 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let after = &trimmed[8..];
+    let auth_end = after
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(after.len());
+    let authority = &after[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host_raw = match authority.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return true;
+    }
+    host.len() > ".githubusercontent.com".len() && host.ends_with(".githubusercontent.com")
+}
+
+pub fn extract_sha256_digest(digest: &str) -> Option<String> {
+    let trimmed = digest.trim();
+    if trimmed.len() != 7 + 64 {
+        return None;
+    }
+    if !trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        return None;
+    }
+    let hex = &trimmed[7..];
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+fn normalize_asset(a: &Json, kind: &str) -> Option<Json> {
+    let url = a.get_str("browser_download_url")?;
+    if !is_allowed_download_url(url) {
+        return None;
+    }
+    let name = a.get_str("name").unwrap_or("");
+    let size = a.get_i64("size").unwrap_or(0).max(0);
+    let sha256 = a.get_str("digest").and_then(extract_sha256_digest);
+    Some(json_obj! {
+        "name" => name,
+        "url" => url,
+        "size" => size,
+        "sha256" => sha256,
+        "kind" => kind,
+    })
+}
+
+pub fn select_release_asset(release: &Json, runtime_mode: &str) -> Option<Json> {
+    let assets = release.get("assets")?.as_array()?;
+    if assets.is_empty() {
+        return None;
+    }
+
+    let find_exe = || -> Option<Json> {
+        if let Some(exact) = assets
+            .iter()
+            .find(|a| a.get_str("name").unwrap_or("").eq_ignore_ascii_case("UsageWatch.exe"))
+        {
+            return normalize_asset(exact, "exe");
+        }
+        let any_exe = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+            n.ends_with(".exe") && !n.contains("setup") && !n.contains("installer")
+        });
+        any_exe.and_then(|a| normalize_asset(a, "exe"))
+    };
+
+    let find_asar = || -> Option<Json> {
+        if let Some(exact) = assets.iter().find(|a| {
+            let n = a.get_str("name").unwrap_or("");
+            n.eq_ignore_ascii_case("app.asar") || n.eq_ignore_ascii_case("UsageWatch-app.asar")
+        }) {
+            return normalize_asset(exact, "asar");
+        }
+        let any_asar = assets
+            .iter()
+            .find(|a| a.get_str("name").unwrap_or("").to_ascii_lowercase().ends_with(".asar"));
+        any_asar.and_then(|a| normalize_asset(a, "asar"))
+    };
+
+    if runtime_mode == "unpacked" {
+        find_asar().or_else(find_exe)
+    } else {
+        find_exe().or_else(find_asar)
+    }
+}
+
+pub fn summarize_release_notes(body: &str) -> String {
+    if body.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = body.replace("\r\n", "\n");
+    let joined: String = normalized
+        .split('\n')
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("<!--"))
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    joined.chars().take(420).collect()
+}
+
+fn is_valid_update_folder_name(folder: &str) -> bool {
+    let Some(suffix) = folder.strip_prefix(".usage-watch-update-") else {
+        return false;
+    };
+    suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn create_update_work_dir(target_dir: &Path) -> io::Result<PathBuf> {
+    const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for _ in 0..32 {
+        let rand = random_bytes(6);
+        let mut suffix = String::with_capacity(6);
+        for i in 0..6 {
+            let b = rand.get(i).copied().unwrap_or(i as u8);
+            suffix.push(ALNUM[(b as usize) % ALNUM.len()] as char);
+        }
+        let candidate = target_dir.join(format!(".usage-watch-update-{}", suffix));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not create unique update staging directory",
+    ))
+}
+
+fn can_write_directory(dir_path: &Path) -> bool {
+    if fs::create_dir_all(dir_path).is_err() {
+        return false;
+    }
+    let probe = dir_path.join(format!(
+        ".luw-write-test-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    if fs::write(&probe, b"").is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&probe);
+    true
+}
+
+fn verify_downloaded_binary(file_path: &Path, asset: &Json) -> Result<(), String> {
+    let meta = fs::metadata(file_path).map_err(|e| format!("Failed to stat download: {}", e))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("Downloaded update file is empty.".to_string());
+    }
+    let expected_size = asset.get_i64("size").unwrap_or(0);
+    if expected_size > 0 && meta.len() != expected_size as u64 {
+        return Err(format!(
+            "Incomplete download ({} of {} bytes).",
+            meta.len(),
+            expected_size
+        ));
+    }
+    if asset.get_str("kind") == Some("exe") {
+        let mut f = File::open(file_path)
+            .map_err(|e| format!("Failed to inspect downloaded binary: {}", e))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic)
+            .map_err(|_| "Downloaded file is not a valid Windows executable.".to_string())?;
+        if magic != [0x4d, 0x5a] {
+            return Err("Downloaded file is not a valid Windows executable.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_with_retries(dir: &Path) {
+    for attempt in 0..4 {
+        if fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+}
+
+fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
+    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("UsageWatch.exe"));
+
+    if let Ok(portable_env) = std::env::var("PORTABLE_EXECUTABLE_FILE") {
+        let trimmed = portable_env.trim();
+        if !trimmed.is_empty() {
+            return (
+                "portable".to_string(),
+                Some(PathBuf::from(trimmed)),
+                exec_path,
+                true,
+            );
+        }
+    }
+
+    if cfg!(windows) && !cfg!(debug_assertions) {
+        return (
+            "portable".to_string(),
+            Some(exec_path.clone()),
+            exec_path,
+            false,
+        );
+    }
+
+    ("source".to_string(), None, exec_path, false)
+}
+
+fn spawn_update_helper(helper_exe: &Path, handoff_path: &Path, work_dir: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(helper_exe);
+    cmd.arg("--apply-update").arg(handoff_path);
+    if let Some(parent) = work_dir.parent() {
+        cmd.current_dir(parent);
+    }
+    for (k, _) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if upper.starts_with("PORTABLE_EXECUTABLE_") || upper.starts_with("USAGE_WATCH_UPDATE") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    let mut child = cmd.spawn().map_err(|_| {
+        "Could not start the update helper. Usage Watch is still running.".to_string()
+    })?;
+
+    let ready_file = work_dir.join("ready");
+    let deadline = now_ms() + 15_000;
+    loop {
+        if ready_file.exists() {
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return Err(
+                "Could not start the update helper. Usage Watch is still running.".to_string(),
+            );
+        }
+        if now_ms() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "Could not start the update helper. Usage Watch is still running.".to_string(),
+            );
+        }
+        thread::sleep(Duration::from_millis(75));
+    }
+}
+
+struct UpdaterInner {
+    state: Json,
+    selected_asset: Option<Json>,
+    installing: bool,
+}
+
+pub struct AppUpdater {
+    owner: String,
+    repo: String,
+    current_version: String,
+    runtime_mode: String,
+    portable_exe_path: Option<PathBuf>,
+    exec_path: PathBuf,
+    has_wrapper_parent: bool,
+    on_state_change: Arc<dyn Fn(Json) + Send + Sync>,
+    inner: Arc<Mutex<UpdaterInner>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AppUpdater {
+    pub fn new(
+        current_version: String,
+        repo_url: String,
+        on_state_change: Arc<dyn Fn(Json) + Send + Sync>,
+    ) -> Self {
+        let (owner, repo) = parse_repo_slug(&repo_url);
+        let (runtime_mode, portable_exe_path, exec_path, has_wrapper_parent) =
+            detect_runtime_mode();
+        Self::new_with_runtime(
+            current_version,
+            owner,
+            repo,
+            runtime_mode,
+            portable_exe_path,
+            exec_path,
+            has_wrapper_parent,
+            on_state_change,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_runtime(
+        current_version: String,
+        owner: String,
+        repo: String,
+        runtime_mode: String,
+        portable_exe_path: Option<PathBuf>,
+        exec_path: PathBuf,
+        has_wrapper_parent: bool,
+        on_state_change: Arc<dyn Fn(Json) + Send + Sync>,
+    ) -> Self {
+        let release_url = format!("https://github.com/{}/{}/releases", owner, repo);
+        let state = json_obj! {
+            "status" => "idle",
+            "currentVersion" => current_version.clone(),
+            "latestVersion" => Json::Null,
+            "releaseName" => "",
+            "releaseNotes" => "",
+            "releaseUrl" => release_url,
+            "publishedAt" => Json::Null,
+            "assetName" => "",
+            "assetKind" => Json::Null,
+            "runtimeMode" => runtime_mode.clone(),
+            "canAutoUpdate" => false,
+            "progress" => json_obj! {
+                "percent" => 0i64,
+                "receivedBytes" => 0i64,
+                "totalBytes" => 0i64,
+            },
+            "error" => "",
+            "checkedAt" => Json::Null,
+        };
+        Self {
+            owner,
+            repo,
+            current_version,
+            runtime_mode,
+            portable_exe_path,
+            exec_path,
+            has_wrapper_parent,
+            on_state_change,
+            inner: Arc::new(Mutex::new(UpdaterInner {
+                state,
+                selected_asset: None,
+                installing: false,
+            })),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn get_state(&self) -> Json {
+        self.inner
+            .lock()
+            .map(|g| g.state.clone())
+            .unwrap_or_else(|_| Json::object())
+    }
+
+    fn apply_patch(&self, patch: Json) -> Json {
+        let snapshot = {
+            let Ok(mut g) = self.inner.lock() else {
+                return Json::object();
+            };
+            if let Some(entries) = patch.as_object() {
+                for (k, v) in entries {
+                    g.state.set(k.clone(), v.clone());
+                }
+            }
+            g.state.clone()
+        };
+        (self.on_state_change)(snapshot.clone());
+        snapshot
+    }
+
+    fn resolve_install_targets(&self, asset: Option<&Json>) -> Option<(PathBuf, PathBuf)> {
+        let asset = asset?;
+        if self.runtime_mode == "portable" && asset.get_str("kind") == Some("exe") {
+            let target = self.portable_exe_path.clone()?;
+            return Some((target.clone(), target));
+        }
+        None
+    }
+
+    fn confirm_startup_with_env(
+        &self,
+        version: Option<&str>,
+        folder: Option<&str>,
+        base_dir: Option<&Path>,
+    ) -> Json {
+        let (Some(ver), Some(folder_name)) = (version, folder) else {
+            return self.get_state();
+        };
+        if ver.is_empty() || !is_valid_update_folder_name(folder_name) {
+            return self.get_state();
+        }
+        if ver == "rollback" {
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "latestVersion" => self.current_version.clone(),
+                "error" => "Update failed. Previous version restored.",
+            });
+        }
+        if ver != self.current_version {
+            return self.get_state();
+        }
+
+        if let Some(dir) = base_dir {
+            let started_path = dir.join(folder_name).join("started");
+            if let Ok(mut f) = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&started_path)
+            {
+                let _ = f.write_all(ver.as_bytes());
+            }
+        }
+
+        let updated_state = self.apply_patch(json_obj! {
+            "status" => "updated",
+            "latestVersion" => ver,
+        });
+
+        let inner_clone = Arc::clone(&self.inner);
+        let cb_clone = Arc::clone(&self.on_state_change);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(3500));
+            let next = {
+                let Ok(mut g) = inner_clone.lock() else {
+                    return;
+                };
+                if g.state.get_str("status") != Some("updated") {
+                    return;
+                }
+                g.state.set("status", Json::Str("up-to-date".to_string()));
+                g.state.clone()
+            };
+            cb_clone(next);
+        });
+
+        updated_state
+    }
+
+    pub fn confirm_startup(&self) -> Json {
+        let version = std::env::var("USAGE_WATCH_UPDATED_TO").ok();
+        let folder = std::env::var("USAGE_WATCH_UPDATE_FOLDER").ok();
+        std::env::remove_var("USAGE_WATCH_UPDATED_TO");
+        std::env::remove_var("USAGE_WATCH_UPDATE_FOLDER");
+
+        let base_dir = self
+            .portable_exe_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.exec_path.parent());
+
+        self.confirm_startup_with_env(version.as_deref(), folder.as_deref(), base_dir)
+    }
+
+    pub fn check_for_updates(&self) -> Json {
+        {
+            let Ok(mut g) = self.inner.lock() else {
+                return Json::object();
+            };
+            let st = g.state.get_str("status").unwrap_or("idle");
+            if matches!(st, "checking" | "downloading" | "verifying" | "applying") {
+                return g.state.clone();
+            }
+            g.selected_asset = None;
+        }
+
+        self.apply_patch(json_obj! {
+            "status" => "checking",
+            "error" => "",
+            "canAutoUpdate" => false,
+        });
+
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/releases/latest",
+            percent_encode_component(&self.owner),
+            percent_encode_component(&self.repo),
+        );
+        let ua = format!("UsageWatch/{}", self.current_version);
+        let headers = [
+            ("Accept", "application/vnd.github+json"),
+            ("User-Agent", ua.as_str()),
+        ];
+
+        let res = json_request("GET", &url, &headers, None, 8000, true);
+        let now = now_ms();
+
+        let parsed = if res.ok { res.json() } else { None };
+        let Some(release) = parsed.filter(|j| j.get_str("tag_name").is_some()) else {
+            let msg = match res.status {
+                404 => "No GitHub releases published yet.".to_string(),
+                403 => "GitHub API rate limit reached. Try again later.".to_string(),
+                s if s > 0 => format!("Could not reach GitHub (HTTP {}).", s),
+                _ => "Could not reach GitHub (HTTP network).".to_string(),
+            };
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "error" => msg,
+                "checkedAt" => now,
+            });
+        };
+
+        let raw_tag = release.get_str("tag_name").unwrap_or("").trim();
+        let latest_version = raw_tag
+            .strip_prefix('v')
+            .or_else(|| raw_tag.strip_prefix('V'))
+            .unwrap_or(raw_tag)
+            .to_string();
+
+        let release_url = release
+            .get_str("html_url")
+            .filter(|u| u.len() >= 19 && u[..19].eq_ignore_ascii_case("https://github.com/"))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("https://github.com/{}/{}/releases/latest", self.owner, self.repo)
+            });
+
+        let release_name = release
+            .get_str("name")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("v{}", latest_version));
+        let release_notes = summarize_release_notes(release.get_str("body").unwrap_or(""));
+        let published_at = release.get("published_at").cloned().unwrap_or(Json::Null);
+
+        let cmp = compare_semver(&latest_version, &self.current_version);
+        if cmp <= 0 {
+            if let Ok(mut g) = self.inner.lock() {
+                g.selected_asset = None;
+            }
+            return self.apply_patch(json_obj! {
+                "status" => "up-to-date",
+                "latestVersion" => latest_version,
+                "releaseName" => release_name,
+                "releaseNotes" => release_notes,
+                "releaseUrl" => release_url,
+                "publishedAt" => published_at,
+                "assetName" => "",
+                "assetKind" => Json::Null,
+                "canAutoUpdate" => false,
+                "error" => "",
+                "checkedAt" => now,
+            });
+        }
+
+        let asset = select_release_asset(&release, &self.runtime_mode);
+        let targets = self.resolve_install_targets(asset.as_ref());
+        let has_sha = asset
+            .as_ref()
+            .and_then(|a| a.get_str("sha256"))
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let can_auto_update = targets.is_some() && has_sha && self.runtime_mode != "source";
+
+        let asset_name = asset
+            .as_ref()
+            .and_then(|a| a.get_str("name"))
+            .unwrap_or("")
+            .to_string();
+        let asset_kind = asset
+            .as_ref()
+            .and_then(|a| a.get("kind"))
+            .cloned()
+            .unwrap_or(Json::Null);
+        let asset_size = asset
+            .as_ref()
+            .and_then(|a| a.get_i64("size"))
+            .unwrap_or(0);
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.selected_asset = asset;
+        }
+
+        self.apply_patch(json_obj! {
+            "status" => "available",
+            "latestVersion" => latest_version,
+            "releaseName" => release_name,
+            "releaseNotes" => release_notes,
+            "releaseUrl" => release_url,
+            "publishedAt" => published_at,
+            "assetName" => asset_name,
+            "assetKind" => asset_kind,
+            "canAutoUpdate" => can_auto_update,
+            "progress" => json_obj! {
+                "percent" => 0i64,
+                "receivedBytes" => 0i64,
+                "totalBytes" => asset_size,
+            },
+            "error" => "",
+            "checkedAt" => now,
+        })
+    }
+
+    pub fn cancel_download(&self) -> Json {
+        let (is_downloading, total_bytes) = {
+            let Ok(g) = self.inner.lock() else {
+                return Json::object();
+            };
+            let downloading = g.state.get_str("status") == Some("downloading");
+            let total = g
+                .selected_asset
+                .as_ref()
+                .and_then(|a| a.get_i64("size"))
+                .unwrap_or(0);
+            (downloading, total)
+        };
+        if !is_downloading {
+            return self.get_state();
+        }
+        self.cancelled.store(true, Ordering::Release);
+        self.apply_patch(json_obj! {
+            "status" => "available",
+            "progress" => json_obj! {
+                "percent" => 0i64,
+                "receivedBytes" => 0i64,
+                "totalBytes" => total_bytes,
+            },
+            "error" => "",
+        })
+    }
+
+    pub fn download_and_apply(&self, quit_fn: Arc<dyn Fn() + Send + Sync>) -> Json {
+        {
+            let Ok(mut g) = self.inner.lock() else {
+                return Json::object();
+            };
+            let st = g.state.get_str("status").unwrap_or("idle");
+            if g.installing || matches!(st, "downloading" | "verifying" | "applying") {
+                return g.state.clone();
+            }
+            g.installing = true;
+        }
+
+        let res = self.install_update_inner(quit_fn);
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.installing = false;
+        }
+        res
+    }
+
+    fn install_update_inner(&self, quit_fn: Arc<dyn Fn() + Send + Sync>) -> Json {
+        let needs_check = {
+            let Ok(g) = self.inner.lock() else {
+                return Json::object();
+            };
+            g.selected_asset.is_none() || g.state.get_str("status") != Some("available")
+        };
+        if needs_check {
+            self.check_for_updates();
+            if self.get_state().get_str("status") != Some("available") {
+                return self.get_state();
+            }
+        }
+
+        let (asset_opt, can_auto_update, latest_version) = {
+            let Ok(g) = self.inner.lock() else {
+                return Json::object();
+            };
+            (
+                g.selected_asset.clone(),
+                g.state.get_bool("canAutoUpdate").unwrap_or(false),
+                g.state.get_str("latestVersion").unwrap_or("").to_string(),
+            )
+        };
+
+        let targets = self.resolve_install_targets(asset_opt.as_ref());
+        let (Some(asset), Some((target_path, launch_path))) = (asset_opt, targets) else {
+            let err_msg = if self.runtime_mode == "source" {
+                "In-app binary updates require the packaged UsageWatch.exe."
+            } else {
+                "No compatible update asset found in this GitHub release."
+            };
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "error" => err_msg,
+            });
+        };
+
+        if !can_auto_update {
+            let err_msg = if self.runtime_mode == "source" {
+                "In-app binary updates require the packaged UsageWatch.exe."
+            } else {
+                "No compatible update asset found in this GitHub release."
+            };
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "error" => err_msg,
+            });
+        }
+
+        let target_dir = target_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        if !can_write_directory(&target_dir) {
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "error" => format!(
+                    "Cannot write to {}. Move UsageWatch.exe to a user folder or update manually.",
+                    target_dir.display()
+                ),
+            });
+        }
+
+        self.cancelled.store(false, Ordering::Release);
+        let asset_size = asset.get_i64("size").unwrap_or(0);
+        let asset_url = asset.get_str("url").unwrap_or("").to_string();
+        let expected_sha = asset.get_str("sha256").unwrap_or("").to_string();
+
+        let mut work_dir_opt: Option<PathBuf> = None;
+
+        let step_res: Result<(), String> = (|| {
+            let work_dir = create_update_work_dir(&target_dir)
+                .map_err(|e| format!("Failed to create staging directory: {}", e))?;
+            work_dir_opt = Some(work_dir.clone());
+
+            let part_path = work_dir.join("download.part");
+            let helper_exe = work_dir.join("updater.exe");
+            let handoff_path = work_dir.join("handoff.json");
+
+            self.apply_patch(json_obj! {
+                "status" => "downloading",
+                "error" => "",
+                "progress" => json_obj! {
+                    "percent" => 0i64,
+                    "receivedBytes" => 0i64,
+                    "totalBytes" => asset_size,
+                },
+            });
+
+            let ua = format!("UsageWatch/{}", self.current_version);
+            let headers = [
+                ("User-Agent", ua.as_str()),
+                ("Accept", "application/octet-stream"),
+            ];
+
+            let mut last_emit = 0i64;
+            let expected_u64 = asset_size.max(0) as u64;
+            let dl = download_to_file(
+                &asset_url,
+                &part_path,
+                &headers,
+                30_000,
+                MAX_REDIRECTS,
+                is_allowed_download_url,
+                &self.cancelled,
+                |received, reported_total| {
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let total = if reported_total > 0 {
+                        reported_total
+                    } else {
+                        expected_u64
+                    };
+                    let now = now_ms();
+                    if (now - last_emit) >= 100 || (total > 0 && received >= total) {
+                        last_emit = now;
+                        let percent = if total > 0 {
+                            (((received as f64 / total as f64) * 100.0).round() as i64)
+                                .clamp(0, 100)
+                        } else {
+                            0
+                        };
+                        self.apply_patch(json_obj! {
+                            "status" => "downloading",
+                            "progress" => json_obj! {
+                                "percent" => percent,
+                                "receivedBytes" => received as i64,
+                                "totalBytes" => total as i64,
+                            },
+                        });
+                    }
+                },
+            )?;
+
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err("Download cancelled.".to_string());
+            }
+
+            self.apply_patch(json_obj! {
+                "status" => "verifying",
+                "progress" => json_obj! {
+                    "percent" => 100i64,
+                    "receivedBytes" => dl.bytes as i64,
+                    "totalBytes" => dl.bytes as i64,
+                },
+            });
+
+            verify_downloaded_binary(&part_path, &asset)?;
+            if expected_sha.is_empty() || !dl.sha256.eq_ignore_ascii_case(&expected_sha) {
+                return Err("Update checksum mismatch. Please retry.".to_string());
+            }
+            if let Some(disk_sha) = sha256_file_hex(&part_path) {
+                if !disk_sha.eq_ignore_ascii_case(&expected_sha) {
+                    return Err("Update checksum mismatch. Please retry.".to_string());
+                }
+            }
+
+            // Copy our own executable into staging as `updater.exe`
+            fs::copy(&self.exec_path, &helper_exe).map_err(|_| {
+                "Could not start the update helper. Usage Watch is still running.".to_string()
+            })?;
+
+            let wrapper_pid = if self.has_wrapper_parent {
+                get_parent_pid()
+            } else {
+                0
+            };
+            let handoff = json_obj! {
+                "pid" => std::process::id() as i64,
+                "wrapperPid" => wrapper_pid as i64,
+                "targetPath" => target_path.to_string_lossy().into_owned(),
+                "launchPath" => launch_path.to_string_lossy().into_owned(),
+                "expectedHash" => expected_sha.to_ascii_lowercase(),
+                "version" => latest_version,
+                "workDir" => work_dir.to_string_lossy().into_owned(),
+            };
+            fs::write(&handoff_path, handoff.to_string_compact().as_bytes())
+                .map_err(|e| format!("Failed to write update handoff: {}", e))?;
+
+            spawn_update_helper(&helper_exe, &handoff_path, &work_dir)?;
+            Ok(())
+        })();
+
+        match step_res {
+            Ok(()) => {
+                let applying_state = self.apply_patch(json_obj! {
+                    "status" => "applying",
+                    "error" => "",
+                });
+                (quit_fn)();
+                applying_state
+            }
+            Err(msg) => {
+                if let Some(wd) = work_dir_opt {
+                    remove_dir_with_retries(&wd);
+                }
+                if self.cancelled.load(Ordering::Acquire) {
+                    self.apply_patch(json_obj! {
+                        "status" => "available",
+                        "error" => "",
+                        "progress" => json_obj! {
+                            "percent" => 0i64,
+                            "receivedBytes" => 0i64,
+                            "totalBytes" => asset_size,
+                        },
+                    })
+                } else {
+                    self.apply_patch(json_obj! {
+                        "status" => "error",
+                        "error" => msg,
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn copy_file_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = File::open(src)?;
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn is_retryable_replace_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33) | Some(16))
+}
+
+fn replace_file_with_retry(source: &Path, target: &Path) -> io::Result<()> {
+    for attempt in 0..=60 {
+        match fs::rename(source, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if !is_retryable_replace_error(&e) || attempt >= 60 {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        "Exceeded retries replacing executable",
+    ))
+}
+
+fn launch_and_monitor(
+    launch_path: &Path,
+    result_version: &str,
+    work_dir: &Path,
+    started_path: &Path,
+) -> Result<(), String> {
+    let folder_name = work_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut cmd = Command::new(launch_path);
+    if let Some(cwd) = launch_path.parent() {
+        cmd.current_dir(cwd);
+    }
+    cmd.env("USAGE_WATCH_UPDATED_TO", result_version)
+        .env("USAGE_WATCH_UPDATE_FOLDER", &folder_name)
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch updated binary: {}", e))?;
+
+    if result_version == "rollback" {
+        return Ok(());
+    }
+
+    // Monitor up to 20s (100 * 200ms) for `started` acknowledgement or premature crash
+    for _ in 0..100 {
+        if started_path.exists() {
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return Err("Startup failed".to_string());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn schedule_self_cleanup(helper_exe: Option<&Path>, work_dir: &Path) {
+    if fs::remove_dir(work_dir).is_ok() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(exe) = helper_exe {
+            if exe.starts_with(work_dir) {
+                let exe_s = exe.to_string_lossy().replace('"', "\"\"");
+                let dir_s = work_dir.to_string_lossy().replace('"', "\"\"");
+                let script = format!(
+                    "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\" >nul 2>&1 & rmdir \"{}\" >nul 2>&1",
+                    exe_s, dir_s
+                );
+                let mut cmd = Command::new("cmd.exe");
+                cmd.raw_arg(format!("/d /s /c \"{}\"", script))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+                let _ = cmd.spawn();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = helper_exe;
+    }
+}
+
+/// Self-contained native atomic swap helper (invoked as `updater.exe --apply-update <handoff.json>`).
+///
+/// Protocol matches `apply-update.cjs` 100%:
+/// 1. Re-verifies staged file SHA-256 and checks parent PID is still alive.
+/// 2. Exclusively copies current target executable to `previous.bin`.
+/// 3. Exclusively creates `ready` file so the main app knows it is safe to exit.
+/// 4. Waits up to 30s for main PID (and up to 10s for wrapper PID) to exit.
+/// 5. Atomically renames staged binary over target with up to 60x 250ms retries.
+/// 6. Launches updated app with `USAGE_WATCH_UPDATED_TO` + `USAGE_WATCH_UPDATE_FOLDER` and
+///    monitors up to 20s for `started`; automatically rolls back to `previous.bin` on failure.
+pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
+    let raw = if handoff_path.trim_start().starts_with('{') {
+        handoff_path.to_string()
+    } else {
+        match fs::read_to_string(handoff_path) {
+            Ok(s) => s,
+            Err(_) => return 1,
+        }
+    };
+
+    let Ok(handoff) = Json::parse(&raw) else {
+        return 1;
+    };
+
+    let pid = handoff
+        .get_i64("pid")
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .unwrap_or(0);
+    let wrapper_pid = handoff
+        .get_i64("wrapperPid")
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .unwrap_or(0);
+    let Some(target_path_str) = handoff.get_str("targetPath").filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    let Some(launch_path_str) = handoff.get_str("launchPath").filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    let Some(expected_hash) = handoff.get_str("expectedHash").filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+    let Some(version) = handoff.get_str("version").filter(|s| !s.is_empty()) else {
+        return 1;
+    };
+
+    let target_path = PathBuf::from(target_path_str);
+    let launch_path = PathBuf::from(launch_path_str);
+    let work_dir = handoff
+        .get_str("workDir")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Path::new(handoff_path).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let folder_ok = work_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(is_valid_update_folder_name)
+        .unwrap_or(false);
+    if !folder_ok {
+        return 1;
+    }
+
+    let staged = work_dir.join("download.part");
+    let backup = work_dir.join("previous.bin");
+    let ready = work_dir.join("ready");
+    let started = work_dir.join("started");
+    let handoff_file = work_dir.join("handoff.json");
+
+    // 1. Re-verify SHA-256 and live parent PID
+    let Some(actual_hash) = sha256_file_hex(&staged) else {
+        return 1;
+    };
+    if !actual_hash.eq_ignore_ascii_case(expected_hash) || !is_pid_alive(pid) {
+        return 1;
+    }
+
+    // 2. Exclusive backup of current target executable
+    if copy_file_exclusive(&target_path, &backup).is_err() {
+        return 1;
+    }
+
+    // 3. Signal ready
+    let wrote_ready = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ready)
+        .and_then(|mut f| f.write_all(b"ready"));
+    if wrote_ready.is_err() {
+        let _ = fs::remove_file(&backup);
+        return 1;
+    }
+
+    // 4. Wait for main PID (up to 30s) and wrapper PID (up to 10s) to exit
+    for _ in 0..300 {
+        if !is_pid_alive(pid) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if is_pid_alive(pid) {
+        return 0;
+    }
+    if wrapper_pid > 0 {
+        for _ in 0..100 {
+            if !is_pid_alive(wrapper_pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    // 5. Atomic swap + 20s startup monitor + automatic rollback
+    let mut swapped = false;
+    let outcome: Result<(), String> = (|| {
+        replace_file_with_retry(&staged, &target_path)
+            .map_err(|e| format!("Swap failed: {}", e))?;
+        swapped = true;
+        launch_and_monitor(&launch_path, version, &work_dir, &started)?;
+        Ok(())
+    })();
+
+    if outcome.is_err() {
+        if swapped {
+            let _ = replace_file_with_retry(&backup, &target_path);
+        }
+        let _ = launch_and_monitor(&launch_path, "rollback", &work_dir, &started);
+    }
+
+    // 6. Clean up staging files and schedule removal of updater.exe + work_dir
+    for f in [&ready, &started, &backup, &staged, &handoff_file] {
+        let _ = fs::remove_file(f);
+    }
+    let self_exe = std::env::current_exe().ok();
+    schedule_self_cleanup(self_exe.as_deref(), &work_dir);
+
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_repo_slugs_and_compares_semver() {
+        assert_eq!(
+            parse_repo_slug("https://github.com/Bil8l/usage-watch.git"),
+            ("Bil8l".to_string(), "usage-watch".to_string())
+        );
+        assert_eq!(
+            parse_repo_slug("git@github.com:Bil8l/usage-watch.git"),
+            ("Bil8l".to_string(), "usage-watch".to_string())
+        );
+        assert_eq!(
+            parse_repo_slug("Bil8l/usage-watch"),
+            ("Bil8l".to_string(), "usage-watch".to_string())
+        );
+        assert_eq!(
+            parse_repo_slug("not-a-repo"),
+            ("Bil8l".to_string(), "usage-watch".to_string())
+        );
+
+        assert_eq!(compare_semver("1.1.0", "1.0.0"), 1);
+        assert_eq!(compare_semver("v1.0.10", "v1.0.2"), 1);
+        assert_eq!(compare_semver("1.0.0", "1.0.0"), 0);
+        assert_eq!(compare_semver("1.0.0-beta.1", "1.0.0"), -1);
+        assert_eq!(compare_semver("1.0.0", "1.0.0-beta.1"), 1);
+        assert_eq!(compare_semver("1.0.0-beta.2", "1.0.0-beta.10"), -1);
+        assert_eq!(compare_semver("invalid", "1.0.0"), 0);
+    }
+
+    #[test]
+    fn enforces_https_download_allowlist_and_sha256_digest() {
+        assert!(is_allowed_download_url(
+            "https://github.com/Bil8l/usage-watch/releases/download/v1.1.0/UsageWatch.exe"
+        ));
+        assert!(is_allowed_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_allowed_download_url(
+            "https://custom.githubusercontent.com/asset.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "http://github.com/Bil8l/usage-watch/releases/download/v1.1.0/UsageWatch.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://evil.example.com/UsageWatch.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://user:pass@github.com/UsageWatch.exe"
+        ));
+
+        let sha = "330a10a5ddc98d754abfb64dc1ed03c5f98a4d0686b7e7aced639c84019a901e";
+        assert_eq!(
+            extract_sha256_digest(&format!("sha256:{}", sha.to_ascii_uppercase())),
+            Some(sha.to_string())
+        );
+        assert_eq!(extract_sha256_digest("sha256:not-a-hash"), None);
+        assert_eq!(extract_sha256_digest("md5:1234"), None);
+    }
+
+    #[test]
+    fn selects_optimal_release_asset_and_summarizes_notes() {
+        let sha = "330a10a5ddc98d754abfb64dc1ed03c5f98a4d0686b7e7aced639c84019a901e";
+        let release = json_obj! {
+            "tag_name" => "v1.2.0",
+            "assets" => vec![
+                json_obj! {
+                    "name" => "UsageWatch.exe",
+                    "size" => 84_000_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.2.0/UsageWatch.exe",
+                },
+                json_obj! {
+                    "name" => "app.asar",
+                    "size" => 102_400i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.2.0/app.asar",
+                },
+            ],
+        };
+
+        let portable = select_release_asset(&release, "portable").unwrap();
+        assert_eq!(portable.get_str("name"), Some("UsageWatch.exe"));
+        assert_eq!(portable.get_str("kind"), Some("exe"));
+        assert_eq!(portable.get_str("sha256"), Some(sha));
+
+        let unpacked = select_release_asset(&release, "unpacked").unwrap();
+        assert_eq!(unpacked.get_str("name"), Some("app.asar"));
+        assert_eq!(unpacked.get_str("kind"), Some("asar"));
+
+        let notes = summarize_release_notes("<!-- comment -->\r\n- Fix A\r\n\r\n- Fix B\r\n");
+        assert_eq!(notes, "- Fix A\n- Fix B");
+    }
+
+    #[test]
+    fn confirm_startup_acknowledges_only_expected_version_and_handles_rollback() {
+        let dir = std::env::temp_dir().join(format!("uw_updater_test_{}", now_ms()));
+        let folder_name = ".usage-watch-update-Ab12Cd";
+        let update_dir = dir.join(folder_name);
+        fs::create_dir_all(&update_dir).unwrap();
+
+        let exe = dir.join("UsageWatch.exe");
+        let updater = AppUpdater::new_with_runtime(
+            "1.5.0".to_string(),
+            "Bil8l".to_string(),
+            "usage-watch".to_string(),
+            "portable".to_string(),
+            Some(exe.clone()),
+            exe,
+            false,
+            Arc::new(|_| {}),
+        );
+
+        let started_path = update_dir.join("started");
+
+        // Wrong version does NOT write `started`
+        updater.confirm_startup_with_env(Some("2.0.0"), Some(folder_name), Some(&dir));
+        assert!(!started_path.exists());
+
+        // Invalid folder name is rejected
+        updater.confirm_startup_with_env(Some("1.5.0"), Some("../escape"), Some(&dir));
+        assert!(!started_path.exists());
+
+        // Matching version writes `started` and enters `updated` state
+        let st = updater.confirm_startup_with_env(Some("1.5.0"), Some(folder_name), Some(&dir));
+        assert_eq!(st.get_str("status"), Some("updated"));
+        assert_eq!(fs::read_to_string(&started_path).unwrap(), "1.5.0");
+
+        // Rollback sets error state
+        let rb = updater.confirm_startup_with_env(Some("rollback"), Some(folder_name), Some(&dir));
+        assert_eq!(rb.get_str("status"), Some("error"));
+        assert!(rb.get_str("error").unwrap_or("").contains("restored"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_downloaded_binary_magic_and_size() {
+        let dir = std::env::temp_dir().join(format!("uw_verify_test_{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let good_exe = dir.join("good.part");
+        fs::write(&good_exe, b"MZhello").unwrap();
+        let good_asset = json_obj! { "kind" => "exe", "size" => 7i64 };
+        assert!(verify_downloaded_binary(&good_exe, &good_asset).is_ok());
+
+        let bad_magic = dir.join("bad.part");
+        fs::write(&bad_magic, b"NOhello").unwrap();
+        assert!(verify_downloaded_binary(&bad_magic, &good_asset).is_err());
+
+        let bad_size = json_obj! { "kind" => "exe", "size" => 999i64 };
+        assert!(verify_downloaded_binary(&good_exe, &bad_size).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

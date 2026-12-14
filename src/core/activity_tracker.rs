@@ -1,0 +1,2394 @@
+//! Local High-Frequency Provider Activity Tracker
+//!
+//! Detects whether each AI provider is actively working right now using
+//! 100% local, zero-rate-limit signals:
+//! - Antigravity: all live daemon hubs (`ConversationService/ListConversations`)
+//!   + mtime-gated `conversation_summaries.db` (`CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle`,
+//!   covering nested child tasks & subagents) + T3 Code `statev2.sqlite`.
+//! - Claude Code: recursive directory watches + top-level & `subagents/*.jsonl` transcripts
+//!   + daemon-era live session status files.
+//! - ChatGPT / Codex: mtime-gated `codex.db` (`active_chat_turns` & `automation_runs`),
+//!   `state_5.sqlite` (`threads.rollout_path` across all thread dates), and recursive
+//!   watches on `~/.codex/sessions`.
+//! - GitHub Copilot, Cursor, OpenCode: mtime-gated SQLite + JSONL tail checks.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::json::Json;
+use crate::json_obj;
+use crate::time::{civil_from_days, now_ms, parse_date_ms};
+use crate::utils::{home_dir, read_json_safe, short_hash, strip_win_extended_prefix};
+use crate::win32::http::json_request;
+use crate::win32::process::{get_listening_tcp_port_pids, is_pid_alive};
+use crate::win32::sqlite::{SqlParam, SqlValue, SqliteDb};
+use crate::win32::watcher::{watch_dir, DirWatcher};
+
+pub const DEFAULT_STALE_MS: i64 = 300_000;
+const CLAUDE_LIVE_PID_STALE_MS: i64 = 10 * 60 * 1000;
+const AG_DB_STALE_MS: i64 = 10 * 60 * 1000;
+const TAIL_READ_BYTES: usize = 64 * 1024;
+const TAIL_FALLBACK_BYTES: usize = 256 * 1024;
+const DIR_RESCAN_MS: i64 = 4000;
+const HUB_RESCAN_MS: i64 = 2500;
+const HOT_WATCH_TTL_MS: i64 = 15 * 60 * 1000;
+
+const RPC_CONVERSATIONS_PATH: &str = "/product.v1.ConversationService/ListConversations";
+const RPC_USER_STATUS_PATH: &str = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
+
+const CLAUDE_TERMINAL_SYSTEM_SUBTYPES: &[&str] = &[
+    "turn_duration",
+    "stop_hook_summary",
+    "compact_boundary",
+];
+
+const CLAUDE_TERMINAL_STOP_REASONS: &[&str] = &["end_turn", "stop_sequence", "max_tokens"];
+
+const CLAUDE_ACTIVE_SESSION_STATUSES: &[&str] =
+    &["working", "running", "busy", "processing", "active"];
+
+const CODEX_TERMINAL_EVENTS: &[&str] = &[
+    "task_complete",
+    "turn_aborted",
+    "turn_complete",
+    "agent_turn_complete",
+];
+
+const CODEX_ACTIVE_EVENTS: &[&str] = &[
+    "task_started",
+    "user_message",
+    "agent_reasoning",
+    "agent_reasoning_delta",
+    "item_started",
+    "item_completed",
+    "exec_command_begin",
+    "exec_command_end",
+    "patch_apply_begin",
+    "patch_apply_end",
+    "mcp_tool_call_begin",
+    "mcp_tool_call_end",
+    "web_search_begin",
+    "web_search_end",
+    "token_count",
+];
+
+const COPILOT_TERMINAL_EVENTS: &[&str] = &[
+    "assistant.turn_end",
+    "session.idle",
+    "session.shutdown",
+    "abort",
+    "session.error",
+];
+
+const COPILOT_ACTIVE_EVENTS: &[&str] = &[
+    "user.message",
+    "assistant.turn_start",
+    "assistant.message_delta",
+    "assistant.reasoning",
+    "assistant.reasoning_delta",
+    "tool.execution_start",
+    "tool.execution_progress",
+    "tool.execution_complete",
+];
+
+fn is_truthy(val: Option<&Json>) -> bool {
+    match val {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(Json::Num(n)) => *n != 0.0 && n.is_finite(),
+        Some(Json::Str(s)) => !s.is_empty(),
+        Some(Json::Arr(_)) | Some(Json::Obj(_)) => true,
+    }
+}
+
+fn json_as_num(val: Option<&Json>) -> Option<f64> {
+    match val {
+        Some(Json::Num(n)) if n.is_finite() => Some(*n),
+        Some(Json::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        Some(Json::Str(s)) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+fn sql_value_to_json(val: &SqlValue) -> Json {
+    match val {
+        SqlValue::Null => Json::Null,
+        SqlValue::Int(n) => Json::from(*n),
+        SqlValue::Float(f) => Json::from(*f),
+        SqlValue::Text(s) => Json::Str(s.clone()),
+        SqlValue::Blob(_) => Json::Null,
+    }
+}
+
+fn sql_row_to_json(row: &[(String, SqlValue)]) -> Json {
+    let entries = row
+        .iter()
+        .map(|(k, v)| (k.clone(), sql_value_to_json(v)))
+        .collect();
+    Json::Obj(entries)
+}
+
+#[derive(Clone, Copy)]
+struct FileStat {
+    mtime_ms: i64,
+    size: u64,
+}
+
+fn stat_safe(path: &Path) -> Option<FileStat> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(FileStat {
+        mtime_ms,
+        size: meta.len(),
+    })
+}
+
+fn newest_mtime_ms(paths: &[PathBuf]) -> i64 {
+    let mut max = 0i64;
+    for p in paths {
+        if let Some(st) = stat_safe(p) {
+            if st.mtime_ms > max {
+                max = st.mtime_ms;
+            }
+        }
+    }
+    max
+}
+
+pub fn parse_sql_timestamp_ms(raw: &Json) -> Option<i64> {
+    match raw {
+        Json::Num(n) if n.is_finite() => {
+            if *n > 1e12 {
+                Some(*n as i64)
+            } else {
+                Some((*n * 1000.0) as i64)
+            }
+        }
+        Json::Str(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            parse_date_ms(trimmed)
+        }
+        _ => None,
+    }
+}
+
+pub fn read_tail_lines(file_path: &Path, max_bytes: usize) -> Vec<String> {
+    let Ok(mut file) = File::open(file_path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return Vec::new();
+    }
+    let file_len = meta.len();
+    let read_size = (file_len as usize).min(max_bytes);
+    let offset = file_len.saturating_sub(read_size as u64);
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; read_size];
+    let mut total_read = 0usize;
+    while total_read < read_size {
+        match file.read(&mut buf[total_read..]) {
+            Ok(0) => break,
+            Ok(n) => total_read += n,
+            Err(_) => return Vec::new(),
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf[..total_read]).into_owned();
+    if offset > 0 {
+        if let Some(nl) = text.find('\n') {
+            text = text[nl + 1..].to_string();
+        }
+    }
+    text.split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn classify_antigravity_conversations(conversations: &[Json]) -> Json {
+    if conversations.is_empty() {
+        return json_obj! { "working" => false };
+    }
+    let running_count = conversations
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.get("state").and_then(|s| s.get_str("runState")),
+                Some("RUN_STATE_RUNNING") | Some("RUN_STATE_CANCELLING")
+            )
+        })
+        .count();
+    if running_count == 0 {
+        return json_obj! { "working" => false };
+    }
+    let detail = if running_count > 1 {
+        format!("{} active runs", running_count)
+    } else {
+        "Agent running".to_string()
+    };
+    json_obj! {
+        "working" => true,
+        "activeCount" => running_count as i64,
+        "detail" => detail,
+    }
+}
+
+pub fn classify_antigravity_summary_rows(rows: &[Json], now: i64, stale_ms: i64) -> Json {
+    if rows.is_empty() {
+        return json_obj! { "working" => false };
+    }
+    let mut active_count: i64 = 0;
+    let mut has_subagent = false;
+
+    for r in rows {
+        if !r.is_object() {
+            continue;
+        }
+        if json_as_num(r.get("killed")) == Some(1.0) {
+            continue;
+        }
+        let status = r.get_str("status").unwrap_or("");
+        let not_fully_idle = json_as_num(r.get("not_fully_idle")) == Some(1.0);
+        let is_running = status == "CASCADE_RUN_STATUS_RUNNING"
+            || status == "CASCADE_RUN_STATUS_CANCELLING"
+            || not_fully_idle;
+        if !is_running {
+            continue;
+        }
+        if let Some(ts) = r.get("last_modified_time").and_then(parse_sql_timestamp_ms) {
+            if (now - ts) > stale_ms {
+                continue;
+            }
+        }
+        active_count += 1;
+        if json_as_num(r.get("nesting_depth")).unwrap_or(0.0) > 0.0 {
+            has_subagent = true;
+        }
+    }
+
+    if active_count == 0 {
+        return json_obj! { "working" => false };
+    }
+    let detail = if active_count > 1 {
+        format!("{} active runs", active_count)
+    } else if has_subagent {
+        "Task running".to_string()
+    } else {
+        "Agent running".to_string()
+    };
+    json_obj! {
+        "working" => true,
+        "activeCount" => active_count,
+        "detail" => detail,
+    }
+}
+
+pub fn classify_claude_tail(
+    lines: &[String],
+    mtime_ms: i64,
+    now: i64,
+    has_live_session_pid: bool,
+    stale_ms: Option<i64>,
+) -> Json {
+    let effective_stale = if has_live_session_pid {
+        CLAUDE_LIVE_PID_STALE_MS
+    } else {
+        stale_ms.unwrap_or(DEFAULT_STALE_MS)
+    };
+    if mtime_ms <= 0 || (now - mtime_ms) > effective_stale {
+        return json_obj! { "working" => false, "decisive" => true };
+    }
+    if lines.is_empty() {
+        return json_obj! { "working" => false, "decisive" => false };
+    }
+
+    for line in lines.iter().rev() {
+        let Ok(entry) = Json::parse(line) else {
+            continue;
+        };
+        if !entry.is_object() {
+            continue;
+        }
+
+        let typ = entry.get_str("type").unwrap_or("");
+
+        // True end-of-turn markers
+        if typ == "result"
+            || (typ == "system"
+                && entry
+                    .get_str("subtype")
+                    .map(|s| CLAUDE_TERMINAL_SYSTEM_SUBTYPES.contains(&s))
+                    .unwrap_or(false))
+        {
+            return json_obj! { "working" => false, "decisive" => true };
+        }
+
+        if typ == "progress" {
+            return json_obj! { "working" => true, "detail" => "Running tool", "decisive" => true };
+        }
+
+        if typ == "api-request" || typ == "api-request-blob" {
+            return json_obj! { "working" => true, "detail" => "Streaming response", "decisive" => true };
+        }
+
+        if typ == "assistant" {
+            let msg = entry.get("message");
+            let stop_reason_val = msg.and_then(|m| m.get("stop_reason"));
+            let stop_reason = stop_reason_val.and_then(|v| v.as_str());
+            let content = msg
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+                .unwrap_or(&[]);
+            let has_tool_use = content.iter().any(|c| {
+                matches!(
+                    c.get_str("type"),
+                    Some("tool_use") | Some("server_tool_use")
+                )
+            });
+            if stop_reason == Some("tool_use") || has_tool_use {
+                return json_obj! { "working" => true, "detail" => "Running tool", "decisive" => true };
+            }
+            let is_thinking_only = !content.is_empty()
+                && content.iter().all(|c| {
+                    matches!(
+                        c.get_str("type"),
+                        Some("thinking") | Some("redacted_thinking")
+                    )
+                });
+            if is_thinking_only {
+                return json_obj! { "working" => true, "detail" => "Thinking", "decisive" => true };
+            }
+            if let Some(sr) = stop_reason {
+                if CLAUDE_TERMINAL_STOP_REASONS.contains(&sr) {
+                    return json_obj! { "working" => false, "decisive" => true };
+                }
+            }
+            if stop_reason_val.is_none() || stop_reason_val == Some(&Json::Null) {
+                return json_obj! { "working" => true, "detail" => "Generating", "decisive" => true };
+            }
+            return json_obj! { "working" => false, "decisive" => true };
+        }
+
+        if typ == "user" {
+            let content = entry
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+                .unwrap_or(&[]);
+            let is_tool_result = content
+                .iter()
+                .any(|c| c.get_str("type") == Some("tool_result"));
+            return json_obj! {
+                "working" => true,
+                "detail" => if is_tool_result { "Processing tool output" } else { "Thinking" },
+                "decisive" => true,
+            };
+        }
+    }
+
+    json_obj! { "working" => false, "decisive" => false }
+}
+
+pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: i64) -> Json {
+    if mtime_ms <= 0 || (now - mtime_ms) > stale_ms {
+        return json_obj! { "working" => false, "decisive" => true };
+    }
+    if lines.is_empty() {
+        return json_obj! { "working" => false, "decisive" => false };
+    }
+
+    let age_ms = now - mtime_ms;
+    for line in lines.iter().rev() {
+        let Ok(entry) = Json::parse(line) else {
+            continue;
+        };
+        if !entry.is_object() {
+            continue;
+        }
+
+        let typ = entry.get_str("type").unwrap_or("");
+        if typ == "event_msg" {
+            let p_type = entry
+                .get("payload")
+                .and_then(|p| p.get_str("type"))
+                .unwrap_or("");
+            if CODEX_TERMINAL_EVENTS.contains(&p_type) {
+                return json_obj! { "working" => false, "decisive" => true };
+            }
+            if CODEX_ACTIVE_EVENTS.contains(&p_type) {
+                let detail = if p_type.contains("exec")
+                    || p_type.contains("patch")
+                    || p_type.contains("mcp")
+                {
+                    "Running tool"
+                } else if p_type.contains("reason") {
+                    "Reasoning"
+                } else {
+                    "Working"
+                };
+                return json_obj! { "working" => true, "detail" => detail, "decisive" => true };
+            }
+            continue;
+        }
+
+        if typ == "response_item" {
+            let payload = entry.get("payload");
+            let p_type = payload.and_then(|p| p.get_str("type")).unwrap_or("");
+            let role = payload.and_then(|p| p.get_str("role")).unwrap_or("");
+            if p_type == "message" && role == "assistant" {
+                return if age_ms <= 20_000 {
+                    json_obj! { "working" => true, "detail" => "Generating", "decisive" => true }
+                } else {
+                    json_obj! { "working" => false, "decisive" => true }
+                };
+            }
+            if matches!(
+                p_type,
+                "function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+            ) {
+                return json_obj! { "working" => true, "detail" => "Running tool", "decisive" => true };
+            }
+            if p_type == "reasoning" {
+                return json_obj! { "working" => true, "detail" => "Reasoning", "decisive" => true };
+            }
+            return json_obj! { "working" => true, "detail" => "Working", "decisive" => true };
+        }
+
+        if matches!(
+            typ,
+            "turn_context"
+                | "token_usage_record"
+                | "world_state"
+                | "inter_agent_communication_metadata"
+        ) {
+            return if age_ms <= 45_000 {
+                json_obj! { "working" => true, "detail" => "Working", "decisive" => true }
+            } else {
+                json_obj! { "working" => false, "decisive" => true }
+            };
+        }
+    }
+
+    json_obj! { "working" => false, "decisive" => false }
+}
+
+pub fn classify_opencode_message(
+    msg_data: &Json,
+    updated_ms: i64,
+    now: i64,
+    stale_ms: i64,
+) -> Json {
+    if !msg_data.is_object() || updated_ms <= 0 || (now - updated_ms) > stale_ms {
+        return json_obj! { "working" => false };
+    }
+    match msg_data.get_str("role") {
+        Some("assistant") => {
+            let completed = is_truthy(msg_data.get("time").and_then(|t| t.get("completed")));
+            let finish = is_truthy(msg_data.get("finish"));
+            if completed || finish {
+                json_obj! { "working" => false }
+            } else {
+                json_obj! { "working" => true, "detail" => "Generating" }
+            }
+        }
+        Some("user") if (now - updated_ms) <= 25_000 => {
+            json_obj! { "working" => true, "detail" => "Thinking" }
+        }
+        _ => json_obj! { "working" => false },
+    }
+}
+
+pub fn classify_copilot_turn(turn: &Json, now: i64, stale_ms: i64) -> Json {
+    if !turn.is_object() {
+        return json_obj! { "working" => false };
+    }
+    let Some(ts_ms) = turn.get("timestamp").and_then(parse_sql_timestamp_ms) else {
+        return json_obj! { "working" => false };
+    };
+    if (now - ts_ms) > stale_ms {
+        return json_obj! { "working" => false };
+    }
+    let has_user = turn
+        .get_str("user_message")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_assistant = turn
+        .get_str("assistant_response")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_user && !has_assistant {
+        json_obj! { "working" => true, "detail" => "Generating" }
+    } else {
+        json_obj! { "working" => false }
+    }
+}
+
+pub fn classify_copilot_events_tail(
+    lines: &[String],
+    mtime_ms: i64,
+    now: i64,
+    stale_ms: i64,
+) -> Json {
+    if mtime_ms <= 0 || (now - mtime_ms) > stale_ms {
+        return json_obj! { "working" => false, "decisive" => true };
+    }
+    if lines.is_empty() {
+        return json_obj! { "working" => false, "decisive" => false };
+    }
+
+    for line in lines.iter().rev() {
+        let Ok(entry) = Json::parse(line) else {
+            continue;
+        };
+        if !entry.is_object() {
+            continue;
+        }
+        let typ = entry.get_str("type").unwrap_or("");
+        if COPILOT_TERMINAL_EVENTS.contains(&typ) {
+            return json_obj! { "working" => false, "decisive" => true };
+        }
+        if COPILOT_ACTIVE_EVENTS.contains(&typ) {
+            let detail = if typ.starts_with("tool.") {
+                "Running tool"
+            } else {
+                "Working"
+            };
+            return json_obj! { "working" => true, "detail" => detail, "decisive" => true };
+        }
+    }
+    json_obj! { "working" => false, "decisive" => false }
+}
+
+#[derive(Clone, Debug)]
+struct AgHubInfo {
+    pid: u32,
+    csrf_token: String,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+}
+
+struct AgHubQueryResult {
+    email: Option<String>,
+    hub: AgHubInfo,
+    conversations: Vec<Json>,
+}
+
+#[derive(Clone)]
+struct TailCacheEntry {
+    mtime_ms: i64,
+    size: u64,
+    result: Json,
+}
+
+#[derive(Clone)]
+struct ClaudeHotFile {
+    path: PathBuf,
+    mtime_ms: i64,
+    session_id: String,
+    is_subagent: bool,
+}
+
+#[derive(Clone)]
+struct CursorHotFile {
+    path: PathBuf,
+    mtime_ms: i64,
+}
+
+struct ClaudeLiveStatus {
+    status: String,
+    status_updated_at: i64,
+}
+
+struct DbCheckCacheEntry {
+    mtime_ms: i64,
+    result: Json,
+}
+
+struct T3CacheEntry {
+    mtime_ms: i64,
+    at: i64,
+    keys: Vec<String>,
+}
+
+struct WatchedFileList {
+    entries: Vec<(PathBuf, i64)>,
+}
+
+impl WatchedFileList {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, full_path: PathBuf) {
+        let now = now_ms();
+        if let Some(pos) = self.entries.iter().position(|(p, _)| *p == full_path) {
+            self.entries.remove(pos);
+        }
+        self.entries.push((full_path, now));
+        if self.entries.len() > 32 {
+            self.entries.remove(0);
+        }
+    }
+
+    fn prune_and_keys(&mut self, now: i64) -> Vec<PathBuf> {
+        self.entries.retain(|(_, ts)| (now - *ts) <= HOT_WATCH_TTL_MS);
+        self.entries.iter().map(|(p, _)| p.clone()).collect()
+    }
+}
+
+pub struct ActivityTracker {
+    home_dir: PathBuf,
+    cached_ag_hubs: Vec<AgHubInfo>,
+    t3_profiles: HashMap<String, String>,
+    hub_email_cache: HashMap<u32, String>,
+    last_ag_hub_scan: i64,
+
+    // Hot-file caches to keep 2Hz polling near-zero CPU/IO
+    tail_cache: HashMap<PathBuf, TailCacheEntry>,
+    tail_cache_order: Vec<PathBuf>,
+    claude_hot_files: Vec<ClaudeHotFile>,
+    last_claude_scan: i64,
+    cursor_hot_files: Vec<CursorHotFile>,
+    last_cursor_scan: i64,
+    codex_thread_paths: Vec<PathBuf>,
+    last_codex_state_mtime: i64,
+    codex_auth_cache: (i64, Option<String>),
+    db_check_cache: HashMap<String, DbCheckCacheEntry>,
+    t3_cache: Option<T3CacheEntry>,
+
+    // Real-time watcher hint tracking
+    watched_claude_files: Arc<Mutex<WatchedFileList>>,
+    watched_codex_files: Arc<Mutex<WatchedFileList>>,
+    watched_cursor_files: Arc<Mutex<WatchedFileList>>,
+    watchers: Vec<DirWatcher>,
+    hint_pending: Arc<AtomicBool>,
+    disposed: Arc<AtomicBool>,
+}
+
+impl ActivityTracker {
+    pub fn new(home_dir_opt: Option<PathBuf>) -> Self {
+        Self {
+            home_dir: home_dir_opt.unwrap_or_else(home_dir),
+            cached_ag_hubs: Vec::new(),
+            t3_profiles: HashMap::new(),
+            hub_email_cache: HashMap::new(),
+            last_ag_hub_scan: 0,
+            tail_cache: HashMap::new(),
+            tail_cache_order: Vec::new(),
+            claude_hot_files: Vec::new(),
+            last_claude_scan: 0,
+            cursor_hot_files: Vec::new(),
+            last_cursor_scan: 0,
+            codex_thread_paths: Vec::new(),
+            last_codex_state_mtime: 0,
+            codex_auth_cache: (0, None),
+            db_check_cache: HashMap::new(),
+            t3_cache: None,
+            watched_claude_files: Arc::new(Mutex::new(WatchedFileList::new())),
+            watched_codex_files: Arc::new(Mutex::new(WatchedFileList::new())),
+            watched_cursor_files: Arc::new(Mutex::new(WatchedFileList::new())),
+            watchers: Vec::new(),
+            hint_pending: Arc::new(AtomicBool::new(false)),
+            disposed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn schedule_debounced_hint(
+        hint_pending: &Arc<AtomicBool>,
+        disposed: &Arc<AtomicBool>,
+        on_hint: &Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if disposed.load(Ordering::Acquire) {
+            return;
+        }
+        if hint_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending_clone = Arc::clone(hint_pending);
+        let disposed_clone = Arc::clone(disposed);
+        let cb_clone = Arc::clone(on_hint);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(70));
+            pending_clone.store(false, Ordering::Release);
+            if !disposed_clone.load(Ordering::Acquire) {
+                cb_clone();
+            }
+        });
+    }
+
+    fn add_watcher<F>(&mut self, dir_path: &Path, recursive: bool, on_event: F)
+    where
+        F: Fn(&str) + Send + 'static,
+    {
+        if !dir_path.exists() {
+            return;
+        }
+        if let Some(watcher) = watch_dir(dir_path.to_path_buf(), recursive, move |rel: &str| {
+            if !rel.is_empty() {
+                on_event(rel);
+            }
+        }) {
+            self.watchers.push(watcher);
+        }
+    }
+
+    pub fn start_watchers(&mut self, on_hint: Arc<dyn Fn() + Send + Sync>) {
+        self.dispose();
+        self.disposed = Arc::new(AtomicBool::new(false));
+        self.hint_pending = Arc::new(AtomicBool::new(false));
+
+        let supports_recursive = cfg!(windows) || cfg!(target_os = "macos");
+
+        if supports_recursive {
+            let claude_proj = self.home_dir.join(".claude").join("projects");
+            {
+                let base = claude_proj.clone();
+                let watched = Arc::clone(&self.watched_claude_files);
+                let pending = Arc::clone(&self.hint_pending);
+                let disposed = Arc::clone(&self.disposed);
+                let cb = Arc::clone(&on_hint);
+                self.add_watcher(&claude_proj, true, move |rel| {
+                    if rel.ends_with(".jsonl") {
+                        if let Ok(mut list) = watched.lock() {
+                            list.record(base.join(rel));
+                        }
+                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    }
+                });
+            }
+
+            let codex_sessions = self.home_dir.join(".codex").join("sessions");
+            {
+                let base = codex_sessions.clone();
+                let watched = Arc::clone(&self.watched_codex_files);
+                let pending = Arc::clone(&self.hint_pending);
+                let disposed = Arc::clone(&self.disposed);
+                let cb = Arc::clone(&on_hint);
+                self.add_watcher(&codex_sessions, true, move |rel| {
+                    if rel.ends_with(".jsonl") {
+                        if let Ok(mut list) = watched.lock() {
+                            list.record(base.join(rel));
+                        }
+                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    }
+                });
+            }
+
+            let cursor_proj = self.home_dir.join(".cursor").join("projects");
+            {
+                let base = cursor_proj.clone();
+                let watched = Arc::clone(&self.watched_cursor_files);
+                let pending = Arc::clone(&self.hint_pending);
+                let disposed = Arc::clone(&self.disposed);
+                let cb = Arc::clone(&on_hint);
+                self.add_watcher(&cursor_proj, true, move |rel| {
+                    if rel.ends_with(".jsonl") {
+                        if let Ok(mut list) = watched.lock() {
+                            list.record(base.join(rel));
+                        }
+                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    }
+                });
+            }
+        }
+
+        // Watch SQLite WAL directories for instant Codex, Antigravity, Copilot, OpenCode updates
+        {
+            let dir = self.home_dir.join(".codex").join("sqlite");
+            let pending = Arc::clone(&self.hint_pending);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("codex.db") {
+                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                }
+            });
+        }
+        {
+            let dir = self.home_dir.join(".gemini").join("antigravity");
+            let pending = Arc::clone(&self.hint_pending);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("conversation_summaries.db")
+                    || name == "agyhub_summaries_proto.pb"
+                {
+                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                }
+            });
+        }
+        {
+            let dir = self.home_dir.join(".copilot");
+            let pending = Arc::clone(&self.hint_pending);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("session-store.db") {
+                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                }
+            });
+        }
+        {
+            let dir = self
+                .home_dir
+                .join(".local")
+                .join("share")
+                .join("opencode");
+            let pending = Arc::clone(&self.hint_pending);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("opencode.db") {
+                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                }
+            });
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        self.disposed.store(true, Ordering::Release);
+        self.watchers.clear();
+    }
+
+    pub fn set_t3_profiles(&mut self, profiles: HashMap<String, String>) {
+        self.t3_profiles = profiles;
+        self.t3_cache = None;
+    }
+
+    fn get_cached_tail<F>(&mut self, file_path: &Path, st: FileStat, classifier: F) -> Json
+    where
+        F: Fn(&[String]) -> Json,
+    {
+        if let Some(hit) = self.tail_cache.get(file_path) {
+            if hit.mtime_ms == st.mtime_ms && hit.size == st.size {
+                return hit.result.clone();
+            }
+        }
+        let mut lines = read_tail_lines(file_path, TAIL_READ_BYTES);
+        let mut result = classifier(&lines);
+        if result.get_bool("decisive") != Some(true) && (st.size as usize) > TAIL_READ_BYTES {
+            lines = read_tail_lines(file_path, TAIL_FALLBACK_BYTES);
+            result = classifier(&lines);
+        }
+        let key = file_path.to_path_buf();
+        if !self.tail_cache.contains_key(&key) {
+            self.tail_cache_order.push(key.clone());
+        }
+        self.tail_cache.insert(
+            key,
+            TailCacheEntry {
+                mtime_ms: st.mtime_ms,
+                size: st.size,
+                result: result.clone(),
+            },
+        );
+        if self.tail_cache.len() > 96 && !self.tail_cache_order.is_empty() {
+            let oldest = self.tail_cache_order.remove(0);
+            self.tail_cache.remove(&oldest);
+        }
+        result
+    }
+
+    fn get_antigravity_daemon_dirs(&self) -> Vec<PathBuf> {
+        let user_profile = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home_dir.clone());
+        let local_app = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+        let app_data = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+
+        let candidates = [
+            self.home_dir
+                .join(".gemini")
+                .join("antigravity")
+                .join("daemon"),
+            user_profile
+                .join(".gemini")
+                .join("antigravity")
+                .join("daemon"),
+            local_app.join("Antigravity").join("daemon"),
+            app_data.join("Antigravity").join("daemon"),
+            self.home_dir.join(".antigravity").join("daemon"),
+        ];
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for d in candidates {
+            if seen.insert(d.clone()) && d.exists() {
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    fn find_live_antigravity_hubs(&self) -> Vec<AgHubInfo> {
+        let listening = get_listening_tcp_port_pids();
+        let port_owned_by = |port: u16, pid: u32| -> bool {
+            match &listening {
+                Some(map) => map.get(&port).map(|pids| pids.contains(&pid)).unwrap_or(false),
+                None => true,
+            }
+        };
+        let mut live = Vec::new();
+        for dir in self.get_antigravity_daemon_dirs() {
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<(i64, AgHubInfo)> = Vec::new();
+            for entry in read_dir.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with("hub_") || !name_str.ends_with(".json") {
+                    continue;
+                }
+                let full = entry.path();
+                let Some(st) = stat_safe(&full) else {
+                    continue;
+                };
+                let Some(data) = read_json_safe(&full) else {
+                    continue;
+                };
+                let Some(csrf) = data
+                    .get_str("csrfToken")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let Some(pid) = data.get_i64("pid").filter(|&p| p > 0).map(|p| p as u32) else {
+                    continue;
+                };
+                if !is_pid_alive(pid) {
+                    continue;
+                }
+                let http_port = data
+                    .get_i64("httpPort")
+                    .filter(|&p| p > 0 && p <= 65535)
+                    .map(|p| p as u16)
+                    .filter(|&p| port_owned_by(p, pid));
+                let https_port = data
+                    .get_i64("httpsPort")
+                    .filter(|&p| p > 0 && p <= 65535)
+                    .map(|p| p as u16)
+                    .filter(|&p| port_owned_by(p, pid));
+                if http_port.is_none() && https_port.is_none() {
+                    continue;
+                }
+                entries.push((
+                    st.mtime_ms,
+                    AgHubInfo {
+                        pid,
+                        csrf_token: csrf,
+                        http_port,
+                        https_port,
+                    },
+                ));
+            }
+            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            live.extend(entries.into_iter().map(|(_, h)| h));
+        }
+        live
+    }
+
+    fn query_antigravity_hub(&mut self, hub: &AgHubInfo) -> Option<AgHubQueryResult> {
+        let mut attempts: Vec<(u16, bool)> = Vec::new();
+        if let Some(p) = hub.http_port {
+            attempts.push((p, false));
+        }
+        if let Some(p) = hub.https_port {
+            attempts.push((p, true));
+        }
+
+        let list_body = json_obj! {
+            "pageSize" => 25i64,
+            "includeArchived" => false,
+        };
+
+        for (port, use_https) in attempts {
+            let scheme = if use_https { "https" } else { "http" };
+            let url = format!("{}://127.0.0.1:{}{}", scheme, port, RPC_CONVERSATIONS_PATH);
+            let headers = [
+                ("Content-Type", "application/json"),
+                ("Connect-Protocol-Version", "1"),
+                ("x-antigravity-csrf-token", hub.csrf_token.as_str()),
+                ("x-codeium-csrf-token", hub.csrf_token.as_str()),
+            ];
+            let res = json_request("POST", &url, &headers, Some(&list_body), 650, false);
+            if !res.ok {
+                continue;
+            }
+            let parsed = res.json();
+            let Some(convs) = parsed
+                .as_ref()
+                .and_then(|j| j.get("conversations"))
+                .and_then(|c| c.as_array())
+                .map(|a| a.to_vec())
+            else {
+                continue;
+            };
+
+            let mut email = self.hub_email_cache.get(&hub.pid).cloned();
+            if email.is_none() {
+                let user_url = format!("{}://127.0.0.1:{}{}", scheme, port, RPC_USER_STATUS_PATH);
+                let user_body = json_obj! {
+                    "metadata" => json_obj! {
+                        "ideName" => "antigravity",
+                        "extensionName" => "live-usage-watch",
+                        "locale" => "en",
+                    },
+                };
+                let u_headers = [
+                    ("Content-Type", "application/json"),
+                    ("x-codeium-csrf-token", hub.csrf_token.as_str()),
+                ];
+                let u_res = json_request("POST", &user_url, &u_headers, Some(&user_body), 650, false);
+                if u_res.ok {
+                    let u_json = u_res.json();
+                    if let Some(raw_email) = u_json
+                        .as_ref()
+                        .and_then(|j| j.get("userStatus"))
+                        .and_then(|u| u.get_str("email"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let norm = raw_email.to_ascii_lowercase();
+                        self.hub_email_cache.insert(hub.pid, norm.clone());
+                        email = Some(norm);
+                    }
+                }
+            }
+
+            return Some(AgHubQueryResult {
+                email,
+                hub: AgHubInfo {
+                    pid: hub.pid,
+                    csrf_token: hub.csrf_token.clone(),
+                    http_port: if use_https { None } else { Some(port) },
+                    https_port: if use_https { Some(port) } else { None },
+                },
+                conversations: convs,
+            });
+        }
+        None
+    }
+
+    fn check_antigravity_summaries_db(&mut self, now: i64) -> Json {
+        let db_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity")
+            .join("conversation_summaries.db");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        if latest_mtime == 0 || (now - latest_mtime) > AG_DB_STALE_MS {
+            return json_obj! { "working" => false };
+        }
+
+        if let Some(cached) = self.db_check_cache.get("antigravity") {
+            if cached.mtime_ms == latest_mtime {
+                if cached.result.get_bool("working") == Some(true)
+                    && (now - latest_mtime) > AG_DB_STALE_MS
+                {
+                    return json_obj! { "working" => false };
+                }
+                return cached.result.clone();
+            }
+        }
+
+        let mut result = json_obj! { "working" => false };
+        if let Some(db) = SqliteDb::open_readonly(&db_path) {
+            let sql = "SELECT status, not_fully_idle, killed, nesting_depth, last_modified_time \
+                       FROM conversation_summaries \
+                       WHERE killed = 0 \
+                         AND (status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_CANCELLING') \
+                              OR not_fully_idle = 1) \
+                       ORDER BY last_modified_time DESC \
+                       LIMIT 25";
+            if let Ok(rows) = db.query_rows(sql, &[]) {
+                let json_rows: Vec<Json> = rows.iter().map(|r| sql_row_to_json(r)).collect();
+                result = classify_antigravity_summary_rows(&json_rows, now, AG_DB_STALE_MS);
+            }
+        }
+
+        self.db_check_cache.insert(
+            "antigravity".to_string(),
+            DbCheckCacheEntry {
+                mtime_ms: latest_mtime,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+
+    fn merge_antigravity_hub_results(
+        &mut self,
+        live_responding: &[AgHubQueryResult],
+        now: i64,
+    ) -> Json {
+        let mut all_convs: HashMap<String, Json> = HashMap::new();
+        let mut active_accounts: Vec<String> = Vec::new();
+        let mut seen_accounts: HashSet<String> = HashSet::new();
+
+        for r in live_responding {
+            let hub_res = classify_antigravity_conversations(&r.conversations);
+            if hub_res.get_bool("working") == Some(true) {
+                if let Some(ref email) = r.email {
+                    if seen_accounts.insert(email.clone()) {
+                        active_accounts.push(email.clone());
+                    }
+                }
+            }
+            for c in &r.conversations {
+                if let Some(id) = c.get_str("id") {
+                    all_convs.insert(id.to_string(), c.clone());
+                }
+            }
+        }
+
+        let conv_list: Vec<Json> = all_convs.into_values().collect();
+        let rpc_res = classify_antigravity_conversations(&conv_list);
+        let db_res = self.check_antigravity_summaries_db(now);
+
+        let primary_email = live_responding
+            .iter()
+            .find_map(|r| r.email.clone());
+        if db_res.get_bool("working") == Some(true) && active_accounts.is_empty() {
+            if let Some(pe) = primary_email {
+                active_accounts.push(pe);
+            }
+        }
+
+        let rpc_working = rpc_res.get_bool("working") == Some(true);
+        let db_working = db_res.get_bool("working") == Some(true);
+
+        if rpc_working && db_working {
+            let count = rpc_res
+                .get_i64("activeCount")
+                .unwrap_or(1)
+                .max(db_res.get_i64("activeCount").unwrap_or(1));
+            let detail = if count > 1 {
+                format!("{} active runs", count)
+            } else {
+                rpc_res
+                    .get_str("detail")
+                    .or_else(|| db_res.get_str("detail"))
+                    .unwrap_or("Agent running")
+                    .to_string()
+            };
+            return json_obj! {
+                "working" => true,
+                "activeCount" => count,
+                "activeAccountKeys" => active_accounts,
+                "detail" => detail,
+            };
+        }
+
+        let mut base = if rpc_working { rpc_res } else { db_res };
+        if base.get_bool("working") == Some(true) {
+            base.set("activeAccountKeys", Json::from(active_accounts));
+        }
+        base
+    }
+
+    fn active_t3_accounts(&mut self, now: i64) -> Vec<String> {
+        if self.t3_profiles.is_empty() {
+            return Vec::new();
+        }
+        let file = self
+            .home_dir
+            .join(".t3")
+            .join("userdata")
+            .join("statev2.sqlite");
+        let wal = PathBuf::from(format!("{}-wal", file.display()));
+        let mtime = newest_mtime_ms(&[file.clone(), wal]);
+        if mtime == 0 || (now - mtime) > AG_DB_STALE_MS {
+            return Vec::new();
+        }
+        if let Some(ref cached) = self.t3_cache {
+            if cached.mtime_ms == mtime && (now - cached.at) < 2000 {
+                return cached.keys.clone();
+            }
+        }
+
+        let query_res = SqliteDb::open_readonly(&file).and_then(|db| {
+            let sql = "SELECT DISTINCT p.provider_instance_id AS instance \
+                       FROM orchestration_v2_projection_provider_threads p \
+                       WHERE p.driver = 'antigravity' AND p.status = 'active' \
+                         AND EXISTS ( \
+                           SELECT 1 FROM orchestration_v2_projection_provider_turns t \
+                           WHERE t.provider_thread_id = p.provider_thread_id \
+                             AND t.status = 'running' AND t.completed_at IS NULL \
+                         )";
+            db.query_rows(sql, &[]).ok()
+        });
+
+        match query_res {
+            Some(rows) => {
+                let mut keys = Vec::new();
+                for row in &rows {
+                    if let Some(instance) =
+                        SqliteDb::row_get(row, "instance").and_then(|v| v.as_str())
+                    {
+                        let h = short_hash(instance, 64);
+                        if let Some(acct_key) = self.t3_profiles.get(&h) {
+                            keys.push(acct_key.clone());
+                        }
+                    }
+                }
+                self.t3_cache = Some(T3CacheEntry {
+                    mtime_ms: mtime,
+                    at: now,
+                    keys: keys.clone(),
+                });
+                keys
+            }
+            None => {
+                if let Some(ref cached) = self.t3_cache {
+                    if (now - cached.at) < 2000 {
+                        return cached.keys.clone();
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn check_antigravity_ide(&mut self, now: i64) -> Json {
+        let hubs: Vec<AgHubInfo> = self
+            .cached_ag_hubs
+            .iter()
+            .filter(|h| is_pid_alive(h.pid))
+            .cloned()
+            .collect();
+
+        let to_query = if hubs.is_empty() || (now - self.last_ag_hub_scan) >= HUB_RESCAN_MS {
+            self.last_ag_hub_scan = now;
+            let discovered: Vec<AgHubInfo> = self
+                .find_live_antigravity_hubs()
+                .into_iter()
+                .take(6)
+                .collect();
+            if discovered.is_empty() {
+                self.cached_ag_hubs.clear();
+                return json_obj! { "working" => false };
+            }
+            discovered
+        } else {
+            hubs
+        };
+
+        let mut live_responding = Vec::new();
+        for h in &to_query {
+            if let Some(res) = self.query_antigravity_hub(h) {
+                live_responding.push(res);
+            }
+        }
+        self.cached_ag_hubs = live_responding.iter().map(|r| r.hub.clone()).collect();
+        self.merge_antigravity_hub_results(&live_responding, now)
+    }
+
+    pub fn check_antigravity(&mut self, now: i64) -> Json {
+        let ide = self.check_antigravity_ide(now);
+        let t3 = self.active_t3_accounts(now);
+        if t3.is_empty() {
+            return ide;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(arr) = ide.get("activeAccountKeys").and_then(|v| v.as_array()) {
+            for k in arr {
+                if let Some(s) = k.as_str() {
+                    if seen.insert(s.to_string()) {
+                        keys.push(s.to_string());
+                    }
+                }
+            }
+        }
+        for k in &t3 {
+            if seen.insert(k.clone()) {
+                keys.push(k.clone());
+            }
+        }
+        let ide_count = if ide.get_bool("working") == Some(true) {
+            ide.get_i64("activeCount").unwrap_or(0)
+        } else {
+            0
+        };
+        let active_count = ide_count + t3.len() as i64;
+        let detail = if active_count == 1 {
+            "Agent running".to_string()
+        } else {
+            format!("{} active runs", active_count)
+        };
+        json_obj! {
+            "working" => true,
+            "activeAccountKeys" => keys,
+            "activeCount" => active_count,
+            "detail" => detail,
+        }
+    }
+
+    fn get_claude_session_states(
+        &self,
+    ) -> (HashSet<String>, HashSet<String>, HashMap<String, ClaudeLiveStatus>) {
+        let mut live_ids = HashSet::new();
+        let mut dead_ids = HashSet::new();
+        let mut live_statuses = HashMap::new();
+
+        let sess_dir = self.home_dir.join(".claude").join("sessions");
+        let Ok(entries) = fs::read_dir(&sess_dir) else {
+            return (live_ids, dead_ids, live_statuses);
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".json") {
+                continue;
+            }
+            let Some(data) = read_json_safe(&entry.path()) else {
+                continue;
+            };
+            let Some(pid) = data.get_i64("pid").filter(|&p| p > 0).map(|p| p as u32) else {
+                continue;
+            };
+            let sid = match data.get("sessionId") {
+                Some(Json::Str(s)) if !s.is_empty() => s.clone(),
+                Some(Json::Num(n)) if n.is_finite() => (*n as i64).to_string(),
+                _ => continue,
+            };
+            if is_pid_alive(pid) {
+                live_ids.insert(sid.clone());
+                live_statuses.insert(
+                    sid,
+                    ClaudeLiveStatus {
+                        status: data.get_str("status").unwrap_or("").to_string(),
+                        status_updated_at: data.get_i64("statusUpdatedAt").unwrap_or(0),
+                    },
+                );
+            } else {
+                dead_ids.insert(sid);
+            }
+        }
+        (live_ids, dead_ids, live_statuses)
+    }
+
+    fn refresh_claude_hot_files(&mut self, now: i64, force: bool) -> Vec<ClaudeHotFile> {
+        if !force && self.last_claude_scan > 0 && (now - self.last_claude_scan) < DIR_RESCAN_MS {
+            return self.claude_hot_files.clone();
+        }
+        self.last_claude_scan = now;
+        let proj_root = self.home_dir.join(".claude").join("projects");
+        let Ok(dirs) = fs::read_dir(&proj_root) else {
+            self.claude_hot_files.clear();
+            return Vec::new();
+        };
+
+        let cutoff = now - CLAUDE_LIVE_PID_STALE_MS * 2;
+        let mut recent: Vec<ClaudeHotFile> = Vec::new();
+
+        for d in dirs.flatten() {
+            let Ok(ft) = d.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let dp = d.path();
+            let Ok(entries) = fs::read_dir(&dp) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let Ok(eft) = e.file_type() else { continue };
+                let ename = e.file_name().to_string_lossy().into_owned();
+                if eft.is_file() && ename.ends_with(".jsonl") {
+                    let fp = e.path();
+                    if let Some(st) = stat_safe(&fp) {
+                        if st.mtime_ms >= cutoff {
+                            let sid = ename.strip_suffix(".jsonl").unwrap_or(&ename).to_string();
+                            recent.push(ClaudeHotFile {
+                                path: fp,
+                                mtime_ms: st.mtime_ms,
+                                session_id: sid,
+                                is_subagent: false,
+                            });
+                        }
+                    }
+                } else if eft.is_dir() {
+                    let sub_dir = e.path().join("subagents");
+                    let Ok(sub_files) = fs::read_dir(&sub_dir) else {
+                        continue;
+                    };
+                    for sf in sub_files.flatten() {
+                        let sf_name = sf.file_name().to_string_lossy().into_owned();
+                        if !sf_name.ends_with(".jsonl") {
+                            continue;
+                        }
+                        let sfp = sf.path();
+                        if let Some(st) = stat_safe(&sfp) {
+                            if st.mtime_ms >= cutoff {
+                                recent.push(ClaudeHotFile {
+                                    path: sfp,
+                                    mtime_ms: st.mtime_ms,
+                                    session_id: ename.clone(),
+                                    is_subagent: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        recent.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+        recent.truncate(16);
+        self.claude_hot_files = recent.clone();
+        recent
+    }
+
+    pub fn check_claude(&mut self, now: i64) -> Json {
+        let watched_paths = self
+            .watched_claude_files
+            .lock()
+            .map(|mut l| l.prune_and_keys(now))
+            .unwrap_or_default();
+
+        let (live_ids, dead_ids, live_statuses) = self.get_claude_session_states();
+        let known_ids: HashSet<String> = self
+            .claude_hot_files
+            .iter()
+            .map(|f| f.session_id.clone())
+            .collect();
+        let has_unseen_live = live_ids.iter().any(|id| !known_ids.contains(id));
+
+        let scanned = self.refresh_claude_hot_files(now, has_unseen_live);
+
+        let mut candidate_map: HashMap<PathBuf, ClaudeHotFile> = HashMap::new();
+        for item in scanned {
+            candidate_map.insert(item.path.clone(), item);
+        }
+        for wp in watched_paths {
+            if !candidate_map.contains_key(&wp) {
+                let path_str = wp.to_string_lossy();
+                let is_subagent =
+                    path_str.contains("\\subagents\\") || path_str.contains("/subagents/");
+                let session_id = if is_subagent {
+                    wp.parent()
+                        .and_then(|p| p.parent())
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    wp.file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                candidate_map.insert(
+                    wp.clone(),
+                    ClaudeHotFile {
+                        path: wp,
+                        mtime_ms: 0,
+                        session_id,
+                        is_subagent,
+                    },
+                );
+            }
+        }
+
+        let mut active_count: i64 = 0;
+        let mut detail = String::new();
+        let mut counted_sessions: HashSet<String> = HashSet::new();
+
+        for item in candidate_map.values() {
+            let has_live_pid = live_ids.contains(&item.session_id);
+            if !has_live_pid && dead_ids.contains(&item.session_id) {
+                continue;
+            }
+            let Some(st) = stat_safe(&item.path) else {
+                continue;
+            };
+            let stale_ms = if has_live_pid {
+                CLAUDE_LIVE_PID_STALE_MS
+            } else {
+                DEFAULT_STALE_MS
+            };
+            if (now - st.mtime_ms) > stale_ms {
+                continue;
+            }
+
+            let res = self.get_cached_tail(&item.path, st, |lines| {
+                classify_claude_tail(lines, st.mtime_ms, now, has_live_pid, None)
+            });
+            if res.get_bool("working") == Some(true) {
+                active_count += 1;
+                if detail.is_empty() {
+                    detail = if item.is_subagent {
+                        "Subagent running".to_string()
+                    } else {
+                        res.get_str("detail").unwrap_or("Working").to_string()
+                    };
+                }
+                counted_sessions.insert(item.session_id.clone());
+            }
+        }
+
+        // Daemon-era sessions (Claude Code >= 2.1 sdk-cli) report live turn state in their session file
+        for (sid, info) in &live_statuses {
+            if counted_sessions.contains(sid) {
+                continue;
+            }
+            if !CLAUDE_ACTIVE_SESSION_STATUSES.contains(&info.status.as_str()) {
+                continue;
+            }
+            if info.status_updated_at > 0
+                && (now - info.status_updated_at) > CLAUDE_LIVE_PID_STALE_MS
+            {
+                continue;
+            }
+            active_count += 1;
+            if detail.is_empty() && !info.status.is_empty() {
+                let mut chars = info.status.chars();
+                if let Some(first) = chars.next() {
+                    detail = format!("{}{}", first.to_uppercase(), chars.as_str());
+                }
+            }
+        }
+
+        if active_count > 0 {
+            let final_detail = if active_count > 1 {
+                format!("{} active sessions", active_count)
+            } else if detail.is_empty() {
+                "Working".to_string()
+            } else {
+                detail
+            };
+            return json_obj! {
+                "working" => true,
+                "activeCount" => active_count,
+                "detail" => final_detail,
+            };
+        }
+        json_obj! { "working" => false }
+    }
+
+    fn check_codex_sqlite_active(&mut self, now: i64) -> Json {
+        let db_path = self.home_dir.join(".codex").join("sqlite").join("codex.db");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
+            return json_obj! { "working" => false };
+        }
+
+        if let Some(cached) = self.db_check_cache.get("codex_db") {
+            if cached.mtime_ms == latest_mtime {
+                if cached.result.get_bool("working") == Some(true)
+                    && (now - latest_mtime) > DEFAULT_STALE_MS
+                {
+                    return json_obj! { "working" => false };
+                }
+                return cached.result.clone();
+            }
+        }
+
+        let mut result = json_obj! { "working" => false };
+        if let Some(db) = SqliteDb::open_readonly(&db_path) {
+            let cutoff_ms = now - DEFAULT_STALE_MS;
+            let active_turns = db
+                .query_rows(
+                    "SELECT COUNT(*) as cnt FROM active_chat_turns WHERE observed_at_ms >= ?",
+                    &[SqlParam::Int(cutoff_ms)],
+                )
+                .ok()
+                .and_then(|rows| {
+                    rows.first()
+                        .and_then(|r| SqliteDb::row_get(r, "cnt"))
+                        .and_then(|v| v.as_i64())
+                })
+                .unwrap_or(0);
+
+            let active_autos = db
+                .query_rows(
+                    "SELECT COUNT(*) as cnt FROM automation_runs WHERE status IN ('running', 'in_progress') AND updated_at >= ?",
+                    &[SqlParam::Int(cutoff_ms / 1000)],
+                )
+                .ok()
+                .and_then(|rows| {
+                    rows.first()
+                        .and_then(|r| SqliteDb::row_get(r, "cnt"))
+                        .and_then(|v| v.as_i64())
+                })
+                .unwrap_or(0);
+
+            let total = active_turns + active_autos;
+            if total > 0 {
+                let detail = if total > 1 {
+                    format!("{} active threads", total)
+                } else if active_autos > 0 {
+                    "Automation running".to_string()
+                } else {
+                    "Working".to_string()
+                };
+                result = json_obj! {
+                    "working" => true,
+                    "activeCount" => total,
+                    "detail" => detail,
+                };
+            }
+        }
+
+        self.db_check_cache.insert(
+            "codex_db".to_string(),
+            DbCheckCacheEntry {
+                mtime_ms: latest_mtime,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+
+    fn get_codex_recent_thread_paths(&mut self) -> Vec<PathBuf> {
+        let state_db_path = self.home_dir.join(".codex").join("state_5.sqlite");
+        let wal_path = PathBuf::from(format!("{}-wal", state_db_path.display()));
+        let latest_mtime = newest_mtime_ms(&[state_db_path.clone(), wal_path]);
+        if latest_mtime == 0 {
+            return Vec::new();
+        }
+        if latest_mtime == self.last_codex_state_mtime {
+            return self.codex_thread_paths.clone();
+        }
+        self.last_codex_state_mtime = latest_mtime;
+
+        let mut paths = Vec::new();
+        if let Some(db) = SqliteDb::open_readonly(&state_db_path) {
+            if let Ok(rows) = db.query_rows(
+                "SELECT rollout_path FROM threads ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 16",
+                &[],
+            ) {
+                for row in &rows {
+                    if let Some(raw) =
+                        SqliteDb::row_get(row, "rollout_path").and_then(|v| v.as_str())
+                    {
+                        let clean = strip_win_extended_prefix(raw);
+                        if !clean.is_empty() {
+                            paths.push(PathBuf::from(clean));
+                        }
+                    }
+                }
+            }
+        }
+        self.codex_thread_paths = paths.clone();
+        paths
+    }
+
+    fn get_codex_active_account_key(&mut self) -> Option<String> {
+        let auth_path = self.home_dir.join(".codex").join("auth.json");
+        let st = stat_safe(&auth_path)?;
+        if self.codex_auth_cache.0 == st.mtime_ms {
+            return self.codex_auth_cache.1.clone();
+        }
+        let account_key = read_json_safe(&auth_path).and_then(|parsed| {
+            parsed
+                .get("tokens")
+                .and_then(|t| t.get_str("account_id"))
+                .or_else(|| parsed.get_str("accountId"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        });
+        self.codex_auth_cache = (st.mtime_ms, account_key.clone());
+        account_key
+    }
+
+    pub fn check_codex(&mut self, now: i64) -> Json {
+        let watched_paths = self
+            .watched_codex_files
+            .lock()
+            .map(|mut l| l.prune_and_keys(now))
+            .unwrap_or_default();
+
+        let active_key = self.get_codex_active_account_key();
+
+        let mut db_active = self.check_codex_sqlite_active(now);
+        if db_active.get_bool("working") == Some(true) {
+            if let Some(ref k) = active_key {
+                db_active.set("activeAccountKeys", Json::from(vec![k.clone()]));
+            }
+            return db_active;
+        }
+
+        let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
+        for p in watched_paths {
+            candidate_paths.insert(p);
+        }
+        for p in self.get_codex_recent_thread_paths() {
+            candidate_paths.insert(p);
+        }
+
+        let sessions_root = self.home_dir.join(".codex").join("sessions");
+        if sessions_root.exists() {
+            // Cover local today/yesterday + UTC today/yesterday across all UTC-12..UTC+14 offsets
+            let base_days = now.div_euclid(86_400_000);
+            let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
+            for offset in [-2i64, -1, 0, 1] {
+                let (y, m, d) = civil_from_days(base_days + offset);
+                candidate_dirs.insert(
+                    sessions_root
+                        .join(format!("{:04}", y))
+                        .join(format!("{:02}", m))
+                        .join(format!("{:02}", d)),
+                );
+            }
+            for dir in candidate_dirs {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    if e.file_name().to_string_lossy().ends_with(".jsonl") {
+                        candidate_paths.insert(e.path());
+                    }
+                }
+            }
+        }
+
+        let mut active_count: i64 = 0;
+        let mut detail = String::new();
+        for fp in candidate_paths {
+            let Some(st) = stat_safe(&fp) else { continue };
+            if (now - st.mtime_ms) > DEFAULT_STALE_MS {
+                continue;
+            }
+            let res = self.get_cached_tail(&fp, st, |lines| {
+                classify_codex_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
+            });
+            if res.get_bool("working") == Some(true) {
+                active_count += 1;
+                if detail.is_empty() {
+                    detail = res.get_str("detail").unwrap_or("Working").to_string();
+                }
+            }
+        }
+
+        if active_count > 0 {
+            let mut out = json_obj! {
+                "working" => true,
+                "activeCount" => active_count,
+                "detail" => if active_count > 1 {
+                    format!("{} active threads", active_count)
+                } else if detail.is_empty() {
+                    "Working".to_string()
+                } else {
+                    detail
+                },
+            };
+            if let Some(k) = active_key {
+                out.set("activeAccountKeys", Json::from(vec![k]));
+            }
+            return out;
+        }
+        json_obj! { "working" => false }
+    }
+
+    pub fn check_copilot(&mut self, now: i64) -> Json {
+        let cop_dir = self.home_dir.join(".copilot");
+        if !cop_dir.exists() {
+            return json_obj! { "working" => false };
+        }
+
+        // 1. Check recent session-state/*/events.jsonl
+        let ss_dir = cop_dir.join("session-state");
+        if let Ok(entries) = fs::read_dir(&ss_dir) {
+            for d in entries.flatten() {
+                if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let ev_path = d.path().join("events.jsonl");
+                let Some(st) = stat_safe(&ev_path) else {
+                    continue;
+                };
+                if (now - st.mtime_ms) > DEFAULT_STALE_MS {
+                    continue;
+                }
+                let res = self.get_cached_tail(&ev_path, st, |lines| {
+                    classify_copilot_events_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
+                });
+                if res.get_bool("working") == Some(true) {
+                    return res;
+                }
+            }
+        }
+
+        // 2. Check session-store.db only if recently modified (mtime-gated)
+        let db_path = cop_dir.join("session-store.db");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
+            return json_obj! { "working" => false };
+        }
+
+        if let Some(cached) = self.db_check_cache.get("copilot") {
+            if cached.mtime_ms == latest_mtime {
+                if cached.result.get_bool("working") == Some(true)
+                    && (now - latest_mtime) > DEFAULT_STALE_MS
+                {
+                    return json_obj! { "working" => false };
+                }
+                return cached.result.clone();
+            }
+        }
+
+        let mut result = json_obj! { "working" => false };
+        if let Some(db) = SqliteDb::open_readonly(&db_path) {
+            if let Ok(rows) = db.query_rows(
+                "SELECT user_message, assistant_response, timestamp FROM turns ORDER BY id DESC LIMIT 1",
+                &[],
+            ) {
+                if let Some(row) = rows.first() {
+                    let row_json = sql_row_to_json(row);
+                    result = classify_copilot_turn(&row_json, now, DEFAULT_STALE_MS);
+                }
+            }
+        }
+
+        self.db_check_cache.insert(
+            "copilot".to_string(),
+            DbCheckCacheEntry {
+                mtime_ms: latest_mtime,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+
+    fn refresh_cursor_hot_files(&mut self, now: i64) -> Vec<CursorHotFile> {
+        if self.last_cursor_scan > 0 && (now - self.last_cursor_scan) < DIR_RESCAN_MS {
+            return self.cursor_hot_files.clone();
+        }
+        self.last_cursor_scan = now;
+        let proj_root = self.home_dir.join(".cursor").join("projects");
+        let Ok(dirs) = fs::read_dir(&proj_root) else {
+            self.cursor_hot_files.clear();
+            return Vec::new();
+        };
+
+        let cutoff = now - DEFAULT_STALE_MS * 2;
+        let mut recent: Vec<CursorHotFile> = Vec::new();
+
+        for d in dirs.flatten() {
+            if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let sub_candidates = [d.path().join("agent-transcripts"), d.path()];
+            for dir in sub_candidates {
+                let Ok(files) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    if !f.file_name().to_string_lossy().ends_with(".jsonl") {
+                        continue;
+                    }
+                    let fp = f.path();
+                    if let Some(st) = stat_safe(&fp) {
+                        if st.mtime_ms >= cutoff {
+                            recent.push(CursorHotFile {
+                                path: fp,
+                                mtime_ms: st.mtime_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        recent.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+        recent.truncate(8);
+        self.cursor_hot_files = recent.clone();
+        recent
+    }
+
+    pub fn check_cursor(&mut self, now: i64) -> Json {
+        let watched_paths = self
+            .watched_cursor_files
+            .lock()
+            .map(|mut l| l.prune_and_keys(now))
+            .unwrap_or_default();
+
+        let mut paths: HashSet<PathBuf> = self
+            .refresh_cursor_hot_files(now)
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        for p in watched_paths {
+            paths.insert(p);
+        }
+
+        for fp in paths {
+            let Some(st) = stat_safe(&fp) else { continue };
+            if (now - st.mtime_ms) > DEFAULT_STALE_MS {
+                continue;
+            }
+            let res = self.get_cached_tail(&fp, st, |lines| {
+                classify_claude_tail(lines, st.mtime_ms, now, false, None)
+            });
+            if res.get_bool("working") == Some(true) {
+                return res;
+            }
+        }
+        json_obj! { "working" => false }
+    }
+
+    pub fn check_opencode(&mut self, now: i64) -> Json {
+        let db_path = self
+            .home_dir
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db");
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
+            return json_obj! { "working" => false };
+        }
+
+        if let Some(cached) = self.db_check_cache.get("acp:opencode") {
+            if cached.mtime_ms == latest_mtime {
+                if cached.result.get_bool("working") == Some(true)
+                    && (now - latest_mtime) > DEFAULT_STALE_MS
+                {
+                    return json_obj! { "working" => false };
+                }
+                return cached.result.clone();
+            }
+        }
+
+        let mut result = json_obj! { "working" => false };
+        if let Some(db) = SqliteDb::open_readonly(&db_path) {
+            let running_job = db
+                .query_rows(
+                    "SELECT status, time_updated FROM job WHERE status IN ('running', 'in_progress') ORDER BY time_updated DESC LIMIT 1",
+                    &[],
+                )
+                .ok()
+                .and_then(|rows| rows.into_iter().next());
+
+            let job_active = running_job
+                .as_ref()
+                .and_then(|r| SqliteDb::row_get(r, "time_updated"))
+                .and_then(|v| v.as_i64())
+                .map(|tu| tu > 0 && (now - tu) <= DEFAULT_STALE_MS)
+                .unwrap_or(false);
+
+            if job_active {
+                result = json_obj! { "working" => true, "detail" => "Job running" };
+            } else if let Ok(rows) = db.query_rows(
+                "SELECT time_updated, data FROM message ORDER BY time_updated DESC LIMIT 1",
+                &[],
+            ) {
+                if let Some(row) = rows.first() {
+                    let time_updated = SqliteDb::row_get(row, "time_updated")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if let Some(data_str) =
+                        SqliteDb::row_get(row, "data").and_then(|v| v.as_str())
+                    {
+                        if let Ok(parsed) = Json::parse(data_str) {
+                            result = classify_opencode_message(
+                                &parsed,
+                                time_updated,
+                                now,
+                                DEFAULT_STALE_MS,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.db_check_cache.insert(
+            "acp:opencode".to_string(),
+            DbCheckCacheEntry {
+                mtime_ms: latest_mtime,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+
+    pub fn check_provider(&mut self, provider_id: &str, now: i64) -> Json {
+        match provider_id {
+            "antigravity" => self.check_antigravity(now),
+            "claude" => self.check_claude(now),
+            "codex" => self.check_codex(now),
+            "copilot" => self.check_copilot(now),
+            "cursor" => self.check_cursor(now),
+            "acp:opencode" => self.check_opencode(now),
+            _ => json_obj! { "working" => false },
+        }
+    }
+
+    pub fn poll(&mut self, provider_ids: &[String], now: i64) -> Json {
+        let mut seen = HashSet::new();
+        let mut out = Json::object();
+
+        for id in provider_ids {
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let st = self.check_provider(id, now);
+            if st.get_bool("working") == Some(true) {
+                let active_count = st.get_i64("activeCount").filter(|&c| c > 0).unwrap_or(1);
+                let detail = st
+                    .get_str("detail")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Working");
+                let mut payload = json_obj! {
+                    "working" => true,
+                    "activeCount" => active_count,
+                    "detail" => detail,
+                };
+                if let Some(keys) = st.get("activeAccountKeys").and_then(|v| v.as_array()) {
+                    if !keys.is_empty() {
+                        payload.set("activeAccountKeys", Json::Arr(keys.to_vec()));
+                    }
+                }
+                out.set(id.clone(), payload);
+            } else {
+                out.set(id.clone(), json_obj! { "working" => false });
+            }
+        }
+        out
+    }
+}
+
+impl Drop for ActivityTracker {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::parse_date_ms;
+
+    #[test]
+    fn classifies_antigravity_claude_codex_opencode_and_copilot() {
+        let now = parse_date_ms("2026-12-01T18:30:00Z").unwrap();
+
+        // Antigravity ConversationService runState
+        assert_eq!(
+            classify_antigravity_conversations(&[json_obj! {
+                "id" => "1",
+                "state" => json_obj! { "runState" => "RUN_STATE_IDLE" },
+            }])
+            .get_bool("working"),
+            Some(false)
+        );
+        let ag_busy = classify_antigravity_conversations(&[
+            json_obj! { "id" => "1", "state" => json_obj! { "runState" => "RUN_STATE_RUNNING" } },
+            json_obj! { "id" => "2", "state" => json_obj! { "runState" => "RUN_STATE_RUNNING" } },
+            json_obj! { "id" => "3", "state" => json_obj! { "runState" => "RUN_STATE_IDLE" } },
+        ]);
+        assert_eq!(ag_busy.get_bool("working"), Some(true));
+        assert_eq!(ag_busy.get_i64("activeCount"), Some(2));
+
+        // Claude JSONL tail: active tool_use followed by mid-turn metadata stays working
+        let claude_mid_turn = vec![
+            r#"{"type":"user","message":{"role":"user","content":"hi"}}"#.to_string(),
+            r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#.to_string(),
+            r#"{"type":"last-prompt"}"#.to_string(),
+            r#"{"type":"custom-title"}"#.to_string(),
+            r#"{"type":"agent-name"}"#.to_string(),
+            r#"{"type":"session-owner"}"#.to_string(),
+            r#"{"type":"atis-latch"}"#.to_string(),
+            r#"{"type":"attachment"}"#.to_string(),
+        ];
+        assert_eq!(
+            classify_claude_tail(&claude_mid_turn, now - 2000, now, false, None).get_bool("working"),
+            Some(true)
+        );
+
+        // Claude thinking-only assistant block stays working
+        let claude_thinking = vec![
+            r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking"}]}}"#.to_string(),
+        ];
+        assert_eq!(
+            classify_claude_tail(&claude_thinking, now - 1000, now, false, None).get_bool("working"),
+            Some(true)
+        );
+
+        // Claude end_turn + stop_hook_summary + trailing metadata clears to idle
+        let claude_done = vec![
+            r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text"}]}}"#.to_string(),
+            r#"{"type":"attachment"}"#.to_string(),
+            r#"{"type":"system","subtype":"stop_hook_summary"}"#.to_string(),
+            r#"{"type":"last-prompt"}"#.to_string(),
+            r#"{"type":"cost-state"}"#.to_string(),
+        ];
+        assert_eq!(
+            classify_claude_tail(&claude_done, now - 1000, now, false, None).get_bool("working"),
+            Some(false)
+        );
+
+        // Claude staleness with vs without live PID
+        let prog = vec![r#"{"type":"progress"}"#.to_string()];
+        assert_eq!(
+            classify_claude_tail(&prog, now - 6 * 60_000, now, false, None).get_bool("working"),
+            Some(false)
+        );
+        assert_eq!(
+            classify_claude_tail(&prog, now - 6 * 60_000, now, true, None).get_bool("working"),
+            Some(true)
+        );
+
+        // Antigravity summary rows
+        assert_eq!(
+            classify_antigravity_summary_rows(
+                &[json_obj! {
+                    "status" => "CASCADE_RUN_STATUS_IDLE",
+                    "not_fully_idle" => 0i64,
+                    "killed" => 0i64,
+                    "nesting_depth" => 0i64,
+                    "last_modified_time" => "2026-12-01 18:29:59+00:00",
+                }],
+                now,
+                AG_DB_STALE_MS
+            )
+            .get_bool("working"),
+            Some(false)
+        );
+        let ag_sub = classify_antigravity_summary_rows(
+            &[json_obj! {
+                "status" => "CASCADE_RUN_STATUS_IDLE",
+                "not_fully_idle" => 1i64,
+                "killed" => 0i64,
+                "nesting_depth" => 1i64,
+                "last_modified_time" => "2026-12-01 18:29:59+00:00",
+            }],
+            now,
+            AG_DB_STALE_MS,
+        );
+        assert_eq!(ag_sub.get_bool("working"), Some(true));
+        assert_eq!(ag_sub.get_str("detail"), Some("Task running"));
+
+        // Codex rollout JSONL tail
+        let codex_active = vec![
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#.to_string(),
+            r#"{"type":"response_item","payload":{"type":"function_call"}}"#.to_string(),
+        ];
+        assert_eq!(
+            classify_codex_tail(&codex_active, now - 1500, now, DEFAULT_STALE_MS)
+                .get_bool("working"),
+            Some(true)
+        );
+        let codex_done = vec![
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#.to_string(),
+        ];
+        assert_eq!(
+            classify_codex_tail(&codex_done, now - 500, now, DEFAULT_STALE_MS).get_bool("working"),
+            Some(false)
+        );
+
+        // OpenCode message JSON
+        assert_eq!(
+            classify_opencode_message(
+                &json_obj! { "role" => "assistant", "time" => json_obj! { "created" => now - 3000 } },
+                now - 1000,
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_opencode_message(
+                &json_obj! { "role" => "assistant", "time" => json_obj! { "created" => now - 3000, "completed" => now - 500 } },
+                now - 500,
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(false)
+        );
+
+        // Copilot turns & events
+        assert_eq!(
+            classify_copilot_turn(
+                &json_obj! {
+                    "user_message" => "fix bug",
+                    "assistant_response" => Json::Null,
+                    "timestamp" => "2026-12-01T18:29:58.000Z",
+                },
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_copilot_turn(
+                &json_obj! {
+                    "user_message" => "fix bug",
+                    "assistant_response" => "done",
+                    "timestamp" => "2026-12-01T18:29:58.000Z",
+                },
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(false)
+        );
+        assert_eq!(
+            classify_copilot_events_tail(
+                &[r#"{"type":"tool.execution_start"}"#.to_string()],
+                now - 1000,
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_copilot_events_tail(
+                &[r#"{"type":"assistant.turn_end"}"#.to_string()],
+                now - 1000,
+                now,
+                DEFAULT_STALE_MS
+            )
+            .get_bool("working"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn detects_live_claude_and_codex_files_and_clears_when_finished() {
+        let tmp = std::env::temp_dir().join(format!("luw_act_test_{}", now_ms()));
+        let now = now_ms();
+        let (y, m, d) = civil_from_days(now.div_euclid(86_400_000));
+
+        let claude_dir = tmp.join(".claude").join("projects").join("demo-proj");
+        let codex_dir = tmp
+            .join(".codex")
+            .join("sessions")
+            .join(format!("{:04}", y))
+            .join(format!("{:02}", m))
+            .join(format!("{:02}", d));
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let claude_file = claude_dir.join("sess-1.jsonl");
+        let codex_file = codex_dir.join("rollout-1.jsonl");
+        fs::write(&claude_file, "{\"type\":\"progress\"}\n").unwrap();
+        fs::write(
+            &codex_file,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+        )
+        .unwrap();
+
+        let mut tracker = ActivityTracker::new(Some(tmp.clone()));
+        let ids = vec!["claude".to_string(), "codex".to_string()];
+        let busy = tracker.poll(&ids, now_ms());
+        assert_eq!(
+            busy.get("claude").and_then(|v| v.get_bool("working")),
+            Some(true)
+        );
+        assert_eq!(
+            busy.get("codex").and_then(|v| v.get_bool("working")),
+            Some(true)
+        );
+
+        // Append terminal events
+        fs::write(
+            &claude_file,
+            "{\"type\":\"progress\"}\n{\"type\":\"system\",\"subtype\":\"turn_duration\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &codex_file,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+        )
+        .unwrap();
+
+        let idle = tracker.poll(&ids, now_ms());
+        assert_eq!(
+            idle.get("claude").and_then(|v| v.get_bool("working")),
+            Some(false)
+        );
+        assert_eq!(
+            idle.get("codex").and_then(|v| v.get_bool("working")),
+            Some(false)
+        );
+
+        // Live session status check
+        let sess_dir = tmp.join(".claude").join("sessions");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let sess_file = sess_dir.join("current.json");
+        let write_sess = |status: &str| {
+            let now2 = now_ms();
+            let data = json_obj! {
+                "pid" => std::process::id() as i64,
+                "sessionId" => "live-status-1",
+                "status" => status,
+                "statusUpdatedAt" => now2,
+            };
+            fs::write(&sess_file, data.to_string_compact()).unwrap();
+        };
+
+        write_sess("working");
+        let working = tracker.check_claude(now_ms());
+        assert_eq!(working.get_bool("working"), Some(true));
+        assert_eq!(working.get_str("detail"), Some("Working"));
+
+        write_sess("waiting");
+        assert_eq!(tracker.check_claude(now_ms()).get_bool("working"), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reads_tail_lines_truncating_partial_leading_line() {
+        let tmp = std::env::temp_dir().join(format!("luw_tail_test_{}.jsonl", now_ms()));
+        let content = "line-one-very-long\nline-two\nline-three\n";
+        fs::write(&tmp, content).unwrap();
+        let lines = read_tail_lines(&tmp, 22);
+        assert_eq!(lines, vec!["line-two", "line-three"]);
+        let all = read_tail_lines(&tmp, 1024);
+        assert_eq!(all, vec!["line-one-very-long", "line-two", "line-three"]);
+        let _ = fs::remove_file(&tmp);
+    }
+}

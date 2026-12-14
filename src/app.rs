@@ -1,0 +1,1518 @@
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use crate::assets::{app_repo, app_version, support_url};
+use crate::core::account_watcher::AccountWatcher;
+use crate::core::cli::run_cli_probe;
+use crate::core::config::{
+    app_config_dir, default_config_path, renderer_config, ui_alert_threshold,
+    ui_auto_check_updates, ui_auto_fit, ui_launch_at_login, ui_opacity, ui_pinned,
+    ui_poll_seconds, ui_show_antigravity_claude_gpt, ui_theme, update_config,
+};
+use crate::core::engine::{PollOpts, QuotaEngine};
+use crate::core::quota_alerts::QuotaAlerts;
+use crate::core::updater::{run_apply_update_helper, AppUpdater};
+use crate::json::Json;
+use crate::json_obj;
+use crate::time::now_ms;
+use crate::utils::format_account_handle;
+use crate::win32::process::{
+    acquire_single_instance_lock, attach_parent_console, notify_existing_instance,
+    open_external_url, set_launch_at_login,
+};
+use crate::win32::tray::{TrayCommand, TrayMenuState};
+use crate::win32::webview::WebViewEvent;
+use crate::win32::window::{
+    get_window_bounds_for_config, post_ui_task, AppWindow, DipRect, WindowCallbacks,
+    WINDOW_CLASS_NAME, WM_APP_ACTIVATE,
+};
+
+const ACTIVITY_POLL_MS: u64 = 500;
+const UPDATE_STARTUP_DELAY_MS: u64 = 4_000;
+const UPDATE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
+const RUNTIME_LOG_MAX_BYTES: u64 = 128 * 1024;
+const RENDERER_RECOVERY_COOLDOWN_MS: i64 = 30_000;
+
+fn runtime_log_path() -> PathBuf {
+    app_config_dir().join("runtime.log")
+}
+
+fn log_event(event: &str, details: Json) {
+    let path = runtime_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let truncate = fs::metadata(&path)
+        .map(|m| m.len() > RUNTIME_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    let mut obj = match details {
+        Json::Obj(entries) => {
+            let mut out = vec![
+                ("at".to_string(), Json::Str(crate::time::format_iso_utc(now_ms()))),
+                ("pid".to_string(), Json::Num(std::process::id() as f64)),
+                ("event".to_string(), Json::Str(event.to_string())),
+            ];
+            out.extend(entries);
+            Json::Obj(out)
+        }
+        _ => json_obj! {
+            "at" => crate::time::format_iso_utc(now_ms()),
+            "pid" => std::process::id() as i64,
+            "event" => event,
+        },
+    };
+    let line = format!("{}\n", obj.to_string_compact());
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+    let _ = &mut obj;
+}
+
+fn get_lowest_remaining_pct(snapshot: &Json) -> Option<f64> {
+    let providers = snapshot.get("providers")?.as_array()?;
+    let mut lowest: Option<f64> = None;
+    for p in providers {
+        let Some(sections) = p.get("sections").and_then(|s| s.as_array()) else {
+            continue;
+        };
+        for s in sections {
+            let Some(buckets) = s.get("buckets").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            for b in buckets {
+                if b.get("blockedBy")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(rem) = b.get_f64("remainingPct") {
+                    lowest = Some(match lowest {
+                        Some(cur) => cur.min(rem),
+                        None => rem,
+                    });
+                }
+            }
+        }
+    }
+    lowest
+}
+
+fn get_past_due_count(snapshot: &Json) -> usize {
+    snapshot
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| {
+                    p.get("subscription")
+                        .and_then(|s| s.get_str("status"))
+                        == Some("past_due")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn compute_tray_appearance(snapshot: Option<&Json>) -> (&'static str, String) {
+    let Some(snap) = snapshot else {
+        return ("#70EBC0", "Usage Watch".to_string());
+    };
+    let lowest = get_lowest_remaining_pct(snap);
+    let past_due = get_past_due_count(snap);
+    let accent = if past_due > 0 || lowest.map(|v| v < 20.0).unwrap_or(false) {
+        "#FF828C"
+    } else if lowest.map(|v| v < 50.0).unwrap_or(false) {
+        "#FFC471"
+    } else {
+        "#70EBC0"
+    };
+
+    let count = snap
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(low) = lowest {
+        parts.push(format!(
+            "{} provider{} (lowest {}% left)",
+            count,
+            if count == 1 { "" } else { "s" },
+            low.round() as i64
+        ));
+    } else if count > 0 {
+        parts.push(format!(
+            "{} provider{}",
+            count,
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+    if past_due > 0 {
+        parts.push(format!("{} payment due", past_due));
+    }
+    let tooltip = if parts.is_empty() {
+        "Usage Watch".to_string()
+    } else {
+        format!("Usage Watch: {}", parts.join(" · "))
+    };
+    (accent, tooltip)
+}
+
+struct SharedState {
+    engine: Arc<QuotaEngine>,
+    updater: Arc<AppUpdater>,
+    alerts: Mutex<QuotaAlerts>,
+    latest_snapshot: Mutex<Option<Json>>,
+    latest_activity: Mutex<Json>,
+    last_activity_json: Mutex<String>,
+    prev_working_keys: Mutex<HashSet<String>>,
+    prev_ag_active_accounts: Mutex<HashSet<String>>,
+    hwnd: AtomicI64,
+    is_visible: AtomicBool,
+    is_quitting: AtomicBool,
+    poll_in_flight: AtomicBool,
+    quit_reason: Mutex<&'static str>,
+    last_renderer_recovery: AtomicI64,
+    poll_wake: (Mutex<u64>, Condvar),
+    update_wake: (Mutex<u64>, Condvar),
+    activity_wake: (Mutex<u64>, Condvar),
+    post_work_gen: AtomicU64,
+    account_watcher: Mutex<AccountWatcher>,
+}
+
+impl SharedState {
+    fn post_ui(&self, f: impl FnOnce() + Send + 'static) {
+        let h = self.hwnd.load(Ordering::Acquire) as isize;
+        if h != 0 && !self.is_quitting.load(Ordering::Acquire) {
+            post_ui_task(h, f);
+        }
+    }
+
+    fn send_event(&self, win: &Rc<RefCell<AppWindow>>, channel: &str, data: Json) {
+        let msg = json_obj! {
+            "type" => "event",
+            "channel" => channel,
+            "data" => data,
+        };
+        win.borrow().post_web_json(&msg);
+    }
+
+    fn send_reply(
+        &self,
+        win: &Rc<RefCell<AppWindow>>,
+        id: u64,
+        ok: bool,
+        data: Json,
+        error: Option<String>,
+    ) {
+        let msg = json_obj! {
+            "type" => "response",
+            "id" => id as f64,
+            "ok" => ok,
+            "result" => data,
+            "error" => error.map(Json::Str).unwrap_or(Json::Null),
+        };
+        win.borrow().post_web_json(&msg);
+    }
+}
+
+fn push_event_async(state: &Arc<SharedState>, win_holder: &Arc<UiWindowHandle>, channel: &'static str, data: Json) {
+    let win_ptr = win_holder.clone();
+    state.post_ui(move || {
+        win_ptr.with_window(|w| {
+            let msg = json_obj! {
+                "type" => "event",
+                "channel" => channel,
+                "data" => data,
+            };
+            w.borrow().post_web_json(&msg);
+        });
+    });
+}
+
+fn push_reply_async(
+    state: &Arc<SharedState>,
+    win_holder: &Arc<UiWindowHandle>,
+    id: u64,
+    ok: bool,
+    data: Json,
+    error: Option<String>,
+) {
+    let win_ptr = win_holder.clone();
+    state.post_ui(move || {
+        win_ptr.with_window(|w| {
+            let msg = json_obj! {
+                "type" => "response",
+                "id" => id as f64,
+                "ok" => ok,
+                "result" => data,
+                "error" => error.map(Json::Str).unwrap_or(Json::Null),
+            };
+            w.borrow().post_web_json(&msg);
+        });
+    });
+}
+
+// Thread-local holder so UI-thread closures posted via `post_ui_task` can access `Rc<RefCell<AppWindow>>`
+// safely without sending `!Send` `Rc` across threads!
+thread_local! {
+    static UI_WINDOW: RefCell<Option<Rc<RefCell<AppWindow>>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Default)]
+struct UiWindowHandle;
+
+impl UiWindowHandle {
+    fn set(&self, win: Rc<RefCell<AppWindow>>) {
+        UI_WINDOW.with(|slot| {
+            *slot.borrow_mut() = Some(win);
+        });
+    }
+
+    fn clear(&self) {
+        UI_WINDOW.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+
+    fn with_window(&self, f: impl FnOnce(&Rc<RefCell<AppWindow>>)) {
+        UI_WINDOW.with(|slot| {
+            let cloned = slot.borrow().clone();
+            if let Some(w) = cloned {
+                f(&w);
+            }
+        });
+    }
+}
+
+fn publish_snapshot(
+    state: &Arc<SharedState>,
+    win_handle: &Arc<UiWindowHandle>,
+    snapshot: Option<Json>,
+) -> Option<Json> {
+    if let Some(s) = snapshot {
+        *state.latest_snapshot.lock().unwrap() = Some(s);
+    }
+    let raw = state.latest_snapshot.lock().unwrap().clone()?;
+    let cfg = state.engine.get_config();
+    let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
+    let (accent, tooltip) = compute_tray_appearance(Some(&visible));
+    let vis_for_ui = visible.clone();
+    let wh = win_handle.clone();
+    state.post_ui(move || {
+        wh.with_window(|w| {
+            w.borrow().update_tray(accent, &tooltip);
+            let msg = json_obj! {
+                "type" => "event",
+                "channel" => "quota:update",
+                "data" => vis_for_ui,
+            };
+            w.borrow().post_web_json(&msg);
+        });
+    });
+    Some(visible)
+}
+
+fn publish_snapshot_sync(
+    state: &Arc<SharedState>,
+    win: &Rc<RefCell<AppWindow>>,
+) -> Option<Json> {
+    let raw = state.latest_snapshot.lock().unwrap().clone()?;
+    let cfg = state.engine.get_config();
+    let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
+    let (accent, tooltip) = compute_tray_appearance(Some(&visible));
+    win.borrow().update_tray(accent, &tooltip);
+    state.send_event(win, "quota:update", visible.clone());
+    Some(visible)
+}
+
+struct PollFlightGuard<'a>(&'a AtomicBool);
+impl Drop for PollFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn run_poll(
+    state: &Arc<SharedState>,
+    win_handle: &Arc<UiWindowHandle>,
+    opts: PollOpts,
+) -> Option<Json> {
+    // Coalesce redundant non-force background polls while a poll is already in flight
+    // (matches Node's `if (this.inFlight && !opts.force) return this.inFlight`).
+    if !opts.force && state.poll_in_flight.load(Ordering::Acquire) {
+        return state
+            .latest_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| state.engine.visible_snapshot(s, None));
+    }
+    let was_busy = state.poll_in_flight.swap(true, Ordering::AcqRel);
+    let _guard = if !was_busy {
+        Some(PollFlightGuard(&state.poll_in_flight))
+    } else {
+        None
+    };
+
+    push_event_async(state, win_handle, "quota:loading", Json::Bool(true));
+
+    let snap = state.engine.poll(opts);
+    if let Some(act) = snap.get("activity") {
+        let act_json = act.to_string_compact();
+        let mut last = state.last_activity_json.lock().unwrap();
+        if *last != act_json {
+            *last = act_json;
+            *state.latest_activity.lock().unwrap() = act.clone();
+            drop(last);
+            push_event_async(state, win_handle, "activity:update", act.clone());
+        }
+    }
+
+    let visible = publish_snapshot(state, win_handle, Some(snap));
+
+    if let Some(ref vis) = visible {
+        let cfg = state.engine.get_config();
+        let threshold = ui_alert_threshold(&cfg);
+        let provs = vis
+            .get("providers")
+            .and_then(|v| v.as_array())
+            .unwrap_or(&[]);
+        let alert_msg = state.alerts.lock().unwrap().collect(provs, threshold);
+        if let Some(content) = alert_msg {
+            let wh = win_handle.clone();
+            state.post_ui(move || {
+                wh.with_window(|w| {
+                    w.borrow().show_balloon("Usage Watch · Low quota", &content);
+                });
+            });
+        }
+    }
+
+    push_event_async(state, win_handle, "quota:loading", Json::Bool(false));
+    visible
+}
+
+fn run_activity_poll(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>) {
+    if state.is_quitting.load(Ordering::Acquire) || !state.is_visible.load(Ordering::Acquire) {
+        return;
+    }
+    let provider_ids: Option<Vec<String>> = {
+        let guard = state.latest_snapshot.lock().unwrap();
+        guard.as_ref().and_then(|snap| {
+            let arr = snap.get("providers")?.as_array()?;
+            let mut ids: Vec<String> = Vec::new();
+            for p in arr {
+                if let Some(id) = p.get_str("providerType").or_else(|| p.get_str("id")) {
+                    if !ids.iter().any(|x| x == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+            if ids.is_empty() { None } else { Some(ids) }
+        })
+    };
+    let activity = state.engine.poll_activity(provider_ids.as_deref(), now_ms());
+    let serialized = activity.to_string_compact();
+    let changed = {
+        let mut last = state.last_activity_json.lock().unwrap();
+        if *last != serialized {
+            *last = serialized;
+            *state.latest_activity.lock().unwrap() = activity.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        push_event_async(state, win_handle, "activity:update", activity.clone());
+    }
+
+    // Detect working -> idle transitions & finished Antigravity accounts for 1200ms post-work refresh
+    let mut cur_working: HashSet<String> = HashSet::new();
+    let mut cur_ag_accounts: HashSet<String> = HashSet::new();
+    if let Some(entries) = activity.as_object() {
+        for (pid, st) in entries {
+            if st.get_bool("working") == Some(true) {
+                cur_working.insert(pid.clone());
+                if pid == "antigravity" {
+                    if let Some(keys) = st.get("activeAccountKeys").and_then(|v| v.as_array()) {
+                        for k in keys {
+                            if let Some(ks) = k.as_str() {
+                                cur_ag_accounts.insert(ks.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let finished_any = {
+        let mut prev = state.prev_working_keys.lock().unwrap();
+        let stopped = prev.iter().any(|k| !cur_working.contains(k));
+        *prev = cur_working;
+        stopped
+    };
+    let finished_ag = {
+        let mut prev_ag = state.prev_ag_active_accounts.lock().unwrap();
+        let stopped = prev_ag.iter().any(|k| !cur_ag_accounts.contains(k));
+        *prev_ag = cur_ag_accounts;
+        stopped
+    };
+
+    if finished_any || finished_ag {
+        let gen = state.post_work_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            if st.is_quitting.load(Ordering::Acquire) {
+                return;
+            }
+            if st.post_work_gen.load(Ordering::Acquire) != gen {
+                return;
+            }
+            let _ = run_poll(
+                &st,
+                &wh,
+                PollOpts {
+                    force: false,
+                    refresh_antigravity: finished_ag,
+                },
+            );
+        });
+    }
+}
+
+fn apply_window_config(
+    win: &Rc<RefCell<AppWindow>>,
+    cfg: &Json,
+    prev: Option<&Json>,
+) {
+    let pinned = ui_pinned(cfg);
+    let opacity = ui_opacity(cfg);
+    let is_light = ui_theme(cfg) == "light";
+    let launch_at_login = ui_launch_at_login(cfg);
+
+    let prev_pinned = prev.map(ui_pinned);
+    let prev_opacity = prev.map(ui_opacity);
+    let prev_light = prev.map(|p| ui_theme(p) == "light");
+    let prev_login = prev.map(ui_launch_at_login);
+
+    if prev_pinned != Some(pinned) {
+        win.borrow().set_always_on_top(pinned);
+    }
+    if prev_opacity.map(|o| (o - opacity).abs() > 0.001).unwrap_or(true) {
+        win.borrow().set_opacity(opacity);
+    }
+    if prev_light != Some(is_light) {
+        win.borrow().set_theme_bg(is_light);
+    }
+    if let Some(pl) = prev_login {
+        if pl != launch_at_login {
+            let exe = std::env::var_os("PORTABLE_EXECUTABLE_FILE")
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            if let Some(exe_path) = exe {
+                let _ = set_launch_at_login(launch_at_login, &exe_path);
+            }
+        }
+    }
+}
+
+fn trigger_install_update(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>) {
+    let st = state.clone();
+    let wh = win_handle.clone();
+    std::thread::spawn(move || {
+        let st_quit = st.clone();
+        let wh_quit = wh.clone();
+        let _ = st.updater.download_and_apply(Arc::new(move || {
+            *st_quit.quit_reason.lock().unwrap() = "update";
+            st_quit.is_quitting.store(true, Ordering::Release);
+            let wh_q = wh_quit.clone();
+            st_quit.post_ui(move || {
+                wh_q.with_window(|w| w.borrow().quit());
+            });
+        }));
+    });
+}
+
+fn handle_invoke(
+    state: &Arc<SharedState>,
+    win_handle: &Arc<UiWindowHandle>,
+    win: &Rc<RefCell<AppWindow>>,
+    id: u64,
+    channel: String,
+    args: Json,
+) {
+    match channel.as_str() {
+        "app:get-state" => {
+            let cfg = state.engine.get_config();
+            let acp_disc = state.engine.get_acp_discovery();
+            if acp_disc.is_none() {
+                let st = state.clone();
+                let wh = win_handle.clone();
+                std::thread::spawn(move || {
+                    let disc = st.engine.discover_acp(false);
+                    push_event_async(&st, &wh, "acp:updated", disc);
+                    if st.latest_snapshot.lock().unwrap().is_some() {
+                        let _ = run_poll(&st, &wh, PollOpts::default());
+                    }
+                });
+            }
+            let snap = state
+                .latest_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| state.engine.visible_snapshot(s, Some(&cfg)))
+                .unwrap_or(Json::Null);
+            let activity = state.latest_activity.lock().unwrap().clone();
+            let updater_state = state.updater.get_state();
+            let resp = json_obj! {
+                "config" => renderer_config(&cfg),
+                "supportUrl" => support_url().map(Json::Str).unwrap_or(Json::Null),
+                "snapshot" => snap,
+                "acpDiscovery" => acp_disc.unwrap_or(Json::Null),
+                "activity" => activity,
+                "updater" => updater_state,
+            };
+            state.send_reply(win, id, true, resp, None);
+        }
+
+        "updater:check" => {
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let res = st.updater.check_for_updates();
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "updater:apply" => {
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let st_quit = st.clone();
+                let wh_quit = wh.clone();
+                let res = st.updater.download_and_apply(Arc::new(move || {
+                    *st_quit.quit_reason.lock().unwrap() = "update";
+                    st_quit.is_quitting.store(true, Ordering::Release);
+                    let wh_q = wh_quit.clone();
+                    st_quit.post_ui(move || {
+                        wh_q.with_window(|w| w.borrow().quit());
+                    });
+                }));
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "updater:cancel" => {
+            let res = state.updater.cancel_download();
+            state.send_reply(win, id, true, res, None);
+        }
+
+        "quota:refresh" => {
+            let force = args
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let res = run_poll(
+                    &st,
+                    &wh,
+                    PollOpts {
+                        force,
+                        refresh_antigravity: force,
+                    },
+                )
+                .unwrap_or(Json::Null);
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "acp:discover" => {
+            let force = args
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let disc = st.engine.discover_acp(force);
+                push_event_async(&st, &wh, "acp:updated", disc.clone());
+                let _ = run_poll(
+                    &st,
+                    &wh,
+                    PollOpts {
+                        force: true,
+                        refresh_antigravity: true,
+                    },
+                );
+                push_reply_async(&st, &wh, id, true, disc, None);
+            });
+        }
+
+        "acp:probe-agent" => {
+            let agent_id = args.as_str().unwrap_or("").to_string();
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let res = st.engine.probe_acp_agent(&agent_id);
+                if let Some(disc) = res.get("discovery") {
+                    if disc.is_object() {
+                        push_event_async(&st, &wh, "acp:updated", disc.clone());
+                    }
+                }
+                let _ = run_poll(&st, &wh, PollOpts::default());
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "quota:claim-reset" => {
+            let provider_id = args.get_str("providerId").unwrap_or("").to_string();
+            let credit_id = args.get_str("creditId").map(|s| s.to_string());
+            let account_key = args.get_str("accountKey").map(|s| s.to_string());
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let res = st.engine.claim_reset(
+                    &provider_id,
+                    credit_id.as_deref(),
+                    account_key.as_deref(),
+                );
+                if res.get_bool("ok") == Some(true) {
+                    let _ = run_poll(
+                        &st,
+                        &wh,
+                        PollOpts {
+                            force: true,
+                            refresh_antigravity: false,
+                        },
+                    );
+                    let st2 = st.clone();
+                    let wh2 = wh.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        if !st2.is_quitting.load(Ordering::Acquire) {
+                            let _ = run_poll(
+                                &st2,
+                                &wh2,
+                                PollOpts {
+                                    force: true,
+                                    refresh_antigravity: false,
+                                },
+                            );
+                        }
+                    });
+                }
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "account:dismiss" => {
+            let ptype = args.get_str("providerType").unwrap_or("").to_string();
+            let akey = args.get_str("accountKey").unwrap_or("").to_string();
+            let known_in_snap = state
+                .latest_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.get("providers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|p| {
+                        p.get_str("providerType") == Some(ptype.as_str())
+                            && p.get_str("accountKey") == Some(akey.as_str())
+                    })
+                })
+                .unwrap_or(false);
+            let known = known_in_snap || state.engine.has_registry_account(&ptype, &akey);
+            if !known || !state.engine.dismiss_account(&ptype, &akey) {
+                state.send_reply(win, id, true, json_obj! { "ok" => false }, None);
+                return;
+            }
+            let cur_cfg = state.engine.get_config();
+            let mut order_list: Vec<Json> = cur_cfg
+                .get("ui")
+                .and_then(|u| u.get("accountOrder"))
+                .and_then(|o| o.get(&ptype))
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|x| x.as_str() != Some(akey.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut acct_order = Json::object();
+            acct_order.set(ptype.clone(), Json::Arr(std::mem::take(&mut order_list)));
+            let mut acct_subs = Json::object();
+            acct_subs.set(format!("{}:{}", ptype, akey), Json::Null);
+            let patch = json_obj! {
+                "accountSubscriptions" => acct_subs,
+                "ui" => json_obj! { "accountOrder" => acct_order },
+            };
+            let next_cfg = update_config(&patch, Some(&state.engine.config_path));
+            state.send_event(win, "config:updated", renderer_config(&next_cfg));
+
+            let filtered_snap = {
+                let mut guard = state.latest_snapshot.lock().unwrap();
+                if let Some(ref mut snap) = *guard {
+                    if let Some(provs) = snap.get_mut("providers").and_then(|v| v.as_array_mut()) {
+                        provs.retain(|p| {
+                            !(p.get_str("providerType") == Some(ptype.as_str())
+                                && p.get_str("accountKey") == Some(akey.as_str()))
+                        });
+                    }
+                    Some(snap.clone())
+                } else {
+                    None
+                }
+            };
+            if filtered_snap.is_some() {
+                let _ = publish_snapshot(state, win_handle, None);
+            }
+            state.send_reply(win, id, true, json_obj! { "ok" => true }, None);
+        }
+
+        "account:restore" => {
+            let ptype = args.get_str("providerType").unwrap_or("").to_string();
+            let akey = args.get_str("accountKey").unwrap_or("").to_string();
+            let ok = state.engine.restore_account(&ptype, &akey);
+            if !ok {
+                state.send_reply(win, id, true, json_obj! { "ok" => false }, None);
+                return;
+            }
+            let _ = publish_snapshot(state, win_handle, None);
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let _ = run_poll(
+                    &st,
+                    &wh,
+                    PollOpts {
+                        force: true,
+                        refresh_antigravity: true,
+                    },
+                );
+                push_reply_async(&st, &wh, id, true, json_obj! { "ok" => true }, None);
+            });
+        }
+
+        "account:rename" => {
+            let ptype = args.get_str("providerType").unwrap_or("").to_string();
+            let akey = args.get_str("accountKey").unwrap_or("").to_string();
+            let alias = args.get_str("alias").unwrap_or("").to_string();
+            let ok = state.engine.rename_account(&ptype, &akey, &alias);
+            if ok {
+                let clean: String = alias.trim().chars().take(48).collect();
+                let updated = {
+                    let mut guard = state.latest_snapshot.lock().unwrap();
+                    if let Some(ref mut snap) = *guard {
+                        if let Some(provs) = snap.get_mut("providers").and_then(|v| v.as_array_mut()) {
+                            for p in provs.iter_mut() {
+                                if p.get_str("providerType") == Some(ptype.as_str())
+                                    && p.get_str("accountKey") == Some(akey.as_str())
+                                {
+                                    let label = if !clean.is_empty() {
+                                        clean.clone()
+                                    } else {
+                                        let email = p.get_str("accountEmail");
+                                        let fallback = p
+                                            .get_str("accountLabel")
+                                            .or_else(|| p.get_str("name"))
+                                            .unwrap_or("Account");
+                                        format_account_handle(email, None, fallback)
+                                    };
+                                    p.set("accountLabel", Json::Str(label));
+                                    p.set("hasNickname", Json::Bool(!clean.is_empty()));
+                                }
+                            }
+                        }
+                        snap.set("accounts", Json::Arr(state.engine.get_known_accounts()));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    let _ = publish_snapshot_sync(state, win);
+                }
+            }
+            state.send_reply(win, id, true, json_obj! { "ok" => ok }, None);
+        }
+
+        "shell:open-external" => {
+            let ok = args
+                .as_str()
+                .map(open_external_url)
+                .unwrap_or(false);
+            state.send_reply(win, id, true, Json::Bool(ok), None);
+        }
+
+        "config:update" => {
+            let prev = state.engine.get_config();
+            let next = update_config(&args, Some(&state.engine.config_path));
+            apply_window_config(win, &next, Some(&prev));
+            let rcfg = renderer_config(&next);
+            state.send_event(win, "config:updated", rcfg.clone());
+
+            if ui_poll_seconds(&next) != ui_poll_seconds(&prev) {
+                let (lock, cvar) = &state.poll_wake;
+                let mut g = lock.lock().unwrap();
+                *g = g.wrapping_add(1);
+                cvar.notify_all();
+            }
+            if ui_auto_check_updates(&next) != ui_auto_check_updates(&prev) {
+                let (lock, cvar) = &state.update_wake;
+                let mut g = lock.lock().unwrap();
+                *g = g.wrapping_add(1);
+                cvar.notify_all();
+            }
+            if ui_alert_threshold(&next) != ui_alert_threshold(&prev) {
+                let _ = state.alerts.lock().unwrap().collect(&[], 0);
+            }
+
+            let mut needs_full_poll = false;
+            let mut enabled_ids: Vec<String> = Vec::new();
+            let mut sub_changed = false;
+            let mut disabled_ids: HashSet<String> = HashSet::new();
+
+            if let Some(p_patch) = args.get("providers").and_then(|v| v.as_object()) {
+                for (pid, pv) in p_patch {
+                    if pv.get("enabled").is_some() || pv.get("token").is_some() {
+                        if pv.get_bool("enabled") == Some(false) {
+                            disabled_ids.insert(pid.clone());
+                        } else if !enabled_ids.iter().any(|x| x == pid) {
+                            enabled_ids.push(pid.clone());
+                        }
+                    }
+                    if pv.has_key("subscription") {
+                        sub_changed = true;
+                    }
+                }
+            }
+            if args.has_key("accountSubscriptions") {
+                sub_changed = true;
+            }
+            let mut acp_changed = false;
+            if let Some(acp_en) = args
+                .get("acp")
+                .and_then(|a| a.get("enabledAgents"))
+                .and_then(|v| v.as_object())
+            {
+                if !acp_en.is_empty() {
+                    needs_full_poll = true;
+                    acp_changed = true;
+                }
+            }
+            let ag_toggle_changed =
+                ui_show_antigravity_claude_gpt(&next) != ui_show_antigravity_claude_gpt(&prev);
+
+            if !disabled_ids.is_empty() {
+                let mut guard = state.latest_snapshot.lock().unwrap();
+                if let Some(ref mut snap) = *guard {
+                    if let Some(provs) = snap.get_mut("providers").and_then(|v| v.as_array_mut()) {
+                        provs.retain(|p| {
+                            let pt = p
+                                .get_str("providerType")
+                                .or_else(|| p.get_str("id"))
+                                .unwrap_or("");
+                            !disabled_ids.contains(pt)
+                        });
+                    }
+                }
+            }
+            if sub_changed {
+                let mut guard = state.latest_snapshot.lock().unwrap();
+                if let Some(ref mut snap) = *guard {
+                    state.engine.reapply_subscriptions(snap, Some(&next), now_ms());
+                }
+            }
+            if !disabled_ids.is_empty() || sub_changed || ag_toggle_changed || acp_changed {
+                let _ = publish_snapshot_sync(state, win);
+            }
+
+            if !enabled_ids.is_empty() && !needs_full_poll {
+                let has_snap = state.latest_snapshot.lock().unwrap().is_some();
+                if has_snap {
+                    // Fast targeted poll: fetch ONLY the newly-enabled provider(s) without waiting
+                    // for unrelated providers or queueing behind an in-flight background poll.
+                    let st = state.clone();
+                    let wh = win_handle.clone();
+                    std::thread::spawn(move || {
+                        push_event_async(&st, &wh, "quota:loading", Json::Bool(true));
+                        let new_cards = st.engine.poll_subset(&enabled_ids, PollOpts::default());
+                        let id_set: HashSet<&str> =
+                            enabled_ids.iter().map(|s| s.as_str()).collect();
+                        {
+                            let mut guard = st.latest_snapshot.lock().unwrap();
+                            if let Some(ref mut snap) = *guard {
+                                if let Some(provs) =
+                                    snap.get_mut("providers").and_then(|v| v.as_array_mut())
+                                {
+                                    provs.retain(|p| {
+                                        let pt = p
+                                            .get_str("providerType")
+                                            .or_else(|| p.get_str("id"))
+                                            .unwrap_or("");
+                                        !id_set.contains(pt)
+                                    });
+                                    provs.extend(new_cards);
+                                }
+                                snap.set("updatedAt", Json::from(now_ms()));
+                            }
+                        }
+                        let _ = publish_snapshot(&st, &wh, None);
+                        push_event_async(&st, &wh, "quota:loading", Json::Bool(false));
+                    });
+                } else {
+                    needs_full_poll = true;
+                }
+            }
+
+            if needs_full_poll {
+                let st = state.clone();
+                let wh = win_handle.clone();
+                std::thread::spawn(move || {
+                    let _ = run_poll(&st, &wh, PollOpts::default());
+                });
+            }
+
+            state.send_reply(win, id, true, rcfg, None);
+        }
+
+        "window:toggle-pin" => {
+            let cur = state.engine.get_config();
+            let next_pinned = !ui_pinned(&cur);
+            let next = update_config(
+                &json_obj! { "ui" => json_obj! { "pinned" => next_pinned } },
+                Some(&state.engine.config_path),
+            );
+            apply_window_config(win, &next, Some(&cur));
+            let rcfg = renderer_config(&next);
+            state.send_event(win, "config:updated", rcfg.clone());
+            state.send_reply(win, id, true, rcfg, None);
+        }
+
+        "window:hide" => {
+            win.borrow().hide();
+            state.send_reply(win, id, true, Json::Null, None);
+        }
+
+        "window:snap-corner" => {
+            let corner = args.as_str().unwrap_or("top-right");
+            win.borrow().snap_to_corner(corner);
+            state.send_reply(win, id, true, Json::Null, None);
+        }
+
+        "window:fit-height" => {
+            let cfg = state.engine.get_config();
+            let auto_fit_enabled = ui_auto_fit(&cfg);
+            if let Some(h) = args.as_f64() {
+                win.borrow()
+                    .fit_to_height(h.ceil() as i32, false, false, auto_fit_enabled);
+            } else if let Some(h) = args.get_f64("height") {
+                let auto = args.get_bool("auto").unwrap_or(false);
+                let instant = args.get_bool("instant").unwrap_or(false);
+                win.borrow()
+                    .fit_to_height(h.ceil() as i32, auto, instant, auto_fit_enabled);
+            }
+            state.send_reply(win, id, true, Json::Null, None);
+        }
+
+        _ => {
+            state.send_reply(
+                win,
+                id,
+                false,
+                Json::Null,
+                Some(format!("Unknown IPC channel: {}", channel)),
+            );
+        }
+    }
+}
+
+pub fn entry() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Hidden native self-updater atomic swap helper mode
+    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+        let handoff = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+        let code = run_apply_update_helper(handoff);
+        std::process::exit(code);
+    }
+
+    // CLI probe mode (`UsageWatch.exe --probe [--force] [--json]`)
+    if args.iter().any(|a| a == "--probe") {
+        attach_parent_console();
+        let code = run_cli_probe(&args);
+        std::process::exit(code);
+    }
+
+    // Single-instance lock
+    let _single_instance = match acquire_single_instance_lock("Local\\UsageWatchSingleInstance") {
+        Some(guard) => guard,
+        None => {
+            let _ = notify_existing_instance(WINDOW_CLASS_NAME, WM_APP_ACTIVATE);
+            return;
+        }
+    };
+
+    let engine = Arc::new(QuotaEngine::new(true));
+    let win_handle = Arc::new(UiWindowHandle);
+
+    // Updater callback emits `updater:state` to renderer on UI thread and logs transitions
+    let updater_hwnd = Arc::new(AtomicI64::new(0));
+    let updater_wh = win_handle.clone();
+    let updater_hwnd_cb = updater_hwnd.clone();
+    let last_updater_status = Arc::new(Mutex::new(String::new()));
+    let updater = Arc::new(AppUpdater::new(
+        app_version().to_string(),
+        app_repo().to_string(),
+        Arc::new(move |st_json| {
+            if let Some(st_str) = st_json.get_str("status") {
+                let mut last = last_updater_status.lock().unwrap();
+                if *last != st_str {
+                    *last = st_str.to_string();
+                    let ver = st_json.get_str("latestVersion").unwrap_or("");
+                    log_event(
+                        "updater",
+                        json_obj! { "status" => st_str, "version" => ver },
+                    );
+                }
+            }
+            let h = updater_hwnd_cb.load(Ordering::Acquire) as isize;
+            if h != 0 {
+                let wh = updater_wh.clone();
+                post_ui_task(h, move || {
+                    wh.with_window(|w| {
+                        let msg = json_obj! {
+                            "type" => "event",
+                            "channel" => "updater:state",
+                            "data" => st_json,
+                        };
+                        w.borrow().post_web_json(&msg);
+                    });
+                });
+            }
+        }),
+    ));
+
+    let state = Arc::new(SharedState {
+        engine: engine.clone(),
+        updater: updater.clone(),
+        alerts: Mutex::new(QuotaAlerts::new()),
+        latest_snapshot: Mutex::new(None),
+        latest_activity: Mutex::new(Json::object()),
+        last_activity_json: Mutex::new(String::new()),
+        prev_working_keys: Mutex::new(HashSet::new()),
+        prev_ag_active_accounts: Mutex::new(HashSet::new()),
+        hwnd: AtomicI64::new(0),
+        is_visible: AtomicBool::new(false),
+        is_quitting: AtomicBool::new(false),
+        poll_in_flight: AtomicBool::new(false),
+        quit_reason: Mutex::new("system"),
+        last_renderer_recovery: AtomicI64::new(0),
+        poll_wake: (Mutex::new(0), Condvar::new()),
+        update_wake: (Mutex::new(0), Condvar::new()),
+        activity_wake: (Mutex::new(0), Condvar::new()),
+        post_work_gen: AtomicU64::new(0),
+        account_watcher: Mutex::new(AccountWatcher::new(None)),
+    });
+
+    let cfg = engine.get_config();
+    let saved_bounds = cfg
+        .get("ui")
+        .and_then(|u| u.get("bounds"))
+        .and_then(DipRect::from_json);
+    let initial_bounds = get_window_bounds_for_config(saved_bounds);
+    let pinned = ui_pinned(&cfg);
+    let opacity = ui_opacity(&cfg);
+    let is_light = ui_theme(&cfg) == "light";
+    let devtools = std::env::var("USAGE_WATCH_DEVTOOLS").ok().as_deref() == Some("1");
+
+    // Wire window callbacks
+    let cb_state_wv = state.clone();
+    let cb_wh_wv = win_handle.clone();
+    let on_webview_event = Box::new(move |ev: WebViewEvent| match ev {
+        WebViewEvent::Ready => {
+            cb_wh_wv.with_window(|w| {
+                let cfg_now = cb_state_wv.engine.get_config();
+                w.borrow().set_always_on_top(ui_pinned(&cfg_now));
+                w.borrow().show_and_focus();
+            });
+            let _ = cb_state_wv.updater.confirm_startup();
+            log_event(
+                "window-ready",
+                json_obj! { "version" => app_version() },
+            );
+        }
+        WebViewEvent::Invoke { id, channel, args } => {
+            cb_wh_wv.with_window(|w| {
+                handle_invoke(&cb_state_wv, &cb_wh_wv, w, id, channel, args);
+            });
+        }
+        WebViewEvent::StartDrag => {
+            cb_wh_wv.with_window(|w| w.borrow().start_drag());
+        }
+        WebViewEvent::StartResize(edge) => {
+            cb_wh_wv.with_window(|w| w.borrow().start_resize(&edge));
+        }
+        WebViewEvent::ProcessFailed(kind) => {
+            if cb_state_wv.is_quitting.load(Ordering::Acquire) {
+                return;
+            }
+            let now = now_ms();
+            let prev = cb_state_wv.last_renderer_recovery.load(Ordering::Acquire);
+            log_event("renderer-exit", json_obj! { "kind" => kind as i64 });
+            if now - prev >= RENDERER_RECOVERY_COOLDOWN_MS {
+                cb_state_wv
+                    .last_renderer_recovery
+                    .store(now, Ordering::Release);
+                cb_wh_wv.with_window(|w| w.borrow().reload_webview());
+            }
+        }
+    });
+
+    let cb_state_tray = state.clone();
+    let cb_wh_tray = win_handle.clone();
+    let on_tray_command = Box::new(move |cmd: TrayCommand| match cmd {
+        TrayCommand::ToggleWindow => {
+            cb_wh_tray.with_window(|w| {
+                if w.borrow().is_visible() {
+                    w.borrow().hide();
+                } else {
+                    w.borrow().show_and_focus();
+                }
+            });
+        }
+        TrayCommand::TogglePin => {
+            let cur = cb_state_tray.engine.get_config();
+            let next_pinned = !ui_pinned(&cur);
+            let next = update_config(
+                &json_obj! { "ui" => json_obj! { "pinned" => next_pinned } },
+                Some(&cb_state_tray.engine.config_path),
+            );
+            cb_wh_tray.with_window(|w| {
+                apply_window_config(w, &next, Some(&cur));
+                cb_state_tray.send_event(w, "config:updated", renderer_config(&next));
+            });
+        }
+        TrayCommand::SnapCorner(corner) => {
+            cb_wh_tray.with_window(|w| w.borrow().snap_to_corner(corner));
+        }
+        TrayCommand::RefreshNow => {
+            let st = cb_state_tray.clone();
+            let wh = cb_wh_tray.clone();
+            std::thread::spawn(move || {
+                let _ = run_poll(
+                    &st,
+                    &wh,
+                    PollOpts {
+                        force: true,
+                        refresh_antigravity: true,
+                    },
+                );
+            });
+        }
+        TrayCommand::DiscoverAcp => {
+            let st = cb_state_tray.clone();
+            let wh = cb_wh_tray.clone();
+            std::thread::spawn(move || {
+                let disc = st.engine.discover_acp(true);
+                push_event_async(&st, &wh, "acp:updated", disc);
+                let _ = run_poll(
+                    &st,
+                    &wh,
+                    PollOpts {
+                        force: true,
+                        refresh_antigravity: true,
+                    },
+                );
+            });
+        }
+        TrayCommand::UpdateAction => {
+            cb_wh_tray.with_window(|w| w.borrow().show_and_focus());
+            let u = cb_state_tray.updater.get_state();
+            if u.get_bool("canAutoUpdate") == Some(true) {
+                trigger_install_update(&cb_state_tray, &cb_wh_tray);
+            } else if let Some(url) = u.get_str("releaseUrl").filter(|s| !s.is_empty()) {
+                let _ = open_external_url(url);
+            }
+        }
+        TrayCommand::CheckUpdates => {
+            let st = cb_state_tray.clone();
+            std::thread::spawn(move || {
+                let _ = st.updater.check_for_updates();
+            });
+        }
+        TrayCommand::Quit => {
+            *cb_state_tray.quit_reason.lock().unwrap() = "tray";
+            cb_state_tray.is_quitting.store(true, Ordering::Release);
+            cb_wh_tray.with_window(|w| w.borrow().quit());
+        }
+    });
+
+    let cb_wh_balloon = win_handle.clone();
+    let on_balloon_click = Box::new(move || {
+        cb_wh_balloon.with_window(|w| w.borrow().show_and_focus());
+    });
+
+    let cfg_path_bounds = default_config_path();
+    let on_bounds_changed = Box::new(move |rect: DipRect| {
+        let _ = update_config(
+            &json_obj! { "ui" => json_obj! { "bounds" => rect.to_json() } },
+            Some(&cfg_path_bounds),
+        );
+    });
+
+    let cb_state_vis = state.clone();
+    let on_visibility_changed = Box::new(move |visible: bool| {
+        cb_state_vis.is_visible.store(visible, Ordering::Release);
+        if visible {
+            let st_hint = cb_state_vis.clone();
+            cb_state_vis.engine.start_activity_watchers(Arc::new(move || {
+                let (lock, cvar) = &st_hint.activity_wake;
+                let mut g = lock.lock().unwrap();
+                *g = g.wrapping_add(1);
+                cvar.notify_all();
+            }));
+            let (lock, cvar) = &cb_state_vis.activity_wake;
+            let mut g = lock.lock().unwrap();
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        } else {
+            if !cb_state_vis.is_quitting.load(Ordering::Acquire) {
+                log_event("hidden", Json::object());
+            }
+            cb_state_vis.engine.stop_activity_watchers();
+        }
+    });
+
+    let cb_state_menu = state.clone();
+    let cb_wh_menu = win_handle.clone();
+    let on_query_tray_state = Box::new(move || {
+        let mut visible = cb_state_menu.is_visible.load(Ordering::Acquire);
+        cb_wh_menu.with_window(|w| {
+            visible = w.borrow().is_visible();
+        });
+        let cfg_now = cb_state_menu.engine.get_config();
+        let u = cb_state_menu.updater.get_state();
+        TrayMenuState {
+            window_visible: visible,
+            pinned: ui_pinned(&cfg_now),
+            updater_status: u.get_str("status").unwrap_or("idle").to_string(),
+            latest_version: u.get_str("latestVersion").map(|s| s.to_string()),
+            can_auto_update: u.get_bool("canAutoUpdate").unwrap_or(false),
+            release_url: u.get_str("releaseUrl").unwrap_or("").to_string(),
+        }
+    });
+
+    let cb_state_quit = state.clone();
+    let on_before_quit = Box::new(move || {
+        let reason = *cb_state_quit.quit_reason.lock().unwrap();
+        log_event("quitting", json_obj! { "reason" => reason });
+        cb_state_quit.is_quitting.store(true, Ordering::Release);
+        cb_state_quit.engine.stop_activity_watchers();
+        cb_state_quit.account_watcher.lock().unwrap().dispose();
+        let _ = cb_state_quit.updater.cancel_download();
+        for pair in [
+            &cb_state_quit.poll_wake,
+            &cb_state_quit.update_wake,
+            &cb_state_quit.activity_wake,
+        ] {
+            let mut g = pair.0.lock().unwrap();
+            *g = g.wrapping_add(1);
+            pair.1.notify_all();
+        }
+    });
+
+    let callbacks = WindowCallbacks {
+        on_webview_event,
+        on_tray_command,
+        on_balloon_click,
+        on_bounds_changed,
+        on_visibility_changed,
+        on_query_tray_state,
+        on_before_quit,
+    };
+
+    let window = match AppWindow::create(
+        initial_bounds,
+        pinned,
+        opacity,
+        is_light,
+        devtools,
+        callbacks,
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            log_event("startup-error", json_obj! { "error" => err.clone() });
+            show_error_box("Usage Watch", &format!("Failed to start Usage Watch:\n\n{}", err));
+            return;
+        }
+    };
+
+    let hwnd = window.borrow().hwnd();
+    state.hwnd.store(hwnd as i64, Ordering::Release);
+    updater_hwnd.store(hwnd as i64, Ordering::Release);
+    win_handle.set(window.clone());
+
+    // Initial quota poll on background thread
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            let _ = run_poll(&st, &wh, PollOpts::default());
+        });
+    }
+
+    // Periodic quota poll loop (respects dynamic pollSeconds changes immediately via Condvar)
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            loop {
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                let secs = ui_poll_seconds(&st.engine.get_config()).max(15) as u64;
+                let (lock, cvar) = &st.poll_wake;
+                let g = lock.lock().unwrap();
+                let gen = *g;
+                let (g2, res) = cvar.wait_timeout(g, Duration::from_secs(secs)).unwrap();
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                if res.timed_out() && *g2 == gen {
+                    drop(g2);
+                    let _ = run_poll(&st, &wh, PollOpts::default());
+                }
+            }
+        });
+    }
+
+    // Periodic activity poll loop (500ms while visible, sleeps while hidden, wakes immediately on fs hint)
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            loop {
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                let visible = st.is_visible.load(Ordering::Acquire);
+                let (lock, cvar) = &st.activity_wake;
+                let g = lock.lock().unwrap();
+                if visible {
+                    drop(cvar.wait_timeout(g, Duration::from_millis(ACTIVITY_POLL_MS)));
+                } else {
+                    drop(cvar.wait(g));
+                }
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                if st.is_visible.load(Ordering::Acquire) {
+                    run_activity_poll(&st, &wh);
+                }
+            }
+        });
+    }
+
+    // Periodic update check loop (4s startup delay + every 6h when enabled)
+    {
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let mut first = true;
+            loop {
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                let enabled = ui_auto_check_updates(&st.engine.get_config());
+                let wait_ms = if !enabled {
+                    UPDATE_INTERVAL_MS
+                } else if first {
+                    UPDATE_STARTUP_DELAY_MS
+                } else {
+                    UPDATE_INTERVAL_MS
+                };
+                let (lock, cvar) = &st.update_wake;
+                let g = lock.lock().unwrap();
+                let (_g2, res) = cvar.wait_timeout(g, Duration::from_millis(wait_ms)).unwrap();
+                if st.is_quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                if res.timed_out() && ui_auto_check_updates(&st.engine.get_config()) {
+                    first = false;
+                    let _ = st.updater.check_for_updates();
+                } else if !res.timed_out() {
+                    first = true;
+                }
+            }
+        });
+    }
+
+    // Account file watcher -> force refresh on local account switch
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        state
+            .account_watcher
+            .lock()
+            .unwrap()
+            .start(Arc::new(move |_reason| {
+                if st.is_quitting.load(Ordering::Acquire) {
+                    return;
+                }
+                let st2 = st.clone();
+                let wh2 = wh.clone();
+                std::thread::spawn(move || {
+                    let _ = run_poll(
+                        &st2,
+                        &wh2,
+                        PollOpts {
+                            force: true,
+                            refresh_antigravity: true,
+                        },
+                    );
+                });
+            }));
+    }
+
+    // Run Win32 message loop until quit
+    window.borrow().run_message_loop();
+    win_handle.clear();
+}
+
+fn show_error_box(title: &str, text: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, u_type: u32) -> i32;
+    }
+    let t = crate::win32::process::to_wide(title);
+    let m = crate::win32::process::to_wide(text);
+    unsafe {
+        MessageBoxW(0, m.as_ptr(), t.as_ptr(), 0x10); // MB_ICONERROR
+    }
+}

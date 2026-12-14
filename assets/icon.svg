@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Usage Watch">
+  <title>Usage Watch</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#162038"/>
+      <stop offset="55%" stop-color="#0E1422"/>
+      <stop offset="100%" stop-color="#07090F"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="20" y1="12" x2="236" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+    </linearGradient>
+    <clipPath id="tile-clip"><rect x="4" y="4" width="248" height="248" rx="56"/></clipPath>
+    <linearGradient id="shimmer" x1="0" y1="0" x2="210" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="38%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow-cyan" cx="76" cy="172" r="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-amber" cx="134" cy="134" r="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-mint" cx="186" cy="162" r="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bar-cyan" x1="66" y1="196" x2="94" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="bar-amber" x1="116" y1="196" x2="148" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="55%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FEF08A"/>
+    </linearGradient>
+    <linearGradient id="bar-mint" x1="168" y1="196" x2="196" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#6EE7B7"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile-clip)">
+    <circle cx="76" cy="172" r="74" fill="url(#glow-cyan)"/>
+    <circle cx="134" cy="134" r="84" fill="url(#glow-amber)"/>
+    <circle cx="186" cy="162" r="70" fill="url(#glow-mint)"/>
+    <polygon points="0,0 256,0 256,96 0,210" fill="url(#shimmer)"/>
+  </g>
+
+  <line x1="66" y1="194" x2="92" y2="86" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="27" stroke-linecap="round"/>
+  <line x1="66" y1="194" x2="92" y2="86" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="24" stroke-linecap="round"/>
+  <line x1="66" y1="194" x2="78.48" y2="142.16" stroke="url(#bar-cyan)" stroke-width="24" stroke-linecap="round"/>
+  <line x1="61.9" y1="186.5" x2="71.9" y2="145.0" stroke="#FFFFFF" stroke-opacity="0.36" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="78.48" cy="142.16" r="4.6" fill="#E0F2FE"/>
+
+  <line x1="116" y1="194" x2="146" y2="62" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="29" stroke-linecap="round"/>
+  <line x1="116" y1="194" x2="146" y2="62" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="26" stroke-linecap="round"/>
+  <line x1="116" y1="194" x2="138.8" y2="93.68" stroke="url(#bar-amber)" stroke-width="26" stroke-linecap="round"/>
+  <line x1="111.5" y1="186.0" x2="131.6" y2="97.5" stroke="#FFFFFF" stroke-opacity="0.36" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="138.8" cy="93.68" r="5.0" fill="#FEF9C3"/>
+
+  <line x1="168" y1="194" x2="194" y2="86" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="27" stroke-linecap="round"/>
+  <line x1="168" y1="194" x2="194" y2="86" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="24" stroke-linecap="round"/>
+  <line x1="168" y1="194" x2="184.64" y2="124.88" stroke="url(#bar-mint)" stroke-width="24" stroke-linecap="round"/>
+  <line x1="163.9" y1="186.5" x2="178.1" y2="127.7" stroke="#FFFFFF" stroke-opacity="0.36" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="184.64" cy="124.88" r="4.6" fill="#D1FAE5"/>
+
+  <rect x="5" y="5" width="246" height="246" rx="55" fill="none" stroke="url(#rim)" stroke-width="1.8"/>
+</svg>

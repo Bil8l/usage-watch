@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self';" />
+  <title>Usage Watch</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell" id="app-shell">
+    <header class="topbar">
+      <div class="topbar-drag">
+        <svg class="brand-logo" width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="bl-c" x1="5" y1="20" x2="8" y2="8" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#0284C7"/><stop offset="100%" stop-color="#7DD3FC"/>
+            </linearGradient>
+            <linearGradient id="bl-a" x1="11" y1="20" x2="14" y2="5" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#EA580C"/><stop offset="55%" stop-color="#F59E0B"/><stop offset="100%" stop-color="#FEF08A"/>
+            </linearGradient>
+            <linearGradient id="bl-m" x1="17" y1="20" x2="20" y2="8" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#059669"/><stop offset="100%" stop-color="#6EE7B7"/>
+            </linearGradient>
+          </defs>
+          <g class="brand-tracks" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" opacity=".18">
+            <line x1="5" y1="19.5" x2="7.8" y2="8.2"/>
+            <line x1="11" y1="19.5" x2="14.2" y2="5.4"/>
+            <line x1="17" y1="19.5" x2="19.8" y2="8.2"/>
+          </g>
+          <g class="brand-fills" stroke-width="3.2" stroke-linecap="round">
+            <path d="M5 19.5 L6.4 13.8" stroke="url(#bl-c)"/>
+            <path d="M11 19.5 L13.4 9.0" stroke="url(#bl-a)"/>
+            <path d="M17 19.5 L18.8 12.2" stroke="url(#bl-m)"/>
+          </g>
+        </svg>
+        <h1 class="app-title">Usage Watch</h1>
+        <span class="sync-meta" id="sync-meta" data-tip="Last refresh time"></span>
+      </div>
+      <div class="topbar-actions" role="toolbar" aria-label="Window controls">
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-pin"
+          aria-label="Pin window on top"
+          aria-pressed="true"
+          data-tip="Pin on top (Ctrl+P)"
+        >
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#pin"/></svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-refresh"
+          aria-label="Refresh usage now"
+          data-tip="Refresh now (Ctrl+R)"
+        >
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#refresh-cw"/></svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-settings"
+          aria-label="Open settings"
+          aria-expanded="false"
+          aria-controls="settings-view"
+          data-tip="Settings (Ctrl+,)"
+        >
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#settings-2"/></svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-hide"
+          aria-label="Hide to system tray"
+          data-tip="Hide to tray"
+        >
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#minus"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="update-banner" id="update-banner" role="status" aria-live="polite" hidden>
+      <div class="update-banner-row">
+        <span class="update-banner-text" id="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button type="button" class="btn-update-cta" id="btn-update-action">Update</button>
+          <button type="button" class="btn-update-dismiss" id="btn-update-dismiss" aria-label="Dismiss update notice" data-tip="Dismiss">×</button>
+        </div>
+      </div>
+      <div class="update-progress" id="update-progress" hidden>
+        <div class="update-progress-fill" id="update-progress-fill"></div>
+      </div>
+    </div>
+
+    <main class="content" id="main-view">
+      <div class="state-box" id="loading-state">
+        <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
+        <p class="state-title">Checking local sessions…</p>
+        <p class="state-sub">Looking for connected AI tools.</p>
+      </div>
+      <div class="provider-list" id="provider-list" hidden></div>
+      <div class="state-box" id="empty-state" hidden>
+        <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#panels-top-left"/></svg>
+        <p class="state-title">No providers to show</p>
+        <p class="state-sub">Choose a provider in Settings or sign in through your local AI tool.</p>
+        <div class="state-actions">
+          <button type="button" class="btn-small" id="btn-empty-settings">Settings</button>
+          <button type="button" class="btn-small btn-secondary" id="btn-empty-discover">Scan ACP</button>
+        </div>
+      </div>
+    </main>
+
+    <div class="claim-overlay" id="claim-overlay" role="dialog" aria-modal="true" aria-labelledby="claim-overlay-title" hidden>
+      <div class="claim-sheet" id="claim-sheet"></div>
+    </div>
+
+    <div class="claim-overlay" id="sub-overlay" role="dialog" aria-modal="true" aria-labelledby="sub-overlay-title" hidden>
+      <div class="claim-sheet sub-sheet" id="sub-sheet"></div>
+    </div>
+
+    <div class="claim-overlay" id="manage-overlay" role="dialog" aria-modal="true" aria-labelledby="manage-title" hidden>
+      <div class="claim-sheet">
+        <div class="claim-head">
+          <h2 class="claim-title" id="manage-title"></h2>
+          <button type="button" class="icon-btn" id="manage-close" aria-label="Close dialog"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#x"/></svg></button>
+        </div>
+        <p class="claim-sub" id="manage-description"></p>
+        <select class="sub-cycle-select" id="manage-options" aria-label="Replacement" hidden></select>
+        <p class="manage-status" id="manage-status" role="status"></p>
+        <div class="claim-actions">
+          <button class="btn-xs" type="button" id="manage-submit"></button>
+          <button class="btn-xs btn-ghost" type="button" id="manage-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <section class="settings-panel" id="settings-view" aria-label="Settings" hidden>
+      <div class="settings-header" id="settings-header">
+        <div class="settings-title-wrap">
+          <h2 class="settings-title">Settings</h2>
+          <span class="autosave-note" id="autosave-note" aria-live="polite"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-settings-fit" aria-label="Fit to this tab" data-tip="Fit to this tab">
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#maximize"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings" data-tip="Back (Esc)">
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#x"/></svg>
+        </button>
+      </div>
+
+      <nav class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
+        <button type="button" class="settings-tab is-active" role="tab" id="tab-btn-accounts" data-settings-tab="accounts" aria-selected="true" aria-controls="tab-pane-accounts"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#users-round"/></svg>Accounts</button>
+        <button type="button" class="settings-tab" role="tab" id="tab-btn-preferences" data-settings-tab="preferences" aria-selected="false" aria-controls="tab-pane-preferences"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#sliders-horizontal"/></svg>Preferences</button>
+        <button type="button" class="settings-tab" role="tab" id="tab-btn-agents" data-settings-tab="agents" aria-selected="false" aria-controls="tab-pane-agents"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#bot"/></svg>Agents</button>
+      </nav>
+
+      <div class="settings-body" id="settings-body">
+        <div class="settings-grid" id="settings-grid">
+          <section class="settings-tab-pane" id="tab-pane-accounts" role="tabpanel" aria-labelledby="tab-btn-accounts">
+            <div class="settings-sec">
+              <div class="settings-sec-head">
+                <span class="settings-sec-label">Providers</span>
+                <span class="settings-hint">Select a dot to edit color</span>
+              </div>
+              <div class="provider-chips-grid" id="provider-toggles"></div>
+              <div id="provider-tint-drawer"></div>
+            </div>
+            <div class="accounts-matrix" id="accounts-matrix">
+              <label class="va-row ag-models-row" for="check-ag-models">
+                Show Claude &amp; GPT models
+                <input type="checkbox" id="check-ag-models" class="toggle-switch" role="switch" />
+              </label>
+            </div>
+          </section>
+
+          <section class="settings-tab-pane" id="tab-pane-preferences" role="tabpanel" aria-labelledby="tab-btn-preferences" hidden>
+            <div class="settings-sec">
+              <div class="settings-sec-head">
+                <span class="settings-sec-label">Display</span>
+              </div>
+              <div class="settings-list">
+                <div class="pref-list-row">
+                  <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#monitor"/></svg>Theme</span>
+                  <div class="pill-seg" role="group" aria-label="Color theme">
+                    <button type="button" class="seg-btn" data-setting="theme" data-value="dark"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#moon"/></svg>Dark</button>
+                    <button type="button" class="seg-btn" data-setting="theme" data-value="light"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#sun"/></svg>Light</button>
+                  </div>
+                </div>
+                <div class="pref-list-row">
+                  <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#percent"/></svg>Show quota</span>
+                  <div class="pill-seg" role="group" aria-label="Percentage scale">
+                    <button type="button" class="seg-btn" data-setting="displayMode" data-value="remaining">Left</button>
+                    <button type="button" class="seg-btn" data-setting="displayMode" data-value="used">Used</button>
+                  </div>
+                </div>
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="check-autofit"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#maximize"/></svg>Auto-fit main view</label>
+                  <input type="checkbox" id="check-autofit" class="toggle-switch" role="switch" />
+                </div>
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="input-opacity"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#blend"/></svg>Opacity</label>
+                  <div class="pref-opacity-inline">
+                    <input type="range" id="input-opacity" min="20" max="100" step="2" value="96" class="modern-range" />
+                    <span class="pref-val-readout tabular" id="opacity-val">96%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-sec">
+              <div class="settings-sec-head">
+                <span class="settings-sec-label">System</span>
+              </div>
+              <div class="settings-list">
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="select-poll"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#clock-3"/></svg>Refresh interval</label>
+                  <div class="modern-select-wrap">
+                    <select id="select-poll" class="modern-select">
+                      <option value="30">30 sec</option>
+                      <option value="45">45 sec</option>
+                      <option value="60">1 min</option>
+                      <option value="120">2 min</option>
+                      <option value="300">5 min</option>
+                    </select>
+                    <svg class="modern-select-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 6.2L8 9.8L11.5 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
+                </div>
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="check-login"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#power"/></svg>Start with Windows</label>
+                  <input type="checkbox" id="check-login" class="toggle-switch" role="switch" />
+                </div>
+                <div class="pref-list-row">
+                  <div class="pref-update-left">
+                    <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#download"/></svg>Updates <span class="version-badge tabular" id="app-version"></span></span>
+                    <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
+                  </div>
+                  <div class="updater-inline-btns" id="updater-settings-row">
+                    <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
+                    <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-tab-pane" id="tab-pane-agents" role="tabpanel" aria-labelledby="tab-btn-agents" hidden>
+            <div class="settings-sec">
+              <div class="settings-sec-head">
+                <span class="settings-sec-label">ACP Agents</span>
+                <button type="button" class="btn-discover" id="btn-acp-discover">Scan</button>
+              </div>
+              <div class="settings-list acp-panel-box">
+                <p class="acp-summary" id="acp-summary">Scan for installed CLI agents.</p>
+                <div class="acp-list" id="acp-list"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <div class="control-tip" id="control-tip" role="tooltip" hidden></div>
+
+    <div class="overflow-bar" id="overflow-bar" hidden>
+      <button type="button" class="overflow-btn" id="btn-scroll-more" aria-label="Scroll down to view more">
+        <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-down"/></svg><span id="overflow-text">More below</span>
+      </button>
+      <button type="button" class="overflow-fit" id="btn-fit-height" data-tip="Fit to content">Fit</button>
+    </div>
+  </div>
+
+  <script src="billing_dates.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
