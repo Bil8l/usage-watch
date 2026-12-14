@@ -12,7 +12,8 @@ if not os.getenv("CI"):
     sys.exit("Run only on a disposable CI machine")
 root = Path(__file__).resolve().parents[1]
 mac = sys.platform == "darwin"
-with tempfile.TemporaryDirectory(prefix="uw-restart-") as tmp:
+# WebView2 can hold the working directory after the native window exits.
+with tempfile.TemporaryDirectory(prefix="uw-restart-", ignore_cleanup_errors=os.name == "nt") as tmp:
     work = Path(tmp).resolve()
     for name in ("src", "ui", "assets"):
         shutil.copytree(root / name, work / name)
@@ -109,4 +110,4 @@ with tempfile.TemporaryDirectory(prefix="uw-restart-") as tmp:
         time.sleep(.1)
     else:
         print(log.read_text() if log.exists() else "No startup log")
-        raise RuntimeError("Update restart not confirmed")
+        raise RuntimeError(f"Update restart not confirmed, original exit code {proc.poll()}")

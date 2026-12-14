@@ -1534,4 +1534,14 @@ pub fn entry() {
     // Run native UI event loop until quit
     window.borrow().run_message_loop();
     win_handle.clear();
+    #[cfg(target_os = "linux")]
+    if *state.quit_reason.lock().unwrap() == "update" {
+        // GTK and the application's shutdown callbacks have finished. Detached
+        // provider workers may still be using native libraries. Avoid racing
+        // their process-wide exit handlers during the updater handoff.
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(0) }
+    }
 }
