@@ -57,6 +57,12 @@
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
       if (tab.dataset.settingsTab === 'preferences') {
+        const support = document.getElementById('support-row');
+        const expected = (await window.usageWatch.getState()).supportUrl;
+        check(support.hidden === !expected, 'support button visibility');
+        if (expected) {
+          check(expected.startsWith('https://') && document.getElementById('btn-support').offsetWidth > 0, 'support link');
+        }
         const analytics = document.getElementById('check-analytics');
         check(!analytics.checked && analytics.offsetWidth > 0, 'analytics default');
         for (const expected of [true, false]) {

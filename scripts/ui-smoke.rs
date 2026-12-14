@@ -32,6 +32,7 @@ fn main() {
                             return;
                         }
                         "app:get-state" => json_obj! {
+                            "supportUrl" => usage_watch::assets::support_url().map(Json::Str).unwrap_or(Json::Null),
                             "analytics" => json_obj! { "region" => "EU", "enabled" => false },
                             "config" => default_config(),
                             "architecture" => std::env::consts::ARCH,

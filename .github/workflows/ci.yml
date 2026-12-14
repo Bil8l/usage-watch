@@ -9,6 +9,7 @@ on:
   workflow_call:
 
 env:
+  UW_SUPPORT_URL: https://ko-fi.com/X8X41GBE8P
   UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
   UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
 

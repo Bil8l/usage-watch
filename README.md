@@ -86,4 +86,10 @@ The [release workflow](.github/workflows/release.yml) calls the same build and t
 
   Packaging creates the standalone executable and portable archive. Install `dpkg`, `rpm` and `libarchive-tools` on Debian to produce all three native packages. Install `pacman-package-manager` and run `bash scripts/verify-linux.sh` to check the outputs. CI builds on Debian 12 for both CPU architectures.
 
+## Support Usage Watch
+
+Usage Watch is free. If it helps you, you can leave Bil8l a one-time tip.
+
+[![Support Bil8l on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X8X41GBE8P)
+
 [MIT License](LICENSE)
