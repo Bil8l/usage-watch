@@ -123,8 +123,6 @@ jobs:
         run: cargo test --locked
       - name: Exercise native window, icons, settings and quota layout
         run: python3 scripts/test-ui.py
-      - name: Verify updater shutdown and native relaunch
-        run: python scripts/test-restart.py
       - name: Build release binary
         run: cargo build --locked --release
       - name: Verify updater shutdown and native relaunch
