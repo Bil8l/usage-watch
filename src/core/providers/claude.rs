@@ -505,7 +505,6 @@ pub struct ClaudeProvider {
     pub cache_path: PathBuf,
     pub profile_cache_path: PathBuf,
     pub backoff_path: PathBuf,
-    pub token_cache_path: PathBuf,
 }
 
 impl ClaudeProvider {
@@ -520,7 +519,6 @@ impl ClaudeProvider {
         let cache_path = cache_dir.join("claude_usage.json");
         let profile_cache_path = cache_dir.join("claude_profile.json");
         let backoff_path = cache_dir.join("claude_backoff.json");
-        let token_cache_path = cache_dir.join("claude_desktop_token.json");
         Self {
             cache_dir,
             home_dir,
@@ -528,7 +526,6 @@ impl ClaudeProvider {
             cache_path,
             profile_cache_path,
             backoff_path,
-            token_cache_path,
         }
     }
 
@@ -617,26 +614,8 @@ impl ClaudeProvider {
         })
     }
 
-    fn read_desktop_token(&self, ignore_cache: bool) -> Option<AuthCredential> {
+    fn read_desktop_token(&self) -> Option<AuthCredential> {
         let now = now_ms();
-        if !ignore_cache {
-            if let Some(cached) = read_json_safe(&self.token_cache_path) {
-                if let Some(tok) = non_empty_str(cached.get_str("token")) {
-                    let exp_ok = cached
-                        .get_i64("expiresAt")
-                        .map(|e| e <= 0 || e > now + 60_000)
-                        .unwrap_or(true);
-                    if exp_ok {
-                        return Some(AuthCredential {
-                            token: tok.to_string(),
-                            plan: "Desktop".to_string(),
-                            expired: false,
-                        });
-                    }
-                }
-            }
-        }
-
         let home = self.effective_home();
         let desktop_dir = if cfg!(windows) {
             let app_data = if self.home_dir.is_some() {
@@ -703,12 +682,7 @@ impl ClaudeProvider {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)))
         });
-        let (_, best_exp, best_tok) = candidates.remove(0);
-        let cache_obj = json_obj! {
-            "token" => best_tok.clone(),
-            "expiresAt" => best_exp,
-        };
-        write_json_safe(&self.token_cache_path, &cache_obj);
+        let (_, _, best_tok) = candidates.remove(0);
         Some(AuthCredential {
             token: best_tok,
             plan: "Desktop".to_string(),
@@ -716,7 +690,7 @@ impl ClaudeProvider {
         })
     }
 
-    fn resolve_auth(&self, ignore_cache: bool) -> Option<AuthCredential> {
+    fn resolve_auth(&self) -> Option<AuthCredential> {
         if let Some(ref tok) = self.explicit_token {
             return Some(AuthCredential {
                 token: tok.clone(),
@@ -725,7 +699,7 @@ impl ClaudeProvider {
             });
         }
         self.read_credentials_file()
-            .or_else(|| self.read_desktop_token(ignore_cache))
+            .or_else(|| self.read_desktop_token())
     }
 
     fn get_claude_cli_version(&self) -> String {
@@ -796,15 +770,14 @@ impl ClaudeProvider {
             }
         }
 
-        let Some(auth) = self.resolve_auth(false) else {
+        let Some(auth) = self.resolve_auth() else {
             return cached.and_then(|c| c.get("data").cloned());
         };
 
         let mut res = self.call_profile_api(&auth.token);
         if (res.status == 401 || res.status == 403) && self.explicit_token.is_none() {
-            let _ = fs::remove_file(&self.token_cache_path);
             self.try_cli_token_refresh();
-            if let Some(fresh_auth) = self.resolve_auth(true) {
+            if let Some(fresh_auth) = self.resolve_auth() {
                 if fresh_auth.token != auth.token {
                     res = self.call_profile_api(&fresh_auth.token);
                 }
@@ -1410,7 +1383,7 @@ impl ClaudeProvider {
             );
         }
 
-        let Some(auth) = self.resolve_auth(false) else {
+        let Some(auth) = self.resolve_auth() else {
             return self.from_cache(
                 registry,
                 Some("cached"),
@@ -1424,9 +1397,8 @@ impl ClaudeProvider {
         let mut res = self.call_usage_api(&auth.token);
 
         if (res.status == 401 || res.status == 403) && self.explicit_token.is_none() {
-            let _ = fs::remove_file(&self.token_cache_path);
             self.try_cli_token_refresh();
-            if let Some(fresh_auth) = self.resolve_auth(true) {
+            if let Some(fresh_auth) = self.resolve_auth() {
                 if fresh_auth.token != auth.token {
                     res = self.call_usage_api(&fresh_auth.token);
                 }

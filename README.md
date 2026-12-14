@@ -45,7 +45,7 @@ Open **Settings → Accounts** to choose providers, rename accounts, and track r
 
 ## Privacy
 
-Usage Watch reads local sessions and contacts enabled providers for usage data. It stores settings and encrypted account data (Windows DPAPI, macOS Keychain, Linux Secret Service) in `~/.config/LiveUsageWatch` (`%USERPROFILE%\.config\LiveUsageWatch` on Windows). Keep that folder private.
+Usage Watch reads local sessions and contacts enabled providers for usage data. Keep its settings and cache folder private. See [Privacy and connections](PRIVACY.md), [Report a security concern](SECURITY.md) and [Uninstall and remove data](UNINSTALL.md).
 
 ## Development
 

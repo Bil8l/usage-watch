@@ -832,7 +832,6 @@ fn write_macos_keychain_password(service: &str, account: &str, secret: &str) -> 
         Path::new("/usr/bin/security"),
         &[
             "add-generic-password",
-            "-U",
             "-s",
             service,
             "-a",
@@ -886,57 +885,83 @@ fn write_linux_secret(label: &str, attr_key: &str, attr_val: &str, secret: &str)
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
+// A failed read must never be treated as permission to rotate a vault key.
+#[cfg(any(not(windows), test))]
+fn resolve_vault_key(
+    lookup: Result<Option<String>, ()>,
+    can_create: impl FnOnce() -> bool,
+    store: impl FnOnce(&str) -> bool,
+) -> Option<Vec<u8>> {
+    if let Some(encoded) = lookup.ok()? {
+        let key = base64_decode(&encoded)?;
+        return (key.len() == 32 && base64_encode(&key) == encoded).then_some(key);
+    }
+    if !can_create() {
+        return None;
+    }
+    let key = random_bytes(32);
+    store(&base64_encode(&key)).then_some(key)
+}
+
+#[cfg(any(not(windows), test))]
+fn vault_lookup(status: Option<i32>, timed_out: bool, out: &str, err: &str, missing: i32)
+    -> Result<Option<String>, ()>
+{
+    if timed_out {
+        return Err(());
+    }
+    match status {
+        Some(0) => Ok(Some(out.trim_end_matches(&['\r', '\n'][..]).to_owned())),
+        Some(code) if code == missing && out.is_empty() && (code == 44 || err.is_empty()) => Ok(None),
+        _ => Err(()),
+    }
+}
+
 #[cfg(not(windows))]
-fn load_or_create_unix_master_key() -> Option<&'static [u8]> {
-    use std::sync::OnceLock;
-    static MASTER_KEY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    MASTER_KEY
-        .get_or_init(|| {
+fn load_unix_master_key(create: bool) -> Option<&'static [u8]> {
+    use std::sync::{Mutex, OnceLock};
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    let _guard = INIT.lock().ok()?;
+    if let Some(key) = KEY.get() {
+        return Some(key);
+    }
+    #[cfg(target_os = "macos")]
+    let (cmd, missing) = (crate::platform::process::run_hidden_cmd(
+        Path::new("/usr/bin/security"),
+        &["find-generic-password", "-s", "UsageWatch", "-a", "token-vault-key", "-w"],
+        None, &[], 2500, false,
+    ), 44);
+    #[cfg(target_os = "linux")]
+    let (cmd, missing) = (crate::platform::process::run_hidden_cmd(
+        Path::new("secret-tool"), &["lookup", "application", "usage-watch-vault"],
+        None, &[], 2000, false,
+    ), 1);
+    let key = resolve_vault_key(
+        vault_lookup(cmd.status, cmd.timed_out, &cmd.stdout, &cmd.stderr, missing),
+        || {
+            if !create {
+                return false;
+            }
+            // A locked collection can look empty. Never provision over saved ciphertext.
+            let registry = crate::core::config::default_cache_dir().join("accounts_registry.json");
+            match std::fs::read_to_string(registry) {
+                Ok(raw) => crate::json::Json::parse(&raw).ok().is_some_and(|data| {
+                    data.get("accounts").and_then(|a| a.as_object()).is_some_and(|entries| {
+                        entries.iter().all(|(_, entry)| entry.get("encryptedToken").is_none())
+                    })
+                }),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        },
+        |encoded| {
             #[cfg(target_os = "macos")]
-            {
-                if let Some(b64) =
-                    read_macos_keychain_password("UsageWatch", Some("token-vault-key"))
-                {
-                    if let Some(key) = base64_decode(&b64) {
-                        if key.len() == 32 {
-                            return Some(key);
-                        }
-                    }
-                }
-                let new_key = random_bytes(32);
-                let b64 = base64_encode(&new_key);
-                if write_macos_keychain_password("UsageWatch", "token-vault-key", &b64) {
-                    return Some(new_key);
-                }
-                None
-            }
+            return write_macos_keychain_password("UsageWatch", "token-vault-key", encoded);
             #[cfg(target_os = "linux")]
-            {
-                if let Some(b64) = read_linux_secret("application", "usage-watch-vault") {
-                    if let Some(key) = base64_decode(&b64) {
-                        if key.len() == 32 {
-                            return Some(key);
-                        }
-                    }
-                }
-                let new_key = random_bytes(32);
-                let b64 = base64_encode(&new_key);
-                if write_linux_secret(
-                    "Usage Watch Account Vault",
-                    "application",
-                    "usage-watch-vault",
-                    &b64,
-                ) {
-                    return Some(new_key);
-                }
-                None
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                None
-            }
-        })
-        .as_deref()
+            return write_linux_secret("Usage Watch Account Vault", "application", "usage-watch-vault", encoded);
+        },
+    )?;
+    Some(KEY.get_or_init(|| key))
 }
 
 /// Checks if the platform OS secret vault (DPAPI / Keychain / Secret Service) is usable.
@@ -947,7 +972,7 @@ pub fn os_secret_available() -> bool {
     }
     #[cfg(not(windows))]
     {
-        load_or_create_unix_master_key().is_some()
+        load_unix_master_key(true).is_some()
     }
 }
 
@@ -959,7 +984,7 @@ pub fn os_secret_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
     }
     #[cfg(not(windows))]
     {
-        let key = load_or_create_unix_master_key()?;
+        let key = load_unix_master_key(true)?;
         let iv = random_bytes(12);
         let (ct, tag) = aes_256_gcm_encrypt(key, &iv, plaintext)?;
         let mut out = Vec::with_capacity(3 + 12 + ct.len() + 16);
@@ -982,7 +1007,7 @@ pub fn os_secret_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
         if ciphertext.len() < 3 + 12 + 16 || &ciphertext[0..3] != b"UW1" {
             return None;
         }
-        let key = load_or_create_unix_master_key()?;
+        let key = load_unix_master_key(false)?;
         let iv = &ciphertext[3..15];
         let ct = &ciphertext[15..ciphertext.len() - 16];
         let tag = &ciphertext[ciphertext.len() - 16..];
@@ -1060,5 +1085,28 @@ mod tests {
         let orig = b"Usage Watch v1.5.0\x00\xff";
         let enc = base64_encode(orig);
         assert_eq!(base64_decode(&enc).unwrap(), orig);
+    }
+}
+
+#[test]
+fn vault_failures_preserve_the_existing_key() {
+    for lookup in [
+        vault_lookup(Some(1), true, "", "", 1),
+        vault_lookup(Some(1), false, "", "denied", 1),
+        vault_lookup(None, false, "", "", 44),
+        vault_lookup(Some(36), false, "", "locked", 44),
+        vault_lookup(Some(0), false, "malformed", "", 1),
+        vault_lookup(Some(0), false, "", "", 44),
+    ] {
+        assert!(resolve_vault_key(lookup, || true, |_| panic!("unexpected write")).is_none());
+    }
+    for code in [1, 44] {
+        let missing = vault_lookup(Some(code), false, "", "", code);
+        assert_eq!(missing, Ok(None));
+        assert!(resolve_vault_key(missing.clone(), || false, |_| panic!("overwrite")).is_none());
+        let mut saved = String::new();
+        let key = resolve_vault_key(missing, || true, |s| { saved = s.into(); true }).unwrap();
+        let restored = resolve_vault_key(Ok(Some(saved)), || false, |_| panic!("rotate")).unwrap();
+        assert_eq!(key, restored);
     }
 }

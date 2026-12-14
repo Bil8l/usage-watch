@@ -50,6 +50,28 @@ pub struct QuotaEngine {
     poll_lock: Mutex<()>,
 }
 
+fn remove_legacy_desktop_cache(cache: &std::path::Path) {
+    if cache.file_name().is_some() && !cache.is_symlink() {
+        let _ = std::fs::remove_file(cache.join("claude_desktop_token.json"));
+    }
+}
+
+#[test]
+fn remove_only_legacy_token_cache() {
+    let dir = std::env::temp_dir().join(format!("uw-legacy-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let old = dir.join("claude_desktop_token.json");
+    let keep = dir.join("accounts_registry.json");
+    std::fs::write(&old, b"fake").unwrap();
+    std::fs::write(&keep, b"keep").unwrap();
+    remove_legacy_desktop_cache(&dir);
+    remove_legacy_desktop_cache(&dir);
+    assert!(!old.exists());
+    assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+    std::fs::remove_file(keep).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 impl QuotaEngine {
     pub fn new(use_dpapi: bool) -> Self {
         let storage: Option<Box<dyn TokenStorage>> = if use_dpapi {
@@ -57,7 +79,10 @@ impl QuotaEngine {
         } else {
             None
         };
-        Self::with_paths(default_config_path(), default_cache_dir(), None, storage)
+        let cache = default_cache_dir();
+        // Retire the old app-owned plaintext cache even when Claude is disabled.
+        remove_legacy_desktop_cache(&cache);
+        Self::with_paths(default_config_path(), cache, None, storage)
     }
 
     pub fn with_paths(
