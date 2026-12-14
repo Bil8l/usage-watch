@@ -230,12 +230,17 @@
                 </div>
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="select-alert">Alert when low</label>
-                  <select id="select-alert" class="sub-cycle-select">
-                    <option value="0">Off</option>
-                    <option value="10">10% left</option>
-                    <option value="20">20% left</option>
-                    <option value="30">30% left</option>
-                  </select>
+                  <div class="modern-select-wrap">
+                    <select id="select-alert" class="modern-select">
+                      <option value="0">Off</option>
+                      <option value="10">10% left</option>
+                      <option value="20">20% left</option>
+                      <option value="30">30% left</option>
+                    </select>
+                    <svg class="modern-select-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 6.2L8 9.8L11.5 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
                 </div>
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="check-updates">Automatically check for updates</label>

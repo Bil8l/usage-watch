@@ -1,6 +1,16 @@
 // Appended only in the temporary smoke-test checkout.
 (async () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function waitForHeight(expected) {
+    for (let i = 0; i < 60; ++i) {
+      if (Math.abs(innerHeight - expected) <= 2) {
+        await sleep(150);
+        if (Math.abs(innerHeight - expected) <= 2) return;
+      }
+      await sleep(75);
+    }
+    throw new Error('window height ' + innerHeight + ', expected ' + expected);
+  }
   async function capture(name) {
     if (window.usageWatch.platform !== 'darwin') return;
     window.webkit.messageHandlers.usageWatch.postMessage(JSON.stringify({
@@ -18,7 +28,7 @@
     for (let i = 0; i < 150 && !state.config; i++) await sleep(100);
     check(state.config && state.snapshot, 'native state bridge');
     await document.fonts.ready;
-    await sleep(850);
+    await waitForHeight(measureDesiredWindowHeight());
     const start = innerHeight;
     check(start < 300, 'compact widget height ' + start);
     check(document.querySelector('.brand-fills').getBBox().width > 0, 'brand logo');
@@ -34,7 +44,7 @@
       check(icon.getBBox().width > 0, 'missing ' + icon.getAttribute('href'));
     }
     els.btnSettings.click();
-    await sleep(850);
+    await waitForHeight(480);
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
     for (const tab of els.settingsTabs.querySelectorAll('button')) {
@@ -48,20 +58,22 @@
       await capture(tab.dataset.settingsTab);
     }
     els.btnSettings.click();
-    await sleep(800);
+    await waitForHeight(start);
     check(!els.mainView.hidden && Math.abs(innerHeight - start) <= 2, 'restore ' + start + ' -> ' + innerHeight);
     await window.usageWatch.refresh();
-    await sleep(700);
+    await sleep(250);
+    await waitForHeight(measureDesiredWindowHeight());
     check(els.providerList.querySelectorAll('.bucket-row').length === 2, 'quota event');
     check(els.providerList.textContent.includes('63%'), 'remaining percentage');
     check(els.mainView.scrollHeight <= els.mainView.clientHeight + 2, 'clipped usage rows');
     const compact = innerHeight;
     await capture('widget');
-    els.btnSettings.click();
-    await sleep(600);
+    const mac = window.usageWatch.platform === 'darwin';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: mac, ctrlKey: !mac }));
+    await waitForHeight(480);
     check(innerHeight >= 375, 'reopen settings');
     document.getElementById('btn-settings-close').click();
-    await sleep(600);
+    await waitForHeight(compact);
     check(Math.abs(innerHeight - compact) <= 2, 'restore compact view ' + compact + ' -> ' + innerHeight);
     report(true, [window.usageWatch.platform, innerWidth, start, expanded, innerHeight]);
   } catch (e) {

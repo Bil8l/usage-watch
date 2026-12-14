@@ -3414,7 +3414,8 @@ async function init() {
   renderProviders();
   renderUpdaterUi();
   scheduleAutoFit();
-  document.fonts.ready.then(scheduleAutoFit);
+  // WKWebView can defer animation frames while the native window first appears.
+  document.fonts.ready.then(() => requestFitHeight(true));
   setInterval(tickCountdowns, 1000);
 }
 

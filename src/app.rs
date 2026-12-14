@@ -29,7 +29,7 @@ use crate::platform::process::{
 };
 use crate::platform::window::{
     get_window_bounds_for_config, post_ui_task, show_error_box, AppWindow, DipRect, TrayCommand,
-    TrayMenuState, WebViewEvent, WindowCallbacks, WINDOW_CLASS_NAME, WM_APP_ACTIVATE,
+    TrayMenuState, WebViewEvent, WindowCallbacks, WM_APP_ACTIVATE,
 };
 
 const ACTIVITY_POLL_MS: u64 = 500;
@@ -1085,7 +1085,7 @@ pub fn entry() {
         Some(guard) => guard,
         None => {
             #[cfg(windows)]
-            let _ = notify_existing_instance(WINDOW_CLASS_NAME, WM_APP_ACTIVATE);
+            let _ = notify_existing_instance(crate::platform::window::WINDOW_CLASS_NAME, WM_APP_ACTIVATE);
             #[cfg(not(windows))]
             let _ = notify_existing_instance(single_instance_name, WM_APP_ACTIVATE);
             return;
