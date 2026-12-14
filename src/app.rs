@@ -532,20 +532,31 @@ fn apply_window_config(
     }
 }
 
-fn trigger_install_update(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>) {
+fn trigger_install_update(
+    state: &Arc<SharedState>,
+    win_handle: &Arc<UiWindowHandle>,
+    reply_id: Option<u64>,
+) {
     let st = state.clone();
     let wh = win_handle.clone();
     std::thread::spawn(move || {
         let st_quit = st.clone();
         let wh_quit = wh.clone();
-        let _ = st.updater.download_and_apply(Arc::new(move || {
-            *st_quit.quit_reason.lock().unwrap() = "update";
-            st_quit.is_quitting.store(true, Ordering::Release);
-            let wh_q = wh_quit.clone();
+        let result = st.updater.download_and_apply(Arc::new(move || {
+            // post_ui rejects tasks during shutdown. Let the native on_before_quit
+            // callback set is_quitting once the UI thread actually starts quitting.
+            let state = st_quit.clone();
+            let window = wh_quit.clone();
             st_quit.post_ui(move || {
-                wh_q.with_window(|w| w.borrow().quit());
+                window.with_window(|w| {
+                    *state.quit_reason.lock().unwrap() = "update";
+                    w.borrow().quit();
+                });
             });
         }));
+        if let Some(id) = reply_id {
+            push_reply_async(&st, &wh, id, true, result, None);
+        }
     });
 }
 
@@ -601,23 +612,7 @@ fn handle_invoke(
             });
         }
 
-        "updater:apply" => {
-            let st = state.clone();
-            let wh = win_handle.clone();
-            std::thread::spawn(move || {
-                let st_quit = st.clone();
-                let wh_quit = wh.clone();
-                let res = st.updater.download_and_apply(Arc::new(move || {
-                    *st_quit.quit_reason.lock().unwrap() = "update";
-                    st_quit.is_quitting.store(true, Ordering::Release);
-                    let wh_q = wh_quit.clone();
-                    st_quit.post_ui(move || {
-                        wh_q.with_window(|w| w.borrow().quit());
-                    });
-                }));
-                push_reply_async(&st, &wh, id, true, res, None);
-            });
-        }
+        "updater:apply" => trigger_install_update(state, win_handle, Some(id)),
 
         "updater:cancel" => {
             let res = state.updater.cancel_download();
@@ -1280,7 +1275,7 @@ pub fn entry() {
             cb_wh_tray.with_window(|w| w.borrow().show_and_focus());
             let u = cb_state_tray.updater.get_state();
             if u.get_bool("canAutoUpdate") == Some(true) {
-                trigger_install_update(&cb_state_tray, &cb_wh_tray);
+                trigger_install_update(&cb_state_tray, &cb_wh_tray, None);
             } else if let Some(url) = u.get_str("releaseUrl").filter(|s| !s.is_empty()) {
                 let _ = open_external_url(url);
             }

@@ -19,6 +19,8 @@ jobs:
         run: cargo test --locked
       - name: Exercise native window, icons, settings and quota layout
         run: python scripts/test-ui.py
+      - name: Verify updater shutdown and native relaunch
+        run: python scripts/test-restart.py
       - name: Build release binary
         run: cargo build --locked --release
       - name: Stage Windows binary
@@ -40,6 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: python3 scripts/test-ui.py
+      - run: python3 scripts/test-restart.py
       - uses: actions/upload-artifact@v4
         with:
           name: ui-macos-intel
@@ -63,6 +66,8 @@ jobs:
           name: ui-macos-apple-silicon
           path: target/ui-snapshots/*.png
           if-no-files-found: error
+      - name: Verify updater shutdown and native relaunch
+        run: python3 scripts/test-restart.py
       - name: Build Apple Silicon (arm64)
         run: cargo build --locked --release --target aarch64-apple-darwin
       - name: Build Intel (x86_64)
@@ -118,8 +123,12 @@ jobs:
         run: cargo test --locked
       - name: Exercise native window, icons, settings and quota layout
         run: python3 scripts/test-ui.py
+      - name: Verify updater shutdown and native relaunch
+        run: python scripts/test-restart.py
       - name: Build release binary
         run: cargo build --locked --release
+      - name: Verify updater shutdown and native relaunch
+        run: dbus-run-session -- xvfb-run -a python3 scripts/test-restart.py
       - name: Build and verify portable, Debian, RPM and Arch packages
         run: |
           bash scripts/package-linux.sh

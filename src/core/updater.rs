@@ -908,7 +908,12 @@ impl AppUpdater {
             .and_then(|a| a.get_str("sha256"))
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        let can_auto_update = targets.is_some() && has_sha && self.runtime_mode != "source";
+        let can_auto_update = has_sha
+            && self.runtime_mode != "source"
+            && targets
+                .as_ref()
+                .and_then(|(target, _)| target.parent())
+                .is_some_and(can_write_directory);
 
         let asset_name = asset
             .as_ref()
@@ -1025,7 +1030,7 @@ impl AppUpdater {
         let targets = self.resolve_install_targets(asset_opt.as_ref());
         let (Some(asset), Some((target_path, launch_path))) = (asset_opt, targets) else {
             let err_msg = if self.runtime_mode == "source" {
-                "In-app binary updates require the packaged UsageWatch.exe."
+                "In-app updates require a packaged build of Usage Watch."
             } else {
                 "No compatible update asset found in this GitHub release."
             };
@@ -1037,7 +1042,7 @@ impl AppUpdater {
 
         if !can_auto_update {
             let err_msg = if self.runtime_mode == "source" {
-                "In-app binary updates require the packaged UsageWatch.exe."
+                "In-app updates require a packaged build of Usage Watch."
             } else {
                 "No compatible update asset found in this GitHub release."
             };
@@ -1054,8 +1059,9 @@ impl AppUpdater {
         if !can_write_directory(&target_dir) {
             return self.apply_patch(json_obj! {
                 "status" => "error",
+                "canAutoUpdate" => false,
                 "error" => format!(
-                    "Cannot write to {}. Move UsageWatch.exe to a user folder or update manually.",
+                    "Cannot write to {}. Update manually from the GitHub release for your platform.",
                     target_dir.display()
                 ),
             });
