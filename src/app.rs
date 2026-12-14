@@ -173,6 +173,7 @@ fn compute_tray_appearance(snapshot: Option<&Json>) -> (&'static str, String) {
 }
 
 struct SharedState {
+    analytics: Arc<crate::core::analytics::Analytics>,
     engine: Arc<QuotaEngine>,
     updater: Arc<AppUpdater>,
     alerts: Mutex<QuotaAlerts>,
@@ -596,6 +597,7 @@ fn handle_invoke(
                 "config" => renderer_config(&cfg),
                 "supportUrl" => support_url().map(Json::Str).unwrap_or(Json::Null),
                 "architecture" => std::env::consts::ARCH,
+                "analytics" => state.analytics.settings(),
                 "systemInstall" => cfg!(target_os = "linux") && std::env::current_exe()
                     .is_ok_and(|path| path.starts_with("/usr/bin")),
                 "snapshot" => snap,
@@ -615,6 +617,16 @@ fn handle_invoke(
             });
         }
 
+        "analytics:consent" => {
+            let saved = state.analytics.consent(args.as_bool() == Some(true));
+            state.send_reply(win, id, true, Json::Bool(saved), None);
+        }
+        "analytics:display" => {
+            if state.is_visible.load(Ordering::Acquire) {
+                state.analytics.display(args.as_str().unwrap_or(""));
+            }
+            state.send_reply(win, id, true, Json::Null, None);
+        }
         "updater:apply" => trigger_install_update(state, win_handle, Some(id)),
 
         "updater:cancel" => {
@@ -1098,6 +1110,8 @@ pub fn entry() {
     let updater_wh = win_handle.clone();
     let updater_hwnd_cb = updater_hwnd.clone();
     let last_updater_status = Arc::new(Mutex::new(String::new()));
+    let analytics = Arc::new(crate::core::analytics::Analytics::new());
+    let update_metrics = analytics.clone();
     let updater = Arc::new(AppUpdater::new(
         app_version().to_string(),
         app_repo().to_string(),
@@ -1105,6 +1119,7 @@ pub fn entry() {
             if let Some(st_str) = st_json.get_str("status") {
                 let mut last = last_updater_status.lock().unwrap();
                 if *last != st_str {
+                    update_metrics.update(&last, st_str);
                     *last = st_str.to_string();
                     let ver = st_json.get_str("latestVersion").unwrap_or("");
                     log_event(
@@ -1131,6 +1146,7 @@ pub fn entry() {
     ));
 
     let state = Arc::new(SharedState {
+        analytics,
         engine: engine.clone(),
         updater: updater.clone(),
         alerts: Mutex::new(QuotaAlerts::new()),

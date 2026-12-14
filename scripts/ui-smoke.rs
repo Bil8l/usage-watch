@@ -32,6 +32,7 @@ fn main() {
                             return;
                         }
                         "app:get-state" => json_obj! {
+                            "analytics" => json_obj! { "region" => "EU", "enabled" => false },
                             "config" => default_config(),
                             "architecture" => std::env::consts::ARCH,
                             "updater" => json_obj! {
@@ -41,6 +42,7 @@ fn main() {
                             },
                             "snapshot" => json_obj! { "providers" => Json::array() }
                         },
+                        "analytics:consent" => Json::Bool(true),
                         "quota:refresh" => {
                             let update = Json::parse(r#"{
                                 "type":"event","channel":"quota:update","data":{"providers":[{

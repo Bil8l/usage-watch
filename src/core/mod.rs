@@ -1,4 +1,5 @@
 pub mod account_registry;
+pub mod analytics;
 pub mod account_watcher;
 pub mod acp_probe;
 pub mod acp_registry;

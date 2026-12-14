@@ -8,6 +8,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
+env:
+  UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
+  UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
+
 jobs:
   build-windows:
     name: Windows (x64)

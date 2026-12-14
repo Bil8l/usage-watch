@@ -271,6 +271,14 @@
                   <button type="button" class="btn-small btn-secondary" id="btn-issues">Report a bug</button>
                   <button type="button" class="btn-small btn-secondary" id="btn-feature">Request a feature</button>
                 </div>
+                <div id="analytics-option" hidden>
+                  <div class="pref-list-row">
+                    <label for="check-analytics">Help improve Usage Watch</label>
+                    <input type="checkbox" id="check-analytics" class="toggle-switch" role="switch" aria-describedby="analytics-info" />
+                  </div>
+                  <p id="analytics-info">Share opt-in, first and daily visible readings, and update outcomes with PostHog (<span id="analytics-region"></span>). Includes a random installation ID, OS and app version. No quota values or account details. Turning this off removes the local ID.</p>
+                  <p id="analytics-error" role="alert" hidden></p>
+                </div>
                 <details id="diagnostics">
                   <summary>Diagnostics</summary>
                   <p>Review before copying. Nothing is sent automatically.</p>

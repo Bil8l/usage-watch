@@ -57,6 +57,13 @@
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
       if (tab.dataset.settingsTab === 'preferences') {
+        const analytics = document.getElementById('check-analytics');
+        check(!analytics.checked && analytics.offsetWidth > 0, 'analytics default');
+        for (const expected of [true, false]) {
+          analytics.click();
+          for (let t = 0; analytics.disabled && t < 50; t++) await sleep(25);
+          check(!analytics.disabled && analytics.checked === expected && analyticsEnabled === expected, 'analytics consent');
+        }
         const details = document.getElementById('diagnostics');
         details.open = true;
         const lines = document.getElementById('diagnostic-preview').value.split('\n');

@@ -1072,11 +1072,55 @@ function computeLivePacePct(resetIso, windowSec, displayMode, now = Date.now()) 
   return displayMode === 'used' ? (100 - idealRemaining) : idealRemaining;
 }
 
+let analyticsEnabled = false;
+let lastDisplayDay = '';
+
+function wireAnalytics(settings) {
+  if (!['EU', 'US'].includes(settings?.region)) return;
+  const toggle = document.getElementById('check-analytics');
+  const error = document.getElementById('analytics-error');
+  document.getElementById('analytics-region').textContent = settings.region;
+  document.getElementById('analytics-option').hidden = false;
+  toggle.checked = analyticsEnabled = settings.enabled === true;
+  toggle.addEventListener('change', async () => {
+    toggle.disabled = true;
+    error.hidden = true;
+    analyticsEnabled = false;
+    try {
+      if (!await window.usageWatch.setAnalytics(toggle.checked)) throw new Error();
+      analyticsEnabled = toggle.checked;
+      lastDisplayDay = '';
+    } catch {
+      error.textContent = 'Could not save this preference. Please retry before restarting.';
+      error.hidden = false;
+      toggle.checked = !toggle.checked;
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
+function countVisibleReading(now) {
+  const date = new Date(now);
+  const day = new Date(now - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  if (day === lastDisplayDay || els.providerList.hidden) return;
+  const visible = [...els.providerList.querySelectorAll('.bucket-pct')].some(node => {
+    const id = node.closest('.account-entity')?.dataset.accountCardId;
+    if (!node.textContent.includes('%') || !state.snapshot?.providers?.some(p => p.id === id && p.status === 'live')) return false;
+    const rect = node.getBoundingClientRect();
+    return rect.height > 0 && rect.top >= els.mainView.getBoundingClientRect().top && rect.bottom <= innerHeight;
+  });
+  if (!visible) return;
+  lastDisplayDay = day;
+  window.usageWatch.recordDisplay(day).catch(() => {});
+}
+
 function tickCountdowns() {
   if (document.hidden) return;
   updateSyncTimestamp();
   if (state.settingsOpen) return;
   const now = Date.now();
+  if (analyticsEnabled) countVisibleReading(now);
   document.querySelectorAll('[data-reset-at]').forEach((node) => {
     const iso = node.dataset.resetAt;
     if (iso) setText(node, formatCountdown(iso, now));
@@ -3449,6 +3493,7 @@ async function init() {
   state.updater = initial.updater || null;
   wireProjectLinks(initial.supportUrl);
   wireDiagnostics(initial);
+  wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;
   applyConfigToDom(state.config);
   renderProviders();

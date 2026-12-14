@@ -88,6 +88,8 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
     value: Object.freeze({
       platform: '__UW_PLATFORM__',
       getState: () => invoke('app:get-state'),
+      setAnalytics: enabled => invoke('analytics:consent', enabled),
+      recordDisplay: day => invoke('analytics:display', day),
       refresh: (force = true) => invoke('quota:refresh', { force }),
       discoverAcp: (force = true) => invoke('acp:discover', { force }),
       probeAcpAgent: (agentId) => invoke('acp:probe-agent', agentId),
