@@ -330,6 +330,8 @@ pub fn select_release_asset_for_platform(
             n.contains("linux")
                 && n.contains(arch_tag)
                 && !n.ends_with(".deb")
+                && !n.ends_with(".rpm")
+                && !n.ends_with(".pkg.tar.zst")
                 && !n.ends_with(".tar.gz")
                 && !n.ends_with(".sha256")
         });
@@ -1682,6 +1684,20 @@ mod tests {
                 .unwrap();
         assert_eq!(linux_arm.get_str("name"), Some("UsageWatch-linux-aarch64"));
         assert_eq!(linux_arm.get_str("kind"), Some("unix-bin"));
+
+        for suffix in ["rpm", "pkg.tar.zst"] {
+            let package_only = json_obj! {
+                "assets" => vec![json_obj! {
+                    "name" => format!("UsageWatch-linux-x86_64.{}", suffix),
+                    "size" => 700_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => format!("https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-linux-x86_64.{}", suffix),
+                }],
+            };
+            assert!(select_release_asset_for_platform(
+                &package_only, "portable", "linux", "x86_64"
+            ).is_none());
+        }
 
         let notes = summarize_release_notes("<!-- comment -->\r\n- Fix A\r\n\r\n- Fix B\r\n");
         assert_eq!(notes, "- Fix A\n- Fix B");

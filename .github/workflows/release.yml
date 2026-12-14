@@ -24,16 +24,35 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
+      - name: Exercise native window, icons, settings and quota layout
+        run: python scripts/test-ui.py
       - name: Build Windows release binary
-        run: cargo build --release
+        run: cargo build --locked --release
       - name: Stage Windows binary
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/stage.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: dist/UsageWatch.exe
+          path: |
+            dist/UsageWatch.exe
+            dist/UsageWatch.exe.sha256
+
+  test-macos-intel:
+    name: Native UI (macOS Intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: python3 scripts/test-ui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-macos-intel
+          path: target/ui-snapshots/*.png
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS (Universal arm64 + x86_64)
@@ -47,6 +66,13 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Run unit tests
         run: cargo test
+      - name: Exercise native window, icons, settings and quota layout
+        run: python3 scripts/test-ui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-macos-apple-silicon
+          path: target/ui-snapshots/*.png
+          if-no-files-found: error
       - name: Build Apple Silicon (arm64)
         run: cargo build --release --target aarch64-apple-darwin
       - name: Build Intel (x86_64)
@@ -71,27 +97,37 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # Keep the glibc baseline at Debian 12 on both runner architectures.
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Install GTK3 + WebKit2GTK + dev dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            rpm pacman-package-manager libarchive-tools file pkg-config \
+            python3 dbus-x11 xvfb xauth fonts-dejavu-core libgl1-mesa-dri \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libcurl4 \
             libsqlite3-0 \
             zlib1g-dev
-      - uses: dtolnay/rust-toolchain@stable
       - name: Run unit tests
         run: cargo test
+      - name: Exercise native window, icons, settings and quota layout
+        run: python3 scripts/test-ui.py
       - name: Build Linux release binary
         run: cargo build --release
-      - name: Package Linux binary, .tar.gz, and .deb
-        run: bash scripts/package-linux.sh
+      - name: Build and verify portable, Debian, RPM and Arch packages
+        run: |
+          bash scripts/package-linux.sh
+          bash scripts/verify-linux.sh
+      - name: Verify Linux binary CLI probe
+        run: |
+          "dist/UsageWatch-linux-${{ matrix.arch }}" --probe --json > /tmp/probe.json
+          head -c 300 /tmp/probe.json
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-${{ matrix.arch }}
@@ -99,7 +135,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [ build-windows, build-macos, build-linux ]
+    needs: [ build-windows, build-macos, test-macos-intel, build-linux ]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +143,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
       - name: Resolve release tag
@@ -119,6 +156,8 @@ jobs:
           else
             TAG="v${CARGO_VER}"
           fi
+          [[ "$TAG" == "v${CARGO_VER}" ]] || exit 1
+          (cd release-assets && sha256sum -c UsageWatch.exe.sha256)
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           ls -lh release-assets/
       - name: Publish GitHub Release

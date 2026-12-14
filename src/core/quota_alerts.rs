@@ -27,18 +27,20 @@ fn first_truthy(primary: Option<&Json>, fallback: Option<&Json>) -> Json {
 #[derive(Debug, Default)]
 pub struct QuotaAlerts {
     low: HashSet<String>,
+    threshold: i64,
 }
 
 impl QuotaAlerts {
     pub fn new() -> Self {
-        Self {
-            low: HashSet::new(),
-        }
+        Self::default()
     }
 
     pub fn collect(&mut self, providers: &[Json], threshold: i64) -> Option<String> {
-        if threshold <= 0 {
+        if self.threshold != threshold {
+            self.threshold = threshold;
             self.low.clear();
+        }
+        if !matches!(threshold, 10 | 20 | 30) {
             return None;
         }
 
@@ -47,7 +49,7 @@ impl QuotaAlerts {
         let mut lowest = f64::INFINITY;
 
         for provider in providers {
-            if provider.get_str("status") != Some("live") {
+            if provider.get_str("status") != Some("live") || provider.get_bool("enabled") == Some(false) {
                 continue;
             }
             let Some(sections) = provider.get("sections").and_then(Json::as_array) else {
@@ -222,6 +224,18 @@ mod tests {
         for forbidden in ["example", "private", "second", "codex"] {
             assert!(!msg.contains(forbidden), "leaked '{}' in '{}'", forbidden, msg);
         }
+    }
+
+    #[test]
+    fn threshold_change_rearms_and_hidden_providers_cannot_alert() {
+        let mut alerts = QuotaAlerts::new();
+        let mut sample = reading(Json::from(5), &[], "synthetic");
+        sample.set("enabled", Json::Bool(false));
+        assert_eq!(alerts.collect(&[sample.clone()], 10), None);
+        sample.set("enabled", Json::Bool(true));
+        assert_eq!(alerts.collect(&[sample.clone()], 15), None);
+        assert!(alerts.collect(&[sample.clone()], 10).is_some());
+        assert!(alerts.collect(&[sample], 20).is_some());
     }
 
     #[test]

@@ -159,20 +159,6 @@ extern "system" {
     fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
 }
 
-fn parse_accent_hex(accent_hex: &str) -> [f64; 3] {
-    let hex = accent_hex.trim().strip_prefix('#').unwrap_or(accent_hex.trim());
-    if hex.len() >= 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
-        ) {
-            return [r as f64, g as f64, b as f64];
-        }
-    }
-    [0x70 as f64, 0xEB as f64, 0xC0 as f64]
-}
-
 fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
     dst.fill(0);
     if N <= 1 {
@@ -199,28 +185,7 @@ fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
 /// center highlight toward `accent_hex` when usage drops into warning/critical thresholds.
 pub fn create_tray_hicon(accent_hex: &str, size: i32) -> isize {
     let size = size.clamp(16, 128);
-    let accent = parse_accent_hex(accent_hex);
-    let is_alert = accent[0] > 180.0; // amber/red warning/critical tints
-
-    // Coordinates in 256x256 icon space matching assets/icon.svg (Glass Burn).
-    // (x1, y1, x2, y2, fill_frac, half_width, bot_rgb, top_rgb)
-    let center_bot = if is_alert {
-        [accent[0] * 0.82, accent[1] * 0.58, accent[2] * 0.52]
-    } else {
-        [234.0, 88.0, 12.0]
-    };
-    let center_top = if is_alert {
-        accent
-    } else {
-        [254.0, 240.0, 138.0]
-    };
-    let bars: [(f64, f64, f64, f64, f64, f64, [f64; 3], [f64; 3]); 3] = [
-        (66.0, 194.0, 92.0, 86.0, 0.48, 13.0, [2.0, 132.0, 199.0], [125.0, 211.0, 252.0]),
-        (116.0, 194.0, 146.0, 62.0, 0.76, 14.0, center_bot, center_top),
-        (168.0, 194.0, 194.0, 86.0, 0.64, 13.0, [5.0, 150.0, 105.0], [110.0, 231.0, 183.0]),
-    ];
-    let scale = (size as f64) / 256.0;
-    let aa = (1.0 / scale).max(1.0);
+    let rgba = crate::platform::icon::render_glass_burn_rgba(accent_hex, size as u32);
 
     unsafe {
         let hdc = GetDC(0);
@@ -259,93 +224,12 @@ pub fn create_tray_hicon(accent_hex: &str, size: i32) -> isize {
         let mask_stride = (((size + 15) / 16) * 2) as usize;
         let mut mask_bits = vec![0u8; mask_stride * (size as usize)];
 
-        for y in 0..size {
-            for x in 0..size {
-                let px = (x as f64 + 0.5) / scale;
-                let py = (y as f64 + 0.5) / scale;
-
-                // Rounded squircle SDF: rect x=4..252, y=4..252, rx=56
-                let qx = (px - 128.0).abs() - 68.0;
-                let qy = (py - 128.0).abs() - 68.0;
-                let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 56.0;
-                let alpha = ((-sdf) / aa + 0.5).clamp(0.0, 1.0);
-
-                let a = (255.0 * alpha).round().clamp(0.0, 255.0) as u8;
-                let idx = ((y * size + x) * 4) as usize;
-                if a == 0 {
-                    pixels[idx] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 0;
-                    let byte_idx = (y as usize) * mask_stride + ((x as usize) >> 3);
-                    let bit = 0x80u8 >> ((x as usize) & 7);
-                    mask_bits[byte_idx] |= bit;
-                    continue;
-                }
-
-                // Obsidian-sapphire diagonal gradient background (#162038 -> #07090F)
-                let bg_t = ((px + py) / 512.0).clamp(0.0, 1.0);
-                let mut rgb = [
-                    22.0 + bg_t * (7.0 - 22.0),
-                    32.0 + bg_t * (9.0 - 32.0),
-                    56.0 + bg_t * (15.0 - 56.0),
-                ];
-
-                // Subtle diagonal glass shimmer in upper-left half
-                let shim_line = py + px * 0.45;
-                if shim_line < 210.0 {
-                    let s = ((1.0 - (px + py) / 360.0).clamp(0.0, 1.0)) * 0.11;
-                    for c in 0..3 {
-                        rgb[c] += (255.0 - rgb[c]) * s;
-                    }
-                }
-
-                // Fine specular inner rim highlight
-                let rim_dist = (sdf + 2.5).abs();
-                if rim_dist < aa * 1.4 {
-                    let rim_cov = (1.0 - rim_dist / (aa * 1.4)).clamp(0.0, 1.0);
-                    let rim_op = 0.08 + 0.24 * (1.0 - ((px + py) / 512.0 - 0.5).abs() * 2.0).max(0.0).powi(2);
-                    let k = rim_cov * (0.28 - rim_op * 0.5);
-                    for c in 0..3 {
-                        rgb[c] += (255.0 - rgb[c]) * k;
-                    }
-                }
-
-                // 3 recessed glass burn tracks + vivid filled segments
-                for &(x1, y1, x2, y2, frac, hw, bot_col, top_col) in &bars {
-                    let dx = x2 - x1;
-                    let dy = y2 - y1;
-                    let len2 = dx * dx + dy * dy;
-                    let t_full = (((px - x1) * dx + (py - y1) * dy) / len2).clamp(0.0, 1.0);
-                    let d_full = (px - x1 - t_full * dx).hypot(py - y1 - t_full * dy);
-                    let track_cov = ((hw - d_full) / aa + 0.5).clamp(0.0, 1.0);
-                    if track_cov > 0.0 {
-                        let k = track_cov * 0.16;
-                        for c in 0..3 {
-                            rgb[c] += (255.0 - rgb[c]) * k;
-                        }
-                    }
-
-                    let fx = x1 + dx * frac;
-                    let fy = y1 + dy * frac;
-                    let fdx = fx - x1;
-                    let fdy = fy - y1;
-                    let flen2 = fdx * fdx + fdy * fdy;
-                    let t_fill = (((px - x1) * fdx + (py - y1) * fdy) / flen2).clamp(0.0, 1.0);
-                    let d_fill = (px - x1 - t_fill * fdx).hypot(py - y1 - t_fill * fdy);
-                    let fill_cov = ((hw - d_fill) / aa + 0.5).clamp(0.0, 1.0);
-                    if fill_cov > 0.0 {
-                        for c in 0..3 {
-                            let bar_c = bot_col[c] + t_fill * (top_col[c] - bot_col[c]);
-                            rgb[c] = rgb[c] + fill_cov * (bar_c - rgb[c]);
-                        }
-                    }
-                }
-
-                pixels[idx] = rgb[2].round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 2] = rgb[0].round().clamp(0.0, 255.0) as u8;
-                pixels[idx + 3] = a;
+        for (i, (src, dst)) in rgba.chunks_exact(4).zip(pixels.chunks_exact_mut(4)).enumerate() {
+            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+            if src[3] == 0 {
+                let x = i % size as usize;
+                let y = i / size as usize;
+                mask_bits[y * mask_stride + x / 8] |= 0x80 >> (x % 8);
             }
         }
 

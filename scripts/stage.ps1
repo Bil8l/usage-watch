@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Src = Join-Path $Root 'target\release\UsageWatch.exe'
+$Target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
+$Src = Join-Path $Target 'release\UsageWatch.exe'
 $DistDir = Join-Path $Root 'dist'
 $Dest = Join-Path $DistDir 'UsageWatch.exe'
 
@@ -11,7 +12,13 @@ if (-not (Test-Path -LiteralPath $Src)) {
 }
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+$Version = (Get-Content (Join-Path $Root 'Cargo.toml') | Select-String '^version = "([^"]+)"').Matches[0].Groups[1].Value
+if ((Get-Item $Src).VersionInfo.ProductVersion -ne $Version) {
+    throw "Windows resource version does not match Cargo version $Version"
+}
 Copy-Item -LiteralPath $Src -Destination $Dest -Force
+$Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Dest).Hash.ToLowerInvariant()
+Set-Content -LiteralPath "$Dest.sha256" -Encoding ascii -Value "$Hash  UsageWatch.exe"
 
 try {
     Add-Type -TypeDefinition @"

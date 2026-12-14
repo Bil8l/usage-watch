@@ -811,7 +811,8 @@ impl AppWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, weak_box as isize);
         }
 
-        let webview = WebViewHost::create(hwnd, bg_hex, devtools, callbacks.on_webview_event)?;
+        let webview = WebViewHost::create(hwnd, bg_hex, devtools, callbacks.on_webview_event)
+            .map_err(|_| crate::win32::webview::RUNTIME_HELP.to_string())?;
         *win.borrow().webview.borrow_mut() = Some(webview);
 
         Ok(win)

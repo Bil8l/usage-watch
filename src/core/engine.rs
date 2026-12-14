@@ -262,6 +262,8 @@ impl QuotaEngine {
                     "alias" => entry.get_str("alias").unwrap_or(""),
                     "sourceLabel" => entry.get_str("sourceLabel").unwrap_or(""),
                     "lastLiveAt" => last_live,
+                    "needsReconnect" => entry.get_str("encryptedToken").is_some()
+                        && entry.get_str("token").is_none(),
                 });
             }
         }

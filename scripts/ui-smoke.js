@@ -1,0 +1,70 @@
+// Appended only in the temporary smoke-test checkout.
+(async () => {
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function capture(name) {
+    if (window.usageWatch.platform !== 'darwin') return;
+    window.webkit.messageHandlers.usageWatch.postMessage(JSON.stringify({
+      type: 'invoke', id: 90002, channel: 'test:capture', args: name
+    }));
+    await sleep(500);
+  }
+  function report(passed, detail) {
+    const message = { type: 'invoke', id: 90001, channel: 'test:result', args: { passed, detail } };
+    if (window.chrome?.webview) window.chrome.webview.postMessage(message);
+    else window.webkit.messageHandlers.usageWatch.postMessage(JSON.stringify(message));
+  }
+  const check = (ok, detail) => { if (!ok) throw new Error(detail); };
+  try {
+    for (let i = 0; i < 150 && !state.config; i++) await sleep(100);
+    check(state.config && state.snapshot, 'native state bridge');
+    await document.fonts.ready;
+    await sleep(850);
+    const start = innerHeight;
+    check(start < 300, 'compact widget height ' + start);
+    check(document.querySelector('.brand-fills').getBBox().width > 0, 'brand logo');
+    for (const name of Object.values(providerMarks)) {
+      const image = new Image();
+      image.src = 'media/' + name + '.svg';
+      await image.decode();
+      check(image.naturalWidth > 0, 'provider logo ' + name);
+    }
+    for (const icon of document.querySelectorAll('.topbar-actions .glyph use')) {
+      // WebKit returns an empty bounding box for a single horizontal stroke.
+      if (icon.getAttribute('href').endsWith('#minus')) continue;
+      check(icon.getBBox().width > 0, 'missing ' + icon.getAttribute('href'));
+    }
+    els.btnSettings.click();
+    await sleep(850);
+    const expanded = innerHeight;
+    check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
+    for (const tab of els.settingsTabs.querySelectorAll('button')) {
+      check(tab.querySelector('use').getBBox().width > 0, 'tab icon ' + tab.textContent);
+      tab.click();
+      await sleep(250);
+      check(tab.getAttribute('aria-selected') === 'true', tab.textContent);
+      check(document.getElementById('tab-pane-' + tab.dataset.settingsTab).offsetHeight, 'hidden tab');
+      check(els.settingsBody.clientHeight > 230, 'clipped controls');
+      check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
+      await capture(tab.dataset.settingsTab);
+    }
+    els.btnSettings.click();
+    await sleep(800);
+    check(!els.mainView.hidden && Math.abs(innerHeight - start) <= 2, 'restore ' + start + ' -> ' + innerHeight);
+    await window.usageWatch.refresh();
+    await sleep(700);
+    check(els.providerList.querySelectorAll('.bucket-row').length === 2, 'quota event');
+    check(els.providerList.textContent.includes('63%'), 'remaining percentage');
+    check(els.mainView.scrollHeight <= els.mainView.clientHeight + 2, 'clipped usage rows');
+    const compact = innerHeight;
+    await capture('widget');
+    els.btnSettings.click();
+    await sleep(600);
+    check(innerHeight >= 375, 'reopen settings');
+    document.getElementById('btn-settings-close').click();
+    await sleep(600);
+    check(Math.abs(innerHeight - compact) <= 2, 'restore compact view ' + compact + ' -> ' + innerHeight);
+    report(true, [window.usageWatch.platform, innerWidth, start, expanded, innerHeight]);
+  } catch (e) {
+    report(false, String(e));
+  }
+})();

@@ -525,10 +525,7 @@ fn apply_window_config(
     }
     if let Some(pl) = prev_login {
         if pl != launch_at_login {
-            let exe = std::env::var_os("PORTABLE_EXECUTABLE_FILE")
-                .map(PathBuf::from)
-                .or_else(|| std::env::current_exe().ok());
-            if let Some(exe_path) = exe {
+            if let Ok(exe_path) = std::env::current_exe() {
                 let _ = set_launch_at_login(launch_at_login, &exe_path);
             }
         }
@@ -1172,6 +1169,11 @@ pub fn entry() {
     let cb_state_wv = state.clone();
     let cb_wh_wv = win_handle.clone();
     let on_webview_event = Box::new(move |ev: WebViewEvent| match ev {
+        #[cfg(windows)]
+        WebViewEvent::StartupFailed => {
+            show_error_box("Usage Watch", crate::win32::webview::RUNTIME_HELP);
+            cb_wh_wv.with_window(|w| w.borrow().quit());
+        }
         WebViewEvent::Ready => {
             cb_wh_wv.with_window(|w| {
                 let cfg_now = cb_state_wv.engine.get_config();
@@ -1179,6 +1181,12 @@ pub fn entry() {
                 w.borrow().show_and_focus();
             });
             let _ = cb_state_wv.updater.confirm_startup();
+            #[cfg(windows)]
+            if ui_launch_at_login(&cb_state_wv.engine.get_config()) {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = set_launch_at_login(true, &exe);
+                }
+            }
             log_event(
                 "window-ready",
                 json_obj! { "version" => app_version() },

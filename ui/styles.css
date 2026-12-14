@@ -386,6 +386,14 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .state-box > .glyph { width: 26px; height: 26px; color: var(--accent); margin-bottom: 3px }
 .state-sub { color: var(--muted); max-width: 235px; line-height: 1.5 }
 .state-actions { margin-top: 6px }
+.about-project { padding: 10px; display: grid; gap: 10px; font-size: 11.5px; line-height: 1.5 }
+.about-project .state-actions { margin: 0 }
+.about-project summary { cursor: pointer }
+.about-project p, .reconnect-note { margin: 5px 0 0; color: var(--muted); overflow-wrap: anywhere }
+.reconnect-note { font-size: 11px; white-space: normal }
+#link-error { color: var(--crit) }
+.pref-list-label { min-width: 0; overflow-wrap: anywhere }
+#select-alert { flex: none }
 .signal { display: flex; align-items: end; gap: 4px; height: 25px; transform: skew(-14deg); margin-bottom: 4px }
 .signal i { width: 5px; height: 22px; background: var(--accent); border-radius: 4px; animation: sample 900ms ease-in-out infinite alternate; transform-origin: bottom }
 .signal i:first-child { animation-delay: -500ms; height: 12px }
@@ -405,11 +413,11 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   .provider-chips-grid { grid-template-columns: repeat(6,minmax(0,1fr)) }
 }
 @media (max-width: 365px) {
-  .settings-tab .glyph { display: none }
+  .settings-tab { gap: 4px; padding-inline: 2px }
   .topbar-drag { gap: 6px }
 }
 @media (max-width: 315px) {
-  .sync-meta, .pref-list-label .glyph, .seg-btn .glyph { display: none }
+  .settings-tab .glyph, .sync-meta, .pref-list-label .glyph, .seg-btn .glyph { display: none }
   .topbar { padding: 0 4px 0 8px }
   .icon-btn { width: 24px }
   .topbar-actions { gap: 0 }
@@ -425,7 +433,6 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   .sub-editor-row { flex-wrap: wrap }
 }
 @media (max-height: 225px) {
-  .topbar { height: 31px }
   .settings-header { display: none }
   .settings-tab { min-height: 22px }
   .overflow-bar { display: none }

@@ -100,13 +100,13 @@
         <p class="state-sub">Looking for connected AI tools.</p>
       </div>
       <div class="provider-list" id="provider-list" hidden></div>
-      <div class="state-box" id="empty-state" hidden>
+      <div class="state-box" id="empty-state" aria-live="polite" hidden>
         <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#panels-top-left"/></svg>
-        <p class="state-title">No providers to show</p>
-        <p class="state-sub">Choose a provider in Settings or sign in through your local AI tool.</p>
+        <p class="state-title">Checking local sessions…</p>
+        <p class="state-sub">Looking for connected AI tools.</p>
         <div class="state-actions">
-          <button type="button" class="btn-small" id="btn-empty-settings">Settings</button>
-          <button type="button" class="btn-small btn-secondary" id="btn-empty-discover">Scan ACP</button>
+          <button type="button" class="btn-small" id="btn-empty-retry">Refresh</button>
+          <button type="button" class="btn-small btn-secondary" id="btn-empty-settings">Accounts</button>
         </div>
       </div>
     </main>
@@ -229,6 +229,19 @@
                   </div>
                 </div>
                 <div class="pref-list-row">
+                  <label class="pref-list-label" for="select-alert">Alert when low</label>
+                  <select id="select-alert" class="sub-cycle-select">
+                    <option value="0">Off</option>
+                    <option value="10">10% left</option>
+                    <option value="20">20% left</option>
+                    <option value="30">30% left</option>
+                  </select>
+                </div>
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="check-updates">Automatically check for updates</label>
+                  <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
+                </div>
+                <div class="pref-list-row">
                   <label class="pref-list-label" for="check-login"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#power"/></svg><span id="label-login">Start with Windows</span></label>
                   <input type="checkbox" id="check-login" class="toggle-switch" role="switch" />
                 </div>
@@ -242,6 +255,25 @@
                     <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
                   </div>
                 </div>
+              </div>
+            </div>
+            <div class="settings-sec">
+              <div class="settings-sec-head"><span class="settings-sec-label">About Usage Watch</span></div>
+              <div class="settings-list about-project">
+                <div class="state-actions">
+                  <button type="button" class="btn-small" id="btn-guide">Setup guide</button>
+                  <button type="button" class="btn-small btn-secondary" id="btn-issues">Report an issue</button>
+                </div>
+                <details>
+                  <summary>Privacy and connections</summary>
+                  <p>Settings and saved sessions stay on this device. Usage Watch contacts enabled providers for quotas, the ACP registry and icon hosts for agent details, and GitHub for updates.</p>
+                  <p>Project links open in your browser. Usage Watch sends no account or quota data with them.</p>
+                </details>
+                <div id="support-row" hidden>
+                  <button type="button" class="btn-small btn-secondary" id="btn-support">Support Usage Watch</button>
+                  <p>Optional one-time tip. All features are free.</p>
+                </div>
+                <p id="link-error" role="alert" hidden>Couldn’t open your browser. Check your default browser and try again.</p>
               </div>
             </div>
           </section>

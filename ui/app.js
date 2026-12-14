@@ -34,6 +34,8 @@ let state = {
   claimStatus: {}, // { [providerId]: { busy, ok, message, fallbackUrl } }
   probingAgent: null,
   discovering: false,
+  retrying: false,
+  refreshFailed: false,
   loading: false
 };
 
@@ -41,6 +43,7 @@ let savedToastTimer = null;
 let opacityDebounceTimer = null;
 let autoFitFrame = null;
 let lastFittedHeight = null;
+let widgetHeightBeforeSettings = null;
 let widthRefitTimer = null;
 let lastObservedWidth = 0;
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -87,7 +90,9 @@ const els = {
   overflowText: document.getElementById('overflow-text'),
   btnScrollMore: document.getElementById('btn-scroll-more'),
   btnFitHeight: document.getElementById('btn-fit-height'),
-  btnEmptyDiscover: document.getElementById('btn-empty-discover'),
+  btnEmptyRetry: document.getElementById('btn-empty-retry'),
+  selectAlert: document.getElementById('select-alert'),
+  checkUpdates: document.getElementById('check-updates'),
   btnEmptySettings: document.getElementById('btn-empty-settings'),
   settingsView: document.getElementById('settings-view'),
   settingsHeader: document.getElementById('settings-header'),
@@ -705,6 +710,12 @@ function renderAccountsMatrix(cfg) {
           ident.appendChild(emailSpan);
         }
 
+        if (acct.needsReconnect) {
+          const notice = document.createElement('p');
+          notice.className = 'reconnect-note';
+          notice.textContent = 'Saved session unavailable. Sign in again in ' + p.label + ', then refresh.';
+          ident.appendChild(notice);
+        }
         row.appendChild(ident);
 
         const actions = document.createElement('div');
@@ -953,6 +964,8 @@ function applyConfigToDom(cfg) {
     els.checkAutofit.setAttribute('aria-checked', String(af));
   }
   els.checkAgModels.checked = ui.showAntigravityClaudeGpt !== false;
+  els.selectAlert.value = String(ui.alertThreshold || 0);
+  els.checkUpdates.checked = ui.autoCheckUpdates !== false;
   if (els.selectPoll) els.selectPoll.value = String(ui.pollSeconds || 45);
   if (els.checkLogin) {
     const login = Boolean(ui.launchAtLogin);
@@ -962,7 +975,7 @@ function applyConfigToDom(cfg) {
 
   if (!state.settingsOpen) return;
   const settingsKey = JSON.stringify([state.snapshot?.removedAccounts, cfg.providers, cfg.accountSubscriptions, cfg.acp, state.openTintPicker,
-    state.snapshot?.accounts?.map(a => [a.providerType, a.accountKey, a.alias, a.email, a.sourceLabel]),
+    state.snapshot?.accounts?.map(a => [a.providerType, a.accountKey, a.alias, a.email, a.sourceLabel, a.needsReconnect]),
     state.snapshot?.providers?.map(p => [p.id, p.accountKey, p.accountLabel, p.plan, p.subscription?.endsAt, p.subscription?.status, p.subscription?.willRenew])]);
   if (settingsKey === lastSettingsKey) return;
   lastSettingsKey = settingsKey;
@@ -1843,10 +1856,10 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
       accRight.appendChild(calBtn);
     }
 
-    if (prov.status && prov.status !== 'live' && prov.status !== 'cached') {
+    if (prov.status && prov.status !== 'live') {
       const status = document.createElement('span');
       status.className = `provider-status ${prov.status === 'error' ? 'is-error' : ''}`;
-      status.textContent = prov.status === 'rate_limited' ? 'Limit' : 'Offline';
+      status.textContent = prov.status === 'rate_limited' ? 'Rate limit' : prov.status === 'cached' ? 'Cached' : 'Offline';
       if (prov.statusDetail) status.dataset.tip = prov.statusDetail;
       accRight.appendChild(status);
     }
@@ -2105,13 +2118,47 @@ function attachInlineProviderRename(parentEl, nameEl, providerType, defaultName)
   return startProviderRename;
 }
 
+function renderEmptyState() {
+  const enabled = AUTO_PROVIDERS.filter(p => state.config?.providers?.[p.id]?.enabled !== false);
+  const busy = state.loading || state.retrying;
+  const hidden = !enabled.length;
+  els.emptyState.querySelector('.state-title').textContent = hidden ? 'All providers are hidden'
+    : busy ? 'Checking local sessions…'
+    : state.refreshFailed ? 'Refresh failed' : 'No connected tools found';
+  els.emptyState.querySelector('.state-sub').textContent = hidden
+    ? 'Open Accounts and enable a provider to see its quotas.'
+    : busy ? 'Looking for connected AI tools.'
+    : state.refreshFailed ? 'Check your connection and try refreshing again.'
+    : 'Sign in on this computer, then refresh. Enabled tools: ' + enabled.map(p => p.label).join(', ') + '.';
+  els.btnEmptyRetry.hidden = hidden;
+  els.btnEmptyRetry.disabled = busy;
+  els.btnEmptyRetry.textContent = busy ? 'Checking…' : state.refreshFailed ? 'Try again' : 'Refresh';
+}
+
+async function refreshQuotas() {
+  if (state.retrying || state.loading) return;
+  state.retrying = true;
+  state.refreshFailed = false;
+  renderEmptyState();
+  try {
+    const snapshot = await window.usageWatch.refresh(true);
+    if (!Array.isArray(snapshot?.providers)) throw new Error('Missing quota snapshot');
+    state.snapshot = snapshot;
+  } catch {
+    state.refreshFailed = true;
+  } finally {
+    state.retrying = false;
+    renderProviders();
+  }
+}
+
 function renderProviders() {
   const snap = state.snapshot;
   const displayMode = state.config?.ui?.displayMode || 'remaining';
   const perfectRateEnabled = state.config?.ui?.perfectRate !== false;
   const subscriptionDueEnabled = state.config?.ui?.subscriptionDue !== false;
 
-  if (!snap) {
+  if (!snap && !state.refreshFailed) {
     els.loadingState.hidden = false;
     els.providerList.hidden = true;
     els.emptyState.hidden = true;
@@ -2120,9 +2167,10 @@ function renderProviders() {
 
   if (!els.loadingState.hidden) els.loadingState.hidden = true;
   updateSyncTimestamp();
-  const providers = Array.isArray(snap.providers) ? snap.providers : [];
+  const providers = Array.isArray(snap?.providers) ? snap.providers : [];
 
   if (providers.length === 0) {
+    renderEmptyState();
     els.providerList.hidden = true;
     els.emptyState.hidden = false;
     els.providerList.replaceChildren();
@@ -2892,6 +2940,8 @@ async function runDiscover() {
 }
 
 function setSettingsOpen(open, targetTab = null) {
+  const changingView = Boolean(open) !== state.settingsOpen;
+  if (changingView && open) widgetHeightBeforeSettings = window.innerHeight;
   if (open) {
     for (const body of els.providerList.querySelectorAll('.secondary-body')) {
       for (const animation of body.getAnimations()) animation.cancel();
@@ -2922,6 +2972,16 @@ function setSettingsOpen(open, targetTab = null) {
   renderSubOverlay();
   renderUpdaterUi();
   updateSpaceAwareLayout();
+  if (changingView && open && window.innerHeight < 480) {
+    // Keep a stable viewport across tabs, even when the HUD is only one row.
+    window.usageWatch.fitHeight(480, { instant: reduceMotion.matches });
+  } else if (changingView && !open && widgetHeightBeforeSettings !== null) {
+    const previous = widgetHeightBeforeSettings;
+    widgetHeightBeforeSettings = null;
+    if (Math.abs(window.innerHeight - previous) > 1 || previous < 480) {
+      window.usageWatch.fitHeight(previous, { instant: reduceMotion.matches });
+    }
+  }
   scheduleAutoFit();
 }
 
@@ -3050,9 +3110,7 @@ function wireEvents() {
   document.addEventListener('pointerdown', () => document.documentElement.classList.remove('keyboard'), true);
   els.btnPin.addEventListener('click', () => window.usageWatch.togglePin());
 
-  els.btnRefresh.addEventListener('click', () => {
-    window.usageWatch.refresh(true);
-  });
+  els.btnRefresh.addEventListener('click', refreshQuotas);
 
   els.btnSettings.addEventListener('click', () => {
     setSettingsOpen(!state.settingsOpen);
@@ -3083,13 +3141,7 @@ function wireEvents() {
     });
   }
 
-  if (els.btnEmptyDiscover) {
-    els.btnEmptyDiscover.addEventListener('click', async () => {
-      setSettingsOpen(true, 'agents');
-      await runDiscover();
-      scheduleAutoFit();
-    });
-  }
+  els.btnEmptyRetry.addEventListener('click', refreshQuotas);
 
   if (els.btnEmptySettings) {
     els.btnEmptySettings.addEventListener('click', () => {
@@ -3211,6 +3263,12 @@ function wireEvents() {
     }, 120);
   });
 
+  els.selectAlert.addEventListener('change', () => {
+    saveConfigAuto({ ui: { alertThreshold: Number(els.selectAlert.value) } });
+  });
+  els.checkUpdates.addEventListener('change', () => {
+    saveConfigAuto({ ui: { autoCheckUpdates: els.checkUpdates.checked } });
+  });
   els.selectPoll.addEventListener('change', () => {
     saveConfigAuto({ ui: { pollSeconds: Number(els.selectPoll.value) } });
   });
@@ -3245,7 +3303,7 @@ function wireEvents() {
       else if (state.settingsOpen) setSettingsOpen(false);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
       e.preventDefault();
-      window.usageWatch.refresh(true);
+      refreshQuotas();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
       e.preventDefault();
       window.usageWatch.togglePin();
@@ -3257,6 +3315,7 @@ function wireEvents() {
 
   window.usageWatch.onQuotaUpdate((snap) => {
     state.snapshot = snap;
+    state.refreshFailed = false;
     const newActivity = snap?.activity && JSON.stringify(snap.activity) !== JSON.stringify(state.activity);
     if (newActivity) state.activity = snap.activity;
     renderProviders();
@@ -3298,6 +3357,7 @@ function wireEvents() {
 
   window.usageWatch.onLoadingState((loading) => {
     state.loading = Boolean(loading);
+    if (!els.emptyState.hidden) renderEmptyState();
     els.btnRefresh.classList.toggle('is-loading', state.loading);
     els.btnRefresh.setAttribute('aria-busy', String(state.loading));
   });
@@ -3307,7 +3367,14 @@ function wireProjectLinks(supportUrl) {
   const repo = 'https://github.com/Bil8l/usage-watch';
   const error = document.getElementById('link-error');
   for (const [id, url] of [['btn-guide', repo + '#readme'], ['btn-issues', repo + '/issues'], ['btn-support', supportUrl]]) {
-    if (!url) continue;
+    if (id === 'btn-support') {
+      if (typeof url !== 'string' || !/^https:\/\/[^/?#]/i.test(url) || /^https:\/\/[^/?#]*@/i.test(url) || /[\s\\]/.test(url)) continue;
+      try {
+        const target = new URL(url);
+        if (!target.hostname || target.username || target.password) continue;
+      } catch { continue; }
+      document.getElementById('support-row').hidden = false;
+    }
     const button = document.getElementById(id);
     if (!button) continue;
     button.hidden = false;

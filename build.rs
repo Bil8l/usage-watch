@@ -308,9 +308,10 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let _target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.0".to_string());
+    let version = env::var("CARGO_PKG_VERSION").expect("Cargo package version");
     let repo = env::var("CARGO_PKG_REPOSITORY").unwrap_or_default();
-    let support_url = env::var("UW_SUPPORT_URL").unwrap_or_default();
+    let support_url = env::var("UW_SUPPORT_URL").ok()
+        .filter(|s| !s.chars().any(char::is_control)).unwrap_or_default();
     println!("cargo:rustc-env=UW_APP_VERSION={}", version);
     println!("cargo:rustc-env=UW_APP_REPO={}", repo);
     println!("cargo:rustc-env=UW_SUPPORT_URL={}", support_url);

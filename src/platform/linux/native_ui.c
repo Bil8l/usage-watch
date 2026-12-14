@@ -96,6 +96,20 @@ static bool g_gtk_initialized = false;
 
 static void ensure_gtk_init(void) {
     if (!g_gtk_initialized) {
+        // Match usage-watch.desktop on Wayland and the WM_CLASS on X11.
+        g_set_prgname("usage-watch");
+        g_set_application_name("Usage Watch");
+        // GTK3 needs XWayland for absolute positioning, corner snapping and
+        // keep-above on Plasma. Respect explicit backend choices and pure Wayland.
+        const char *desktop = g_getenv("XDG_CURRENT_DESKTOP");
+        if (!g_getenv("GDK_BACKEND") && g_getenv("DISPLAY") &&
+            g_getenv("WAYLAND_DISPLAY") && desktop && strstr(desktop, "KDE")) {
+            gdk_set_allowed_backends("x11,wayland");
+        }
+        // Avoid corrupted gradient scanlines on older Intel GPUs under XWayland.
+        if (g_getenv("DISPLAY") && g_getenv("WAYLAND_DISPLAY")) {
+            g_setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", FALSE);
+        }
         int argc = 0;
         char **argv = NULL;
         gtk_init_check(&argc, &argv);
@@ -661,6 +675,7 @@ void *uw_linux_create_window(
     w->last_h = clamped.height;
 
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_icon_name(GTK_WINDOW(win), "usage-watch");
     gtk_window_set_title(GTK_WINDOW(win), "Usage Watch");
     gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(win), TRUE);

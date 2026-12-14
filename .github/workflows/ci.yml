@@ -16,6 +16,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run unit tests
         run: cargo test
+      - name: Exercise native window, icons, settings and quota layout
+        run: python scripts/test-ui.py
       - name: Build release binary
         run: cargo build --release
       - name: Stage Windows binary
@@ -25,6 +27,21 @@ jobs:
         with:
           name: UsageWatch-windows-x64
           path: dist/UsageWatch.exe
+
+  test-macos-intel:
+    name: Native UI (macOS Intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: python3 scripts/test-ui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-macos-intel
+          path: target/ui-snapshots/*.png
+          if-no-files-found: error
 
   build-macos:
     name: macOS (Universal arm64 + x86_64)
@@ -36,6 +53,13 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Run unit tests
         run: cargo test
+      - name: Exercise native window, icons, settings and quota layout
+        run: python3 scripts/test-ui.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-macos-apple-silicon
+          path: target/ui-snapshots/*.png
+          if-no-files-found: error
       - name: Build Apple Silicon (arm64)
         run: cargo build --release --target aarch64-apple-darwin
       - name: Build Intel (x86_64)
@@ -64,29 +88,35 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    # Keep the glibc baseline at Debian 12 on both runner architectures.
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK3 + WebKit2GTK + dev dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            rpm pacman-package-manager libarchive-tools file pkg-config \
+            python3 dbus-x11 xvfb xauth fonts-dejavu-core libgl1-mesa-dri \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libcurl4 \
             libsqlite3-0 \
             zlib1g-dev
-      - uses: dtolnay/rust-toolchain@stable
       - name: Run unit tests
         run: cargo test
+      - name: Exercise native window, icons, settings and quota layout
+        run: python3 scripts/test-ui.py
       - name: Build release binary
         run: cargo build --release
-      - name: Package portable binary, .tar.gz, and .deb
-        run: bash scripts/package-linux.sh
+      - name: Build and verify portable, Debian, RPM and Arch packages
+        run: |
+          bash scripts/package-linux.sh
+          bash scripts/verify-linux.sh
       - name: Verify Linux binary CLI probe
         run: |
-          file "dist/UsageWatch-linux-${{ matrix.arch }}"
-          "dist/UsageWatch-linux-${{ matrix.arch }}" --probe --json | head -c 300
+          "dist/UsageWatch-linux-${{ matrix.arch }}" --probe --json > /tmp/probe.json
+          head -c 300 /tmp/probe.json
       - uses: actions/upload-artifact@v4
         with:
           name: UsageWatch-linux-${{ matrix.arch }}
