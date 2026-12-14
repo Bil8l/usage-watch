@@ -306,7 +306,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let _target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.0".to_string());
     let repo = env::var("CARGO_PKG_REPOSITORY").unwrap_or_default();
@@ -386,7 +386,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", ico_path.display());
 
             if rc_path.exists() && ico_path.exists() {
-                if target_env == "gnu" {
+                if _target_env == "gnu" {
                     let res_obj = out_dir.join("app_rc.o");
                     let status = Command::new("windres")
                         .arg(&rc_path)
@@ -401,7 +401,7 @@ fn main() {
                             println!("cargo:rustc-link-arg-bin=UsageWatch={}", res_obj.display());
                         }
                     }
-                } else if target_env == "msvc" {
+                } else if _target_env == "msvc" {
                     if let Some(rc_exe) = find_msvc_rc() {
                         let res_file = out_dir.join("app.res");
                         let status = Command::new(rc_exe)

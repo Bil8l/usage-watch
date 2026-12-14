@@ -3,7 +3,6 @@
 
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
-#include <JavaScriptCore/JavaScriptCore.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <stdbool.h>
