@@ -56,6 +56,14 @@ cargo test
 cargo run --release
 ```
 
+### Cross-platform checks
+
+Run `python scripts/test-ui.py` on Windows or `python3 scripts/test-ui.py` on macOS and Linux. The test builds a temporary copy of the native window with sample data. It checks the app and provider icons, settings tabs, keyboard shortcut, quota refresh, and window resizing without reading account sessions.
+
+The [CI workflow](.github/workflows/ci.yml) runs on Windows x64, Apple Silicon, Intel Mac, Linux x86_64, and Linux ARM64. Mac screenshots are saved with the workflow artifacts. Extend the shared checks in `scripts/ui-smoke.js` when adding UI features.
+
+The [release workflow](.github/workflows/release.yml) calls the same build and test jobs for a version tag. Publication requires all five jobs to succeed, a tag matching Cargo.toml, and the complete set of installers and portable downloads. Every release includes a SHA256SUMS file.
+
 ### Packaging
 
 - **Windows**:

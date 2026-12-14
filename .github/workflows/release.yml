@@ -45,11 +45,10 @@ jobs:
             TAG="v${CARGO_VER}"
           fi
           [[ "$TAG" == "v${CARGO_VER}" ]] || exit 1
-          (cd release-assets && sha256sum -c UsageWatch.exe.sha256)
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             [[ "$(git rev-list -n1 "$TAG")" == "$GITHUB_SHA" ]] || exit 1
           fi
-          (cd release-assets && sha256sum UsageWatch.exe UsageWatch-linux-* UsageWatch-macOS-* > SHA256SUMS)
+          bash scripts/verify-release.sh release-assets
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           ls -lh release-assets/
       - name: Publish GitHub Release
