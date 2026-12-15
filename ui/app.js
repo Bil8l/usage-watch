@@ -3423,7 +3423,7 @@ function wireDiagnostics(initial) {
   const arch = ['aarch64', 'x86_64'].includes(initial.architecture) ? initial.architecture : '';
   const version = initial.updater?.currentVersion;
   const mode = initial.systemInstall ? 'System' : {
-    'macos-app': 'App bundle', portable: 'Portable', source: 'Development'
+    'macos-app': 'App bundle', appimage: 'AppImage', portable: 'Portable', source: 'Development'
   }[initial.updater?.runtimeMode];
   const engine = navigator.userAgent.match(/Edg\/([\d.]+)/) || navigator.userAgent.match(/AppleWebKit\/([\d.]+)/);
   const summary = [

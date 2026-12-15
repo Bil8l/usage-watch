@@ -32,6 +32,13 @@ Download the package for your distribution from [Releases](https://github.com/Bi
 
 Run `uname -m` to check your CPU. For ARM64, replace `x86_64` with `aarch64` or `amd64` with `arm64` for Debian packages. To upgrade a system installation, repeat the install command with the newer package.
 
+**AppImage** (any distro, no administrator access)
+
+```sh
+chmod +x UsageWatch-linux-x86_64.AppImage
+./UsageWatch-linux-x86_64.AppImage
+```
+
 **Portable install without administrator access** (X11 or Wayland)
 
 ```sh
@@ -39,7 +46,7 @@ tar -xzf UsageWatch-linux-x86_64.tar.gz
 ./UsageWatch-linux-x86_64/install.sh
 ```
 
-The portable build uses system libraries. It requires compatible glibc, GTK 3, WebKitGTK 4.1, libcurl and SQLite. Install `secret-tool` and a Secret Service keyring for credential storage. An AppIndicator library enables the tray icon. If launch fails, run `UsageWatch` in a terminal (or `~/.local/bin/UsageWatch` for portable installs) to see missing library errors.
+The AppImage and portable builds use system libraries. They require compatible glibc, GTK 3, WebKitGTK 4.1, libcurl and SQLite. Install `secret-tool` and a Secret Service keyring for credential storage. An AppIndicator library enables the tray icon. If launch fails, run `UsageWatch` in a terminal (or `~/.local/bin/UsageWatch` for portable installs) to see missing library errors.
 
 Open **Settings → Accounts** to choose providers, rename accounts, and track renewal dates. Press `Ctrl+P` / `⌘P` to keep the widget on top, double-click any account or provider name on the main screen to rename it, or double-click the title bar to fit the window to its contents.
 
@@ -84,7 +91,7 @@ The [release workflow](.github/workflows/release.yml) calls the same build and t
   bash scripts/package-linux.sh
   ```
 
-  Packaging creates the standalone executable and portable archive. Install `dpkg`, `rpm` and `libarchive-tools` on Debian to produce all three native packages. Install `pacman-package-manager` and run `bash scripts/verify-linux.sh` to check the outputs. CI builds on Debian 12 for both CPU architectures.
+  Packaging creates the standalone executable and portable archive. Install `dpkg`, `rpm`, `libarchive-tools`, and `appimagetool` (plus `squashfs-tools`) on Debian to produce all three native packages and the AppImage. Install `pacman-package-manager` and run `bash scripts/verify-linux.sh` to check the outputs. CI builds on Debian 12 for both CPU architectures.
 
 ## Support Usage Watch
 

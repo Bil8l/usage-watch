@@ -239,6 +239,15 @@ pub fn open_external_url(url: &str) -> bool {
         .is_ok()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn resolve_linux_autostart_exec(exe_path: &Path, appimage_env: Option<&str>) -> PathBuf {
+    appimage_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exe_path.to_path_buf())
+}
+
 pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -294,7 +303,9 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> bool {
         if fs::create_dir_all(&autostart_dir).is_err() {
             return false;
         }
-        let exe_str = exe_path.to_string_lossy();
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let launch_exe = resolve_linux_autostart_exec(exe_path, appimage_env.as_deref());
+        let exe_str = launch_exe.to_string_lossy();
         let exec_line = if exe_str.contains(' ') {
             format!("\"{}\"", exe_str.replace('"', "\\\""))
         } else {
@@ -592,4 +603,32 @@ pub fn notify_existing_instance(name: &str, _msg: u32) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_autostart_prefers_appimage_over_mount_exe() {
+        let mount_exe = Path::new("/tmp/.mount_UsageW1234/usr/bin/UsageWatch");
+        let appimage = "/home/user/Applications/UsageWatch-linux-x86_64.AppImage";
+
+        assert_eq!(
+            resolve_linux_autostart_exec(mount_exe, Some(appimage)),
+            PathBuf::from(appimage)
+        );
+        assert_eq!(
+            resolve_linux_autostart_exec(mount_exe, Some("  /opt/UsageWatch.AppImage  ")),
+            PathBuf::from("/opt/UsageWatch.AppImage")
+        );
+        assert_eq!(
+            resolve_linux_autostart_exec(mount_exe, Some("   ")),
+            mount_exe.to_path_buf()
+        );
+        assert_eq!(
+            resolve_linux_autostart_exec(mount_exe, None),
+            mount_exe.to_path_buf()
+        );
+    }
 }

@@ -171,4 +171,21 @@ EOF
   cp "$WORK/arch.pkg.tar.zst" "$PORTABLE.pkg.tar.zst"
 fi
 
+if command -v appimagetool >/dev/null; then
+  APPDIR="$WORK/UsageWatch.AppDir"
+  mkdir -p "$APPDIR"
+  cp -a "$PAYLOAD/usr" "$APPDIR/"
+  install -m644 "$BUNDLE_DIR/usage-watch.desktop" "$APPDIR/usage-watch.desktop"
+  install -m644 "$BUNDLE_DIR/usage-watch.png" "$APPDIR/usage-watch.png"
+  install -m644 "$BUNDLE_DIR/usage-watch.png" "$APPDIR/.DirIcon"
+  cat > "$APPDIR/AppRun" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+exec "$(dirname "$(readlink -f "$0")")/usr/bin/UsageWatch" "$@"
+EOF
+  chmod 755 "$APPDIR/AppRun"
+  ARCH="$RUST_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 appimagetool --no-appstream "$APPDIR" "$PORTABLE.AppImage"
+  chmod 755 "$PORTABLE.AppImage"
+fi
+
 ls -lh dist/UsageWatch-linux-*

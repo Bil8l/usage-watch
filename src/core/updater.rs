@@ -41,6 +41,8 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github-releases.githubusercontent.com",
 ];
 
+const APPIMAGE_MOUNT_ENV_VARS: &[&str] = &["APPIMAGE", "APPDIR", "ARGV0", "OWD"];
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
@@ -318,6 +320,20 @@ pub fn select_release_asset_for_platform(
         } else {
             "x86_64"
         };
+        if runtime_mode == "appimage" {
+            let exact = assets.iter().find(|a| {
+                let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+                n == format!("usagewatch-linux-{}.appimage", arch_tag)
+            });
+            if let Some(a) = exact {
+                return normalize_asset(a, "appimage");
+            }
+            let fallback = assets.iter().find(|a| {
+                let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
+                n.contains("linux") && n.contains(arch_tag) && n.ends_with(".appimage")
+            });
+            return fallback.and_then(|a| normalize_asset(a, "appimage"));
+        }
         let exact = assets.iter().find(|a| {
             let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
             n == format!("usagewatch-linux-{}", arch_tag)
@@ -329,6 +345,7 @@ pub fn select_release_asset_for_platform(
             let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
             n.contains("linux")
                 && n.contains(arch_tag)
+                && !n.ends_with(".appimage")
                 && !n.ends_with(".deb")
                 && !n.ends_with(".rpm")
                 && !n.ends_with(".pkg.tar.zst")
@@ -482,6 +499,16 @@ fn verify_downloaded_binary(file_path: &Path, asset: &Json) -> Result<(), String
                 return Err("Downloaded file is not a valid native executable.".to_string());
             }
         }
+        Some("appimage") => {
+            let mut f = File::open(file_path)
+                .map_err(|e| format!("Failed to inspect downloaded AppImage: {}", e))?;
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)
+                .map_err(|_| "Downloaded file is not a valid Linux AppImage.".to_string())?;
+            if magic != [0x7f, b'E', b'L', b'F'] {
+                return Err("Downloaded file is not a valid Linux AppImage.".to_string());
+            }
+        }
         Some("macos-app-zip") => {
             let mut f = File::open(file_path)
                 .map_err(|e| format!("Failed to inspect downloaded archive: {}", e))?;
@@ -526,30 +553,37 @@ fn find_enclosing_macos_app(exec_path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
-    let default_name = if cfg!(windows) {
-        "UsageWatch.exe"
-    } else {
-        "UsageWatch"
-    };
-    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(default_name));
-
-    if let Ok(portable_env) = std::env::var("PORTABLE_EXECUTABLE_FILE") {
-        let trimmed = portable_env.trim();
-        if !trimmed.is_empty() {
-            return (
-                "portable".to_string(),
-                Some(PathBuf::from(trimmed)),
-                exec_path,
-                true,
-            );
-        }
+fn detect_runtime_mode_for(
+    exec_path: PathBuf,
+    portable_env: Option<&Path>,
+    appimage_env: Option<&Path>,
+    target_os: &str,
+    is_debug: bool,
+) -> (String, Option<PathBuf>, PathBuf, bool) {
+    if let Some(p) = portable_env.filter(|p| !p.to_string_lossy().trim().is_empty()) {
+        return (
+            "portable".to_string(),
+            Some(PathBuf::from(p.to_string_lossy().trim())),
+            exec_path,
+            true,
+        );
     }
 
-    if !cfg!(debug_assertions) {
-        if cfg!(target_os = "macos") {
+    if !is_debug {
+        if target_os == "macos" {
             if let Some(app_bundle) = find_enclosing_macos_app(&exec_path) {
                 return ("macos-app".to_string(), Some(app_bundle), exec_path, false);
+            }
+        }
+        if target_os == "linux" {
+            if let Some(appimage) = appimage_env.filter(|p| !p.to_string_lossy().trim().is_empty())
+            {
+                return (
+                    "appimage".to_string(),
+                    Some(PathBuf::from(appimage.to_string_lossy().trim())),
+                    exec_path,
+                    false,
+                );
             }
         }
         return (
@@ -561,6 +595,65 @@ fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
     }
 
     ("source".to_string(), None, exec_path, false)
+}
+
+fn detect_runtime_mode() -> (String, Option<PathBuf>, PathBuf, bool) {
+    let default_name = if cfg!(windows) {
+        "UsageWatch.exe"
+    } else {
+        "UsageWatch"
+    };
+    let exec_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(default_name));
+    let portable_env = std::env::var("PORTABLE_EXECUTABLE_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    #[cfg(target_os = "linux")]
+    let appimage_env = std::env::var("APPIMAGE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(target_os = "linux"))]
+    let appimage_env: Option<PathBuf> = None;
+
+    let target_os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+
+    detect_runtime_mode_for(
+        exec_path,
+        portable_env.as_deref(),
+        appimage_env.as_deref(),
+        target_os,
+        cfg!(debug_assertions),
+    )
+}
+
+fn clear_appimage_mount_env(cmd: &mut Command) {
+    for key in APPIMAGE_MOUNT_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
+fn unwritable_target_message(runtime_mode: &str, target_dir: &Path) -> String {
+    if runtime_mode == "appimage" {
+        format!(
+            "Cannot write to {}. Download the latest .AppImage from GitHub Releases to update manually.",
+            target_dir.display()
+        )
+    } else {
+        format!(
+            "Cannot write to {}. Update manually from the GitHub release for your platform.",
+            target_dir.display()
+        )
+    }
 }
 
 fn spawn_update_helper(helper_exe: &Path, handoff_path: &Path, work_dir: &Path) -> Result<(), String> {
@@ -575,6 +668,7 @@ fn spawn_update_helper(helper_exe: &Path, handoff_path: &Path, work_dir: &Path) 
             cmd.env_remove(&k);
         }
     }
+    clear_appimage_mount_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -729,12 +823,29 @@ impl AppUpdater {
             let target = self.portable_exe_path.clone()?;
             return Some((target.clone(), target));
         }
+        if self.runtime_mode == "appimage" && kind == "appimage" {
+            let target = self.portable_exe_path.clone()?;
+            return Some((target.clone(), target));
+        }
         if self.runtime_mode == "macos-app" && kind == "macos-app-zip" {
             let app_bundle = self.portable_exe_path.clone()?;
             let launch_bin = app_bundle.join("Contents").join("MacOS").join("UsageWatch");
             return Some((app_bundle, launch_bin));
         }
         None
+    }
+
+    fn can_auto_update_asset(&self, asset: Option<&Json>) -> bool {
+        let has_sha = asset
+            .and_then(|a| a.get_str("sha256"))
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        has_sha
+            && self.runtime_mode != "source"
+            && self
+                .resolve_install_targets(asset)
+                .and_then(|(target, _)| target.parent().map(Path::to_path_buf))
+                .is_some_and(|dir| can_write_directory(&dir))
     }
 
     fn confirm_startup_with_env(
@@ -902,18 +1013,7 @@ impl AppUpdater {
         }
 
         let asset = select_release_asset(&release, &self.runtime_mode);
-        let targets = self.resolve_install_targets(asset.as_ref());
-        let has_sha = asset
-            .as_ref()
-            .and_then(|a| a.get_str("sha256"))
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
-        let can_auto_update = has_sha
-            && self.runtime_mode != "source"
-            && targets
-                .as_ref()
-                .and_then(|(target, _)| target.parent())
-                .is_some_and(can_write_directory);
+        let can_auto_update = self.can_auto_update_asset(asset.as_ref());
 
         let asset_name = asset
             .as_ref()
@@ -1040,6 +1140,18 @@ impl AppUpdater {
             });
         };
 
+        let target_dir = target_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        if !can_write_directory(&target_dir) {
+            return self.apply_patch(json_obj! {
+                "status" => "error",
+                "canAutoUpdate" => false,
+                "error" => unwritable_target_message(&self.runtime_mode, &target_dir),
+            });
+        }
+
         if !can_auto_update {
             let err_msg = if self.runtime_mode == "source" {
                 "In-app updates require a packaged build of Usage Watch."
@@ -1049,21 +1161,6 @@ impl AppUpdater {
             return self.apply_patch(json_obj! {
                 "status" => "error",
                 "error" => err_msg,
-            });
-        }
-
-        let target_dir = target_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        if !can_write_directory(&target_dir) {
-            return self.apply_patch(json_obj! {
-                "status" => "error",
-                "canAutoUpdate" => false,
-                "error" => format!(
-                    "Cannot write to {}. Update manually from the GitHub release for your platform.",
-                    target_dir.display()
-                ),
             });
         }
 
@@ -1283,8 +1380,9 @@ fn launch_and_monitor(
     }
     cmd.env("USAGE_WATCH_UPDATED_TO", result_version)
         .env("USAGE_WATCH_UPDATE_FOLDER", &folder_name)
-        .env_remove("ELECTRON_RUN_AS_NODE")
-        .stdin(Stdio::null())
+        .env_remove("ELECTRON_RUN_AS_NODE");
+    clear_appimage_mount_env(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -1464,6 +1562,7 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o755));
             let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
         }
     }
@@ -1767,6 +1866,312 @@ mod tests {
 
         let bad_size = json_obj! { "kind" => "exe", "size" => 999i64 };
         assert!(verify_downloaded_binary(&good_exe, &bad_size).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_appimage_assets_and_isolates_from_standalone_linux() {
+        let sha = "330a10a5ddc98d754abfb64dc1ed03c5f98a4d0686b7e7aced639c84019a901e";
+        let release = json_obj! {
+            "tag_name" => "v1.6.0",
+            "assets" => vec![
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64",
+                    "size" => 1_400_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-x86_64",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-aarch64",
+                    "size" => 1_400_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-aarch64",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64.AppImage",
+                    "size" => 1_900_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-x86_64.AppImage",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-aarch64.AppImage",
+                    "size" => 1_900_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-aarch64.AppImage",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64.deb",
+                    "size" => 900_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-x86_64.deb",
+                },
+            ],
+        };
+
+        let appimage_x64 =
+            select_release_asset_for_platform(&release, "appimage", "linux", "x86_64").unwrap();
+        assert_eq!(
+            appimage_x64.get_str("name"),
+            Some("UsageWatch-linux-x86_64.AppImage")
+        );
+        assert_eq!(appimage_x64.get_str("kind"), Some("appimage"));
+        assert_eq!(appimage_x64.get_str("sha256"), Some(sha));
+
+        let appimage_arm =
+            select_release_asset_for_platform(&release, "appimage", "linux", "aarch64").unwrap();
+        assert_eq!(
+            appimage_arm.get_str("name"),
+            Some("UsageWatch-linux-aarch64.AppImage")
+        );
+        assert_eq!(appimage_arm.get_str("kind"), Some("appimage"));
+
+        // Non-AppImage portable Linux still picks standalone binary over AppImage
+        let portable_x64 =
+            select_release_asset_for_platform(&release, "portable", "linux", "x86_64").unwrap();
+        assert_eq!(
+            portable_x64.get_str("name"),
+            Some("UsageWatch-linux-x86_64")
+        );
+        assert_eq!(portable_x64.get_str("kind"), Some("unix-bin"));
+
+        // AppImage mode never falls back to raw standalone binary or packages
+        let no_appimage_release = json_obj! {
+            "assets" => vec![
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64",
+                    "size" => 1_400_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-linux-x86_64",
+                },
+                json_obj! {
+                    "name" => "UsageWatch-linux-x86_64.deb",
+                    "size" => 900_000i64,
+                    "digest" => format!("sha256:{}", sha),
+                    "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.0/UsageWatch-linux-x86_64.deb",
+                },
+            ],
+        };
+        assert!(select_release_asset_for_platform(
+            &no_appimage_release,
+            "appimage",
+            "linux",
+            "x86_64"
+        )
+        .is_none());
+
+        // Portable Linux fallback excludes .AppImage so it never treats an AppImage as a raw binary
+        let appimage_only_release = json_obj! {
+            "assets" => vec![json_obj! {
+                "name" => "UsageWatch-linux-x86_64.AppImage",
+                "size" => 1_900_000i64,
+                "digest" => format!("sha256:{}", sha),
+                "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-x86_64.AppImage",
+            }],
+        };
+        assert!(select_release_asset_for_platform(
+            &appimage_only_release,
+            "portable",
+            "linux",
+            "x86_64"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn detects_appimage_runtime_mode_and_resolves_appimage_targets() {
+        let mount_exe = PathBuf::from("/tmp/.mount_UsageWabc123/usr/bin/UsageWatch");
+        let appimage_path = PathBuf::from("/home/user/Applications/UsageWatch-linux-x86_64.AppImage");
+
+        let (mode, target, exec, has_wrapper) = detect_runtime_mode_for(
+            mount_exe.clone(),
+            None,
+            Some(&appimage_path),
+            "linux",
+            false,
+        );
+        assert_eq!(mode, "appimage");
+        assert_eq!(target, Some(appimage_path.clone()));
+        assert_eq!(exec, mount_exe);
+        assert!(!has_wrapper);
+
+        // Blank APPIMAGE falls back to portable
+        let (mode_blank, target_blank, _, _) = detect_runtime_mode_for(
+            mount_exe.clone(),
+            None,
+            Some(Path::new("   ")),
+            "linux",
+            false,
+        );
+        assert_eq!(mode_blank, "portable");
+        assert_eq!(target_blank, Some(mount_exe.clone()));
+
+        // Non-Linux ignores APPIMAGE
+        let (mode_win, target_win, _, _) = detect_runtime_mode_for(
+            PathBuf::from("C:\\Tools\\UsageWatch.exe"),
+            None,
+            Some(&appimage_path),
+            "windows",
+            false,
+        );
+        assert_eq!(mode_win, "portable");
+        assert_eq!(target_win, Some(PathBuf::from("C:\\Tools\\UsageWatch.exe")));
+
+        // Debug builds remain source mode even if APPIMAGE is present in parent env
+        let (mode_dbg, target_dbg, _, _) = detect_runtime_mode_for(
+            mount_exe.clone(),
+            None,
+            Some(&appimage_path),
+            "linux",
+            true,
+        );
+        assert_eq!(mode_dbg, "source");
+        assert_eq!(target_dbg, None);
+
+        // Target resolution uses $APPIMAGE, NOT the FUSE mount exec_path
+        let updater = AppUpdater::new_with_runtime(
+            "1.5.0".to_string(),
+            "Bil8l".to_string(),
+            "usage-watch".to_string(),
+            "appimage".to_string(),
+            Some(appimage_path.clone()),
+            mount_exe,
+            false,
+            Arc::new(|_| {}),
+        );
+        let appimage_asset = json_obj! { "kind" => "appimage" };
+        let unix_bin_asset = json_obj! { "kind" => "unix-bin" };
+        assert_eq!(
+            updater.resolve_install_targets(Some(&appimage_asset)),
+            Some((appimage_path.clone(), appimage_path))
+        );
+        assert_eq!(updater.resolve_install_targets(Some(&unix_bin_asset)), None);
+    }
+
+    #[test]
+    fn appimage_writability_and_manual_update_guidance() {
+        let sha = "330a10a5ddc98d754abfb64dc1ed03c5f98a4d0686b7e7aced639c84019a901e";
+        let dir = std::env::temp_dir().join(format!("uw_appimage_write_{}", now_ms()));
+        let apps_dir = dir.join("Applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+
+        // File blocking directory creation simulates an unwritable parent cross-platform
+        let unwritable_blocker = dir.join("readonly_blocker");
+        fs::write(&unwritable_blocker, b"not-a-dir").unwrap();
+        let fake_fuse_exe = unwritable_blocker.join("usr").join("bin").join("UsageWatch");
+
+        let appimage_asset = json_obj! {
+            "name" => "UsageWatch-linux-x86_64.AppImage",
+            "kind" => "appimage",
+            "size" => 1_900_000i64,
+            "sha256" => sha,
+            "url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-linux-x86_64.AppImage",
+        };
+
+        // Writable $APPIMAGE directory allows auto-update even though FUSE exec_path is unwritable
+        let writable_appimage = apps_dir.join("UsageWatch-linux-x86_64.AppImage");
+        let writable_updater = AppUpdater::new_with_runtime(
+            "1.5.0".to_string(),
+            "Bil8l".to_string(),
+            "usage-watch".to_string(),
+            "appimage".to_string(),
+            Some(writable_appimage.clone()),
+            fake_fuse_exe.clone(),
+            false,
+            Arc::new(|_| {}),
+        );
+        assert!(writable_updater.can_auto_update_asset(Some(&appimage_asset)));
+
+        // confirm_startup uses $APPIMAGE parent dir rather than FUSE mount dir
+        let folder_name = ".usage-watch-update-Ap12Im";
+        let update_dir = apps_dir.join(folder_name);
+        fs::create_dir_all(&update_dir).unwrap();
+        let st = writable_updater.confirm_startup_with_env(
+            Some("1.5.0"),
+            Some(folder_name),
+            writable_appimage.parent(),
+        );
+        assert_eq!(st.get_str("status"), Some("updated"));
+        assert!(update_dir.join("started").exists());
+
+        // Unwritable $APPIMAGE directory disables auto-update and gives clean .AppImage manual guidance
+        let unwritable_appimage = unwritable_blocker.join("UsageWatch-linux-x86_64.AppImage");
+        let unwritable_updater = AppUpdater::new_with_runtime(
+            "1.5.0".to_string(),
+            "Bil8l".to_string(),
+            "usage-watch".to_string(),
+            "appimage".to_string(),
+            Some(unwritable_appimage),
+            fake_fuse_exe,
+            false,
+            Arc::new(|_| {}),
+        );
+        assert!(!unwritable_updater.can_auto_update_asset(Some(&appimage_asset)));
+
+        {
+            let mut g = unwritable_updater.inner.lock().unwrap();
+            g.selected_asset = Some(appimage_asset);
+            g.state.set("status", Json::Str("available".to_string()));
+            g.state.set("latestVersion", Json::Str("1.6.0".to_string()));
+            g.state.set("canAutoUpdate", Json::Bool(false));
+        }
+        let apply_res = unwritable_updater.download_and_apply(Arc::new(|| {}));
+        assert_eq!(apply_res.get_str("status"), Some("error"));
+        assert_eq!(apply_res.get_bool("canAutoUpdate"), Some(false));
+        let err = apply_res.get_str("error").unwrap_or("");
+        assert!(err.contains(".AppImage"), "unexpected error: {}", err);
+        assert!(!err.contains("UsageWatch.exe"), "unexpected error: {}", err);
+        assert!(!err.contains("dpkg"), "unexpected error: {}", err);
+        assert!(!err.contains("pacman"), "unexpected error: {}", err);
+
+        // Explicit /opt message check
+        let opt_msg = unwritable_target_message("appimage", Path::new("/opt"));
+        assert!(opt_msg.contains("/opt"));
+        assert!(opt_msg.contains(".AppImage"));
+        assert!(!opt_msg.contains("UsageWatch.exe"));
+        assert!(!opt_msg.contains("dpkg"));
+        assert!(!opt_msg.contains("pacman"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_appimage_magic_bytes() {
+        let dir = std::env::temp_dir().join(format!("uw_appimage_magic_{}", now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Standard type-2 AppImage ELF header (\x7fELF + AI\x02 at offset 8)
+        let type2_path = dir.join("type2.AppImage");
+        let type2_bytes = b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00";
+        fs::write(&type2_path, type2_bytes).unwrap();
+        let type2_asset = json_obj! { "kind" => "appimage", "size" => type2_bytes.len() as i64 };
+        assert!(verify_downloaded_binary(&type2_path, &type2_asset).is_ok());
+
+        // Plain ELF header also accepted
+        let elf_path = dir.join("plain_elf.AppImage");
+        let elf_bytes = b"\x7fELF\x02\x01\x01\x00";
+        fs::write(&elf_path, elf_bytes).unwrap();
+        let elf_asset = json_obj! { "kind" => "appimage", "size" => elf_bytes.len() as i64 };
+        assert!(verify_downloaded_binary(&elf_path, &elf_asset).is_ok());
+
+        // Reject Mach-O, Windows PE, HTML, and truncated files
+        for (name, bytes) in [
+            ("macho.AppImage", b"\xcf\xfa\xed\xfe\x00\x00\x00\x00".as_slice()),
+            ("pe.AppImage", b"MZ\x90\x00\x03\x00\x00\x00".as_slice()),
+            ("html.AppImage", b"<!DOCTYPE html>".as_slice()),
+            ("short.AppImage", b"\x7fEL".as_slice()),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            let asset = json_obj! { "kind" => "appimage", "size" => bytes.len() as i64 };
+            let err = verify_downloaded_binary(&p, &asset).unwrap_err();
+            assert!(
+                err.contains("AppImage"),
+                "expected AppImage error for {}, got: {}",
+                name,
+                err
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

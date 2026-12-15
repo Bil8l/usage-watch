@@ -23,7 +23,19 @@ bsdtar -xf "$bin.pkg.tar.zst" -C "$work/arch"
 grep -Fx "arch = $arch" "$work/arch/.PKGINFO"
 tar -xzf "$bin.tar.gz" -C "$work"
 cmp "$bin" "$work/UsageWatch-linux-$arch/UsageWatch"
-for pkg in deb rpm arch; do
+appimage="$PWD/$bin.AppImage"
+test -s "$appimage"
+test -x "$appimage"
+[[ "$(od -An -tx1 -N4 "$appimage" | tr -d ' \n')" == "7f454c46" ]]
+readelf -h "$appimage" >/dev/null
+mkdir "$work/appimage"
+(cd "$work/appimage" && APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract >/dev/null)
+appdir="$work/appimage/squashfs-root"
+test -x "$appdir/AppRun"
+test -s "$appdir/usage-watch.desktop"
+test -s "$appdir/usage-watch.png"
+test -s "$appdir/.DirIcon"
+for pkg in deb rpm arch appimage/squashfs-root; do
   usr="$work/$pkg/usr"
   cmp "$bin" "$usr/bin/UsageWatch"
   test -x "$usr/bin/UsageWatch"
