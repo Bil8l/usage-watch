@@ -125,6 +125,7 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" dist/UsageWatch-macOS-app.zi
 DMG_STAGE="$(mktemp -d)"
 cp -R "$APP_DIR" "$DMG_STAGE/UsageWatch.app"
 ln -s /Applications "$DMG_STAGE/Applications"
+cp scripts/macos-install.html "$DMG_STAGE/If blocked - Open Anyway.html"
 rm -f dist/UsageWatch-macOS.dmg
 hdiutil create \
   -volname "Usage Watch" \

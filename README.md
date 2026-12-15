@@ -29,7 +29,8 @@ See how much AI usage you have left and when your limits reset. **Usage Watch** 
 
 ### macOS (11+ · Apple Silicon & Intel Universal)
 1. Open `UsageWatch-macOS.dmg` and drag **Usage Watch** to **Applications**.
-2. If macOS says Apple could not verify UsageWatch, click **Done**. Only if you trust the download and have verified its source, go to **System Settings → Privacy & Security**, scroll to **Security**, choose **Open Anyway** for UsageWatch, and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
+2. Open UsageWatch from Applications. If Apple says it cannot verify UsageWatch, click **Done**. Continue only if you trust the download and have verified its source.
+3. If the disk image includes **If blocked - Open Anyway.html**, double-click it and select **Open Privacy & Security**. You can also open **System Settings → Privacy & Security** directly. Scroll to **Security**, choose **Open Anyway** for UsageWatch, and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
 3. Click the menu bar icon anytime to toggle the widget, or right-click for options. Use `⌘R` to refresh and `⌘P` to pin on top.
 
 ### Linux

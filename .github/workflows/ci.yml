@@ -110,6 +110,10 @@ jobs:
           test -s "$app/Contents/Resources/AppIcon.icns"
           codesign --verify --deep --strict "$app"
           hdiutil verify dist/UsageWatch-macOS.dmg
+          mount="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist/UsageWatch-macOS.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          cmp scripts/macos-install.html "$mount/If blocked - Open Anyway.html"
           unzip -tq dist/UsageWatch-macOS-app.zip
           "$binary" --probe --json > "$RUNNER_TEMP/probe.json"
           head -c 300 "$RUNNER_TEMP/probe.json"
