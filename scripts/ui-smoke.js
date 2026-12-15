@@ -55,6 +55,7 @@
     }
     els.btnSettings.click();
     await waitForHeight(Math.max(480, measureDesiredWindowHeight()));
+    check(!els.btnSettingsClose.hasAttribute('data-tip'), 'close button obscures tabs');
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
     for (const tab of els.settingsTabs.querySelectorAll('button')) {
@@ -90,12 +91,16 @@
     els.btnSettings.click();
     await waitForHeight(start);
     check(!els.mainView.hidden && Math.abs(innerHeight - start) <= 2, 'restore ' + start + ' -> ' + innerHeight);
+    // The first real accounts must fit even with ongoing auto-fit switched off.
+    const autoFit = state.config.ui.autoFit;
+    state.config.ui.autoFit = false;
     await window.usageWatch.refresh();
     await sleep(250);
     await waitForHeight(measureDesiredWindowHeight());
     check(els.providerList.querySelectorAll('.bucket-row').length === 2, 'quota event');
     check(els.providerList.textContent.includes('63%'), 'remaining percentage');
     check(els.mainView.scrollHeight <= els.mainView.clientHeight + 2, 'clipped usage rows');
+    state.config.ui.autoFit = autoFit;
     const compact = innerHeight;
     await capture('widget');
     const mac = window.usageWatch.platform === 'darwin';

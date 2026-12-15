@@ -43,6 +43,9 @@ let savedToastTimer = null;
 let opacityDebounceTimer = null;
 let autoFitFrame = null;
 let lastFittedHeight = null;
+let initialFitPending = true;
+let emptyLaunchFitted = false;
+let checkoutReturnHeight = null;
 let widgetHeightBeforeSettings = null;
 let widthRefitTimer = null;
 let lastObservedWidth = 0;
@@ -2986,7 +2989,30 @@ function measureDesiredWindowHeight() {
   return desired;
 }
 
-function requestFitHeight(auto = false) {
+// An empty startup snapshot can precede the first accounts by several seconds.
+// Fit the first populated layout even when ongoing auto-fit is disabled.
+function fitInitialAccounts() {
+  if (!initialFitPending || document.hidden || state.settingsOpen) return false;
+  if (!state.snapshot?.providers?.length) {
+    if (emptyLaunchFitted || els.emptyState.hidden || !els.emptyState.offsetHeight) return false;
+    emptyLaunchFitted = true;
+    requestFitHeight(false, true);
+    return true;
+  }
+  if (els.providerList.hidden || !els.providerList.offsetHeight) return false;
+  initialFitPending = false;
+  updateSpaceAwareLayout();
+  requestFitHeight(false, true);
+  // The host can restore saved bounds after the first renderer measurement.
+  document.fonts.ready.then(() => setTimeout(() => {
+    if (state.settingsOpen || document.hidden || els.providerList.hidden) return;
+    updateSpaceAwareLayout();
+    if (Math.abs(innerHeight - measureDesiredWindowHeight()) > 2) requestFitHeight(false, true);
+  }, 300));
+  return true;
+}
+
+function requestFitHeight(auto = false, instant = false) {
   if (auto && (state.settingsOpen || state.config?.ui?.autoFit === false || !state.snapshot)) return;
   // setSecondaryOpen has already fitted the final layout. A simultaneous quota
   // update or ResizeObserver callback must not save an intermediate height.
@@ -2997,15 +3023,16 @@ function requestFitHeight(auto = false) {
   if (auto && lastFittedHeight === desired) return;
   if (!state.settingsOpen) lastFittedHeight = desired;
   if (desired > 40) {
-    window.usageWatch.fitHeight(desired, { auto, instant: reduceMotion.matches || document.documentElement.classList.contains('keyboard') });
+    window.usageWatch.fitHeight(desired, { auto, instant: instant || reduceMotion.matches || document.documentElement.classList.contains('keyboard') });
   }
 }
 
 function scheduleAutoFit() {
-  if (state.settingsOpen || state.config?.ui?.autoFit === false || autoFitFrame !== null) return;
+  if (state.settingsOpen || autoFitFrame !== null) return;
+  if (state.config?.ui?.autoFit === false && !initialFitPending) return;
   autoFitFrame = requestAnimationFrame(() => {
     autoFitFrame = null;
-    requestFitHeight(true);
+    if (!fitInitialAccounts()) requestFitHeight(true);
   });
 }
 
@@ -3023,7 +3050,7 @@ async function runDiscover() {
 }
 
 function fitSettings() {
-  if (!state.settingsOpen || state.config?.ui?.autoFit === false) return;
+  if (checkoutReturnHeight !== null || !state.settingsOpen || state.config?.ui?.autoFit === false) return;
   const height = Math.max(480, measureDesiredWindowHeight());
   if (Math.abs(window.innerHeight - height) > 1) {
     window.usageWatch.fitHeight(height, { auto: true, instant: reduceMotion.matches });
@@ -3068,7 +3095,11 @@ function setSettingsOpen(open, targetTab = null) {
   } else if (changingView && !open && widgetHeightBeforeSettings !== null) {
     const previous = widgetHeightBeforeSettings;
     widgetHeightBeforeSettings = null;
-    window.usageWatch.fitHeight(previous, { instant: reduceMotion.matches });
+    if (state.config?.ui?.autoFit !== false && measureDesiredWindowHeight() > previous + 2) {
+      requestFitHeight();
+    } else {
+      window.usageWatch.fitHeight(previous, { instant: reduceMotion.matches });
+    }
   }
   scheduleAutoFit();
 }
@@ -3080,11 +3111,9 @@ function wireTips() {
   tip.append(heading, hint);
   let timer;
   let target;
-  let lastHide = 0;
 
   function hide() {
     clearTimeout(timer);
-    if (!tip.hidden) lastHide = performance.now();
     tip.hidden = true;
     if (target?.getAttribute('aria-describedby') === tip.id) target.removeAttribute('aria-describedby');
     target = null;
@@ -3112,10 +3141,10 @@ function wireTips() {
     const node = event.target.closest('[data-tip]');
     if (node === target) return;
     hide();
-    if (!node?.dataset.tip || (node.matches('.provider-name,.provider-head-handle') &&
+    if (!node?.dataset.tip || node.closest('.settings-header') || (node.matches('.provider-name,.provider-head-handle') &&
         node.scrollWidth <= node.clientWidth && !node.querySelector('.short-name'))) return;
     target = node;
-    timer = setTimeout(() => show(node), performance.now() - lastHide < 350 ? 85 : 320);
+    timer = setTimeout(() => show(node), 650);
   }
 
   document.addEventListener('pointerover', enter);
@@ -3193,7 +3222,10 @@ function wireEvents() {
     for (const animation of document.getAnimations()) animation.cancel();
     scheduleAutoFit();
   });
-  document.addEventListener('visibilitychange', tickCountdowns);
+  document.addEventListener('visibilitychange', () => {
+    tickCountdowns();
+    if (!document.hidden && initialFitPending) scheduleAutoFit();
+  });
   document.addEventListener('keydown', () => document.documentElement.classList.add('keyboard'), true);
   document.addEventListener('pointerdown', () => document.documentElement.classList.remove('keyboard'), true);
   els.btnPin.addEventListener('click', () => window.usageWatch.togglePin());
@@ -3462,7 +3494,13 @@ function wireProjectLinks(supportUrl) {
   const checkout = 'https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true';
   byId('support-row').hidden = !supportUrl;
   byId('close-help').onclick = () => dialog.close();
-  dialog.onclose = () => frame.removeAttribute('src');
+  dialog.onclose = () => {
+    if (dialog.open || checkoutReturnHeight === null) return;
+    frame.removeAttribute('src');
+    const height = checkoutReturnHeight;
+    checkoutReturnHeight = null;
+    if (state.settingsOpen) window.usageWatch.fitHeight(height, { instant: true });
+  };
   for (const [button, panel] of [['guide','guide'], ['privacy','privacy'], ['issues','feedback'], ['support','donate']]) {
     byId('btn-' + button).onclick = e => {
       if (panel === 'donate') {
@@ -3470,6 +3508,8 @@ function wireProjectLinks(supportUrl) {
           location.href = 'usagewatch://app/donate';
           return;
         }
+        checkoutReturnHeight = innerHeight;
+        window.usageWatch.fitHeight(Math.max(innerHeight, 600), { instant: true });
         frame.src = checkout;
       }
       for (const node of dialog.querySelectorAll('section,form')) node.hidden = node.id !== panel;
@@ -3552,7 +3592,7 @@ async function init() {
   renderUpdaterUi();
   scheduleAutoFit();
   // WKWebView can defer animation frames while the native window first appears.
-  document.fonts.ready.then(() => requestFitHeight(true));
+  document.fonts.ready.then(() => { if (!fitInitialAccounts()) requestFitHeight(true); });
   setInterval(tickCountdowns, 1000);
 }
 

@@ -764,8 +764,9 @@ decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
         NSAlert *sheet = [[NSAlert alloc] init];
         sheet.messageText = @"Buy me a coffee - Ko-fi";
         [sheet addButtonWithTitle:@"Close"];
-        WKWebView *checkout = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 370, 410)
+        WKWebView *checkout = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 370, 485)
             configuration:[[WKWebViewConfiguration alloc] init]];
+        checkout.pageZoom = 0.88;
         [checkout loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true"]]];
         sheet.accessoryView = checkout;
         [sheet beginSheetModalForWindow:self.window completionHandler:nil];

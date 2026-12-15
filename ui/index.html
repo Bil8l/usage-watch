@@ -35,7 +35,7 @@
           </g>
         </svg>
         <h1 class="app-title">Usage Watch</h1>
-        <span class="sync-meta" id="sync-meta" data-tip="Last refresh time"></span>
+        <span class="sync-meta" id="sync-meta"></span>
       </div>
       <div class="topbar-actions" role="toolbar" aria-label="Window controls">
         <button
@@ -85,7 +85,7 @@
         <span class="update-banner-text" id="update-banner-text"></span>
         <div class="update-banner-actions">
           <button type="button" class="btn-update-cta" id="btn-update-action">Update</button>
-          <button type="button" class="btn-update-dismiss" id="btn-update-dismiss" aria-label="Dismiss update notice" data-tip="Dismiss">×</button>
+          <button type="button" class="btn-update-dismiss" id="btn-update-dismiss" aria-label="Dismiss update notice">×</button>
         </div>
       </div>
       <div class="update-progress" id="update-progress" hidden>
@@ -141,10 +141,10 @@
           <h2 class="settings-title">Settings</h2>
           <span class="autosave-note" id="autosave-note" aria-live="polite"></span>
         </div>
-        <button type="button" class="icon-btn" id="btn-settings-fit" aria-label="Fit to this tab" data-tip="Fit to this tab">
+        <button type="button" class="icon-btn" id="btn-settings-fit" aria-label="Fit to this tab">
           <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#maximize"/></svg>
         </button>
-        <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings" data-tip="Back (Esc)">
+        <button type="button" class="icon-btn" id="btn-settings-close" aria-label="Close settings">
           <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#x"/></svg>
         </button>
       </div>
@@ -309,7 +309,7 @@
       <button type="button" class="overflow-btn" id="btn-scroll-more" aria-label="Scroll down to view more">
         <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-down"/></svg><span id="overflow-text">More below</span>
       </button>
-      <button type="button" class="overflow-fit" id="btn-fit-height" data-tip="Fit to content">Fit</button>
+      <button type="button" class="overflow-fit" id="btn-fit-height">Fit</button>
     </div>
   </div>
 
@@ -336,7 +336,7 @@
       <button class="btn-small" type="submit">Send report</button>
       <p role="status" id="receipt"></p>
     </form>
-    <section id="donate" hidden><iframe title="Ko-fi checkout" referrerpolicy="no-referrer" allow="payment" sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+    <section id="donate" hidden><div class="checkout-viewport"><iframe title="Ko-fi checkout" referrerpolicy="no-referrer" allow="payment" sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe></div>
       <button id="checkout-link">Open in browser ↗</button>
     </section>
   </dialog>

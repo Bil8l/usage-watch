@@ -536,10 +536,11 @@ static gboolean on_decide_policy(
             webkit_policy_decision_ignore(decision);
             GtkWidget *popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
             gtk_window_set_title(GTK_WINDOW(popup), "Buy me a coffee - Ko-fi");
-            gtk_window_set_default_size(GTK_WINDOW(popup), 400, 460);
+            gtk_window_set_default_size(GTK_WINDOW(popup), 400, 510);
             gtk_window_set_transient_for(GTK_WINDOW(popup), GTK_WINDOW(((UWLinuxWindow *)user_data)->window));
             gtk_window_set_destroy_with_parent(GTK_WINDOW(popup), TRUE);
             GtkWidget *checkout = webkit_web_view_new();
+            webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(checkout), 0.88);
             gtk_container_add(GTK_CONTAINER(popup), checkout);
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(checkout), "https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true");
             gtk_widget_show_all(popup);

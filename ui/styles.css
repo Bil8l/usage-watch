@@ -528,7 +528,9 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 #help ol { padding-left:18px; margin:0 }
 #help li, #help p { margin:0 0 9px }
 #help textarea { display:block; width:100%; margin:8px 0; resize:none; background:var(--bg); color:var(--text); border:1px solid var(--edge); border-radius:6px; padding:7px; font:inherit }
-#help iframe { width:100%; height:min(420px,calc(90vh - 115px)); border:none; background:white }
+#help #donate { padding:8px; overflow:hidden }
+.checkout-viewport { height:min(490px,calc(94vh - 96px)); overflow:hidden; border-radius:6px }
+#help iframe { display:block; width:116.28%; height:116.28%; transform:scale(.86); transform-origin:top left; border:none; background:white }
 #help #receipt { margin:6px 0 0; color:var(--accent) }
 
 .settings-tabs .settings-tab { padding-inline:1px; font-size:clamp(10px,3.1vw,12px) }
