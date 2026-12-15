@@ -15,7 +15,7 @@ pub fn build_preload_script() -> String {
 }
 
 const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
-  if (window.__usageWatchBridgeInstalled) return;
+  if (window !== window.top || window.__usageWatchBridgeInstalled) return;
   window.__usageWatchBridgeInstalled = true;
 
   const wvChrome = window.chrome && window.chrome.webview;

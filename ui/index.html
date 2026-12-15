@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://usagewatch.de; frame-src https://ko-fi.com;" />
   <title>Usage Watch</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -265,11 +265,11 @@
             <div class="settings-sec">
               <div class="settings-sec-head"><span class="settings-sec-label">About Usage Watch</span></div>
               <div class="settings-list about-project">
-                <div class="state-actions">
-                  <button type="button" class="btn-small" id="btn-guide">Setup guide</button>
-                  <button type="button" class="btn-small btn-secondary" id="btn-releases">Release notes</button>
-                  <button type="button" class="btn-small btn-secondary" id="btn-issues">Report a bug</button>
-                  <button type="button" class="btn-small btn-secondary" id="btn-feature">Request a feature</button>
+                <div class="help-links">
+                  <button id="btn-guide">Setup guide</button>
+                  <button id="btn-issues">Report an issue</button>
+                  <button id="btn-privacy">Privacy policy</button>
+                  <span id="support-row" hidden><button id="btn-support">Buy me a coffee</button></span>
                 </div>
                 <div id="analytics-option" hidden>
                   <div class="pref-list-row">
@@ -286,16 +286,6 @@
                   <button type="button" class="btn-small btn-secondary" id="btn-copy-diagnostics">Copy diagnostics</button>
                   <span role="status" id="copy-result"></span>
                 </details>
-                <details>
-                  <summary>Privacy and connections</summary>
-                  <p>Settings and saved sessions stay on this device. Usage Watch contacts enabled providers for quotas, the ACP registry and icon hosts for agent details, and GitHub for updates.</p>
-                  <p>Links open in your browser. Provider links may include your email to select an account. Keep settings, caches and logs private.</p>
-                  <button type="button" class="btn-small btn-secondary" id="btn-security">Report a security issue privately</button>
-                </details>
-                <div id="support-row" hidden>
-                  <button type="button" class="btn-small btn-secondary" id="btn-support">Support Usage Watch</button>
-                  <p>Leave an optional tip on Ko-fi. All features are free.</p>
-                </div>
                 <p id="link-error" role="alert" hidden>Couldn’t open your browser. Check your default browser and try again.</p>
               </div>
             </div>
@@ -327,6 +317,33 @@
     </div>
   </div>
 
+  <dialog id="help" aria-labelledby="help-title">
+    <header><strong id="help-title"></strong><button aria-label="Close" id="close-help">×</button></header>
+    <section id="guide" hidden>
+      <ol><li>Sign in to your AI tool on this device and run a prompt.</li>
+      <li>Open Settings → Accounts. Enable the provider and refresh the widget.</li>
+      <li>For another account, switch in the provider app and refresh again. Check the account name before comparing limits.</li></ol>
+      <p>Cached readings show the last sync. “Est.” means the reset time passed. Sync again to confirm the balance.</p>
+      <button id="btn-releases">Release notes ↗</button>
+    </section>
+    <section id="privacy" hidden>
+      <p>Usage Watch stores settings, saved sessions and cached readings on this device. Remove saved accounts in Settings. Uninstalling may leave local data behind.</p>
+      <p>Enabled providers receive requests for limits and billing dates. Agent discovery contacts the ACP registry and icon hosts. Updates contact GitHub. Provider links may include your email.</p>
+      <p>Optional PostHog analytics sends a random installation ID, OS, version and usage events. Turn it off to delete the local ID.</p>
+      <p>Reports go to private Cloudflare storage for 90 days. Ko-fi handles donations when you open checkout. These services receive connection data such as your IP address.</p>
+      <button id="btn-security">Private security report ↗</button>
+    </section>
+    <form id="feedback" hidden>
+      <label for="report">What happened, and what did you expect?</label>
+      <textarea id="report" required minlength="5" maxlength="2000" rows="5"></textarea>
+      <p>Only your message is submitted. Leave out passwords, tokens and account details. Reports are private and expire after 90 days.</p>
+      <button class="btn-small" type="submit">Send report</button>
+      <p role="status" id="receipt"></p>
+    </form>
+    <section id="donate" hidden><iframe title="Ko-fi checkout" referrerpolicy="no-referrer" allow="payment" sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+      <button id="checkout-link">Open in browser ↗</button>
+    </section>
+  </dialog>
   <script src="billing_dates.js"></script>
   <script src="app.js"></script>
 </body>

@@ -28,6 +28,15 @@
   try {
     for (let i = 0; i < 150 && !state.config; i++) await sleep(100);
     check(state.config && state.snapshot, 'native state bridge');
+    const cached = {status:'cached', sections:[{buckets:[
+      {remainingPct:0, usedPct:100, resetAt:1000, blockedBy:'Limit reached'},
+      {remainingPct:12, resetAt:9000}
+    ]}]};
+    const projected = projectQuota(cached, 1000).sections[0].buckets;
+    check(projected[0].remainingPct === 100 && projected[0].usedPct === 0 &&
+      !projected[0].blockedBy && projected[1].remainingPct === 12 &&
+      cached.sections[0].buckets[0].remainingPct === 0, 'independent estimated reset');
+    nextReset = Infinity;
     await document.fonts.ready;
     await waitForHeight(measureDesiredWindowHeight());
     const start = innerHeight;
@@ -58,6 +67,11 @@
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
       if (tab.dataset.settingsTab === 'preferences') {
+        for (const id of ['guide','privacy','issues']) {
+          document.getElementById('btn-' + id).click();
+          check(document.getElementById('help').open, 'help dialog ' + id);
+          document.getElementById('close-help').click();
+        }
         const support = document.getElementById('support-row');
         const expected = (await window.usageWatch.getState()).supportUrl;
         check(support.hidden === !expected, 'support button visibility');

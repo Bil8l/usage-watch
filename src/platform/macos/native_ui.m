@@ -759,6 +759,18 @@ decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
     (void)webView;
     NSURL *url = navigationAction.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
+    if ([url.absoluteString isEqualToString:@"usagewatch://app/donate"]) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        NSAlert *sheet = [[NSAlert alloc] init];
+        sheet.messageText = @"Buy me a coffee · Ko-fi";
+        [sheet addButtonWithTitle:@"Close"];
+        WKWebView *checkout = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 380, 480)
+            configuration:[[WKWebViewConfiguration alloc] init]];
+        [checkout loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true"]]];
+        sheet.accessoryView = checkout;
+        [sheet beginSheetModalForWindow:self.window completionHandler:nil];
+        return;
+    }
     if ([scheme isEqualToString:@"usagewatch"]) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;

@@ -1115,11 +1115,33 @@ function countVisibleReading(now) {
   window.usageWatch.recordDisplay(day).catch(() => {});
 }
 
+let nextReset = Infinity;
+const dismissedAdvice = new Map();
+
+// Derive a display copy. Keep the provider reading intact for the next sync.
+function projectQuota(provider, now) {
+  if (!provider.sections) return provider;
+  return {...provider, sections: provider.sections.map(section => ({
+    ...section, buckets: section.buckets?.map(bucket => {
+      if (!bucket.resetAt || bucket.unlimited || typeof bucket.remainingPct !== 'number') return bucket;
+      const end = new Date(bucket.resetAt).getTime();
+      if (!Number.isFinite(end)) return bucket;
+      if (end > now) {
+        nextReset = Math.min(nextReset, end);
+        return bucket;
+      }
+      return {...bucket, remainingPct: 100, usedPct: 0, resetAt: null, rate: null,
+        pendingSync: false, blockedBy: null, detail: null, estimatedReset: true};
+    })
+  }))};
+}
+
 function tickCountdowns() {
   if (document.hidden) return;
   updateSyncTimestamp();
   if (state.settingsOpen) return;
   const now = Date.now();
+  if (now >= nextReset) renderProviders();
   if (analyticsEnabled) countVisibleReading(now);
   document.querySelectorAll('[data-reset-at]').forEach((node) => {
     const iso = node.dataset.resetAt;
@@ -1536,6 +1558,8 @@ function computeSwitchAdvice(accounts) {
   const needsSwitch = activeMetric.lowest <= 25 || (activeMetric.hasFast && activeMetric.lowest <= 45);
   if (needsSwitch && (bestPct - activeMetric.lowest) >= 20) {
     return {
+      key: JSON.stringify([active.accountKey || active.id, bestAlt.accountKey || bestAlt.id,
+        active.sections?.flatMap(s => s.buckets?.map(b => b.resetAt))]),
       urgent: activeMetric.lowest <= 20,
       text: `Switch to ${bestAlt.accountLabel || 'other account'} (${Math.round(bestPct)}% left)`
     };
@@ -1628,7 +1652,10 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
 
     const reset = document.createElement('span');
     reset.className = 'bucket-reset';
-    if (b.pendingSync && b.lastVerifiedAt) {
+    if (b.estimatedReset) {
+      reset.textContent = 'Est.';
+      row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
+    } else if (b.pendingSync && b.lastVerifiedAt) {
       reset.textContent = 'Last seen';
     } else if (b.resetAt) {
       reset.dataset.resetAt = b.resetAt;
@@ -1760,7 +1787,7 @@ function buildHeaderSubBadge(prov, now) {
   } else {
     txt = shortRem ? `${shortD} · ${shortRem}` : shortD;
   }
-  btn.textContent = txt || 'Billing';
+  btn.textContent = txt.split(' · ')[0] || 'Billing';
   billingTip(btn, sub, isBuiltin);
   if (isBuiltin) {
     btn.addEventListener('click', (e) => {
@@ -2052,7 +2079,7 @@ function accountView(p) {
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map(s => [s.id, s.label, s.buckets?.map(b => [
       b.id, b.label, b.remainingPct, b.usedPct, b.blockedBy, b.detail, b.unlimited, b.pendingSync, b.pendingSync && b.lastVerifiedAt,
-      b.resetAt, b.rate && [b.rate.summary, b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
+      b.resetAt, b.estimatedReset, b.rate && [b.rate.summary, b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
         b.rate.windowSeconds, b.rate.divisions, b.rate.idealUsedPct]
     ])])];
 }
@@ -2258,7 +2285,9 @@ function renderProviders() {
 
 
   const now = Date.now();
+  nextReset = Infinity;
   for (const grp of groups) {
+    grp.accounts = grp.accounts.map(p => projectQuota(p, now));
     // Apply user's persisted drag-and-drop account order within this provider
     const savedAcctOrder = state.config?.ui?.accountOrder?.[grp.providerType];
     if (Array.isArray(savedAcctOrder) && savedAcctOrder.length > 0 && grp.accounts.length > 1) {
@@ -2484,13 +2513,23 @@ function renderProviders() {
     card.appendChild(head);
 
     const advice = computeSwitchAdvice(grp.accounts);
-    if (advice) {
+    if (!advice) dismissedAdvice.delete(grp.providerType);
+    if (advice && dismissedAdvice.get(grp.providerType) !== advice.key) {
       const banner = document.createElement('div');
       banner.className = `switch-advice-banner${advice.urgent ? '' : ' is-ok'}`;
       const txt = document.createElement('span');
       txt.className = 'switch-advice-text';
       txt.textContent = `↗ ${advice.text}`;
-      banner.appendChild(txt);
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.setAttribute('aria-label', 'Dismiss account suggestion');
+      dismiss.textContent = '×';
+      dismiss.onclick = () => {
+        dismissedAdvice.set(grp.providerType, advice.key);
+        banner.remove();
+        scheduleAutoFit();
+      };
+      banner.append(txt, dismiss);
       card.appendChild(banner);
     }
 
@@ -3344,6 +3383,7 @@ function wireEvents() {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (document.getElementById('help').open) return;
     if (!els.manageOverlay.hidden) {
       if (e.key === 'Escape') closeManagement();
       return;
@@ -3448,24 +3488,60 @@ function wireDiagnostics(initial) {
 }
 
 function wireProjectLinks(supportUrl) {
+  const byId = id => document.getElementById(id);
+  const dialog = byId('help');
+  const frame = dialog.querySelector('iframe');
+  const checkout = 'https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true';
+  byId('support-row').hidden = !supportUrl;
+  byId('close-help').onclick = () => dialog.close();
+  dialog.onclose = () => frame.removeAttribute('src');
+  for (const [button, panel] of [['guide','guide'], ['privacy','privacy'], ['issues','feedback'], ['support','donate']]) {
+    byId('btn-' + button).onclick = e => {
+      if (panel === 'donate') {
+        if (window.usageWatch.platform !== 'win32') {
+          location.href = 'usagewatch://app/donate';
+          return;
+        }
+        frame.src = checkout;
+      }
+      for (const node of dialog.querySelectorAll('section,form')) node.hidden = node.id !== panel;
+      byId('help-title').textContent = e.currentTarget.textContent;
+      dialog.showModal();
+    };
+  }
+  const report = byId('report');
+  const receipt = byId('receipt');
+  report.oninput = () => { receipt.textContent = ''; };
+  byId('feedback').onsubmit = async event => {
+    event.preventDefault();
+    const message = report.value.trim();
+    if (message.length < 5) { receipt.textContent = 'Please add more detail.'; return; }
+    const send = event.currentTarget.querySelector('button');
+    send.disabled = report.disabled = true;
+    receipt.textContent = 'Sending…';
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('https://usagewatch.de/api/feedback', {
+        method: 'POST', body: message, credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal
+      });
+      if (!res.ok || !(await res.json()).received) throw new Error();
+      report.value = '';
+      receipt.textContent = 'Report received. Thank you.';
+    } catch {
+      receipt.textContent = 'Couldn’t confirm delivery. Try again later.';
+    } finally {
+      clearTimeout(timeout);
+      send.disabled = report.disabled = false;
+    }
+  };
   const repo = 'https://github.com/Bil8l/usage-watch';
   const error = document.getElementById('link-error');
   for (const [id, url] of [
-    ['btn-guide', repo + '#readme'],
     ['btn-releases', repo + '/releases'],
-    ['btn-issues', repo + '/issues/new?template=bug.yml'],
-    ['btn-feature', repo + '/issues/new?template=feature.yml'],
     ['btn-security', repo + '/security/advisories/new'],
-    ['btn-support', supportUrl]
+    ['checkout-link', supportUrl]
   ]) {
-    if (id === 'btn-support') {
-      if (typeof url !== 'string' || !/^https:\/\/[^/?#]/i.test(url) || /^https:\/\/[^/?#]*@/i.test(url) || /[\s\\]/.test(url)) continue;
-      try {
-        const target = new URL(url);
-        if (!target.hostname || target.username || target.password) continue;
-      } catch { continue; }
-      document.getElementById('support-row').hidden = false;
-    }
     const button = document.getElementById(id);
     if (!button) continue;
     button.hidden = false;

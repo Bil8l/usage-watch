@@ -532,6 +532,19 @@ static gboolean on_decide_policy(
         WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav);
         WebKitURIRequest *req = webkit_navigation_action_get_request(action);
         const char *uri = webkit_uri_request_get_uri(req);
+        if (uri && !strcmp(uri, "usagewatch://app/donate")) {
+            webkit_policy_decision_ignore(decision);
+            GtkWidget *popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+            gtk_window_set_title(GTK_WINDOW(popup), "Buy me a coffee · Ko-fi");
+            gtk_window_set_default_size(GTK_WINDOW(popup), 420, 640);
+            gtk_window_set_transient_for(GTK_WINDOW(popup), GTK_WINDOW(((UWLinuxWindow *)user_data)->window));
+            gtk_window_set_destroy_with_parent(GTK_WINDOW(popup), TRUE);
+            GtkWidget *checkout = webkit_web_view_new();
+            gtk_container_add(GTK_CONTAINER(popup), checkout);
+            webkit_web_view_load_uri(WEBKIT_WEB_VIEW(checkout), "https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true");
+            gtk_widget_show_all(popup);
+            return TRUE;
+        }
         if (uri && g_str_has_prefix(uri, "usagewatch://")) {
             webkit_policy_decision_use(decision);
             return TRUE;
