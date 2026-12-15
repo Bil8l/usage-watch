@@ -47,6 +47,15 @@ with tempfile.TemporaryDirectory(prefix="uw-restart-", ignore_cleanup_errors=os.
                 sha256: sha256_file_hex(&part_path).unwrap(),
             };
 ''' + code[end:]
+    if mac:
+        # The disposable fixture is locally built. Verify its ad hoc signature
+        # here. Release packaging assesses the real ZIP using Gatekeeper.
+        start = code.index('Command::new("/usr/sbin/spctl")')
+        end = code.index('.status()', start)
+        code = code[:start] + '''Command::new("/usr/bin/codesign")
+                .arg("--verify")
+                .arg(app_p.join("Contents/MacOS/UsageWatch"))
+                ''' + code[end:]
     updater.write_text(code)
     app = work / "src/app.rs"
     code = app.read_text()
@@ -75,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix="uw-restart-", ignore_cleanup_errors=os.
     shutil.copy2(original, exe)
     payload = work / "payload"
     if mac:
+        subprocess.run(["codesign", "--force", "--sign", "-", exe], check=True)
         subprocess.run(["ditto", "-c", "-k", "--keepParent", install / "UsageWatch.app", payload], check=True)
     else:
         shutil.copy2(original, payload)

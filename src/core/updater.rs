@@ -687,7 +687,10 @@ fn spawn_update_helper(helper_exe: &Path, handoff_path: &Path, work_dir: &Path) 
         if ready_file.exists() {
             return Ok(());
         }
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(status)) = child.try_wait() {
+            if cfg!(target_os = "macos") && status.code() == Some(42) {
+                return Err("macOS could not verify the update. Your installed copy is unchanged.".to_string());
+            }
             return Err(
                 "Could not start the update helper. Usage Watch is still running.".to_string(),
             );
@@ -1544,16 +1547,18 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
         if !ok {
             return 1;
         }
-        let found_app = fs::read_dir(&extract_dir)
-            .ok()
-            .and_then(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .find(|p| p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app"))
-            });
-        let Some(app_p) = found_app else {
-            return 1;
-        };
+        // Keep the installed copy running if macOS would reject the replacement.
+        let app_p = extract_dir.join("UsageWatch.app");
+        if !app_p.is_dir()
+            || app_p.is_symlink()
+            || !Command::new("/usr/sbin/spctl")
+                .args(["--assess", "--type", "execute"])
+                .arg(&app_p)
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            return 42;
+        }
         extracted_app_path = Some(app_p);
     } else {
         if copy_file_exclusive(&target_path, &backup).is_err() {

@@ -121,6 +121,17 @@ fi
 rm -f dist/UsageWatch-macOS-app.zip
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" dist/UsageWatch-macOS-app.zip
 
+# Test the actual updater payload using the same extraction command as the app.
+check_dir="$(mktemp -d)"
+/usr/bin/ditto -xk dist/UsageWatch-macOS-app.zip "$check_dir"
+updated="$check_dir/UsageWatch.app"
+codesign --verify --deep --strict "$updated"
+if [[ "${SIGN_MACOS:-false}" == true ]]; then
+  xcrun stapler validate "$updated"
+  spctl --assess --type execute --verbose "$updated"
+fi
+rm -rf "$check_dir"
+
 # 2. Create drag-to-Applications DMG installer
 DMG_STAGE="$(mktemp -d)"
 cp -R "$APP_DIR" "$DMG_STAGE/UsageWatch.app"
