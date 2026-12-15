@@ -2629,7 +2629,7 @@ function renderUpdaterUi() {
     } else if (u.status === 'available') {
       els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
       els.btnSettingsUpdate.hidden = false;
-      els.btnSettingsUpdate.textContent = u.canAutoUpdate ? 'Update & restart' : 'GitHub';
+      els.btnSettingsUpdate.textContent = u.canAutoUpdate ? 'Update & restart' : u.assetKind === 'dmg' ? 'Get DMG' : 'GitHub';
     } else if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updaterSettingsMsg.textContent = `Downloading · ${pct}%`;
@@ -2686,10 +2686,10 @@ function renderUpdaterUi() {
     } else if (u.status === 'available') {
       els.updateBannerText.textContent = `v${u.latestVersion} available`;
       els.updateBannerText.dataset.tip = 'Update to v' + u.latestVersion;
-      els.btnUpdateAction.textContent = u.canAutoUpdate ? 'Update & restart' : 'GitHub';
+      els.btnUpdateAction.textContent = u.canAutoUpdate ? 'Update & restart' : u.assetKind === 'dmg' ? 'Get DMG' : 'GitHub';
       els.btnUpdateAction.dataset.tip = u.canAutoUpdate
         ? 'Update and restart'
-        : 'Open GitHub release page';
+        : u.assetKind === 'dmg' ? 'Download the Mac installer' : 'Open GitHub release page';
     } else if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updateBannerText.textContent = `Downloading · ${pct}%`;
@@ -2740,6 +2740,8 @@ async function handlePrimaryUpdateAction() {
   if (u.status === 'available' || u.status === 'error') {
     if (u.canAutoUpdate) {
       await window.usageWatch.applyUpdate();
+    } else if (u.assetKind === 'dmg' && u.assetName === 'UsageWatch-macOS.dmg') {
+      await window.usageWatch.openExternal('https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg');
     } else if (u.releaseUrl) {
       await window.usageWatch.openExternal(u.releaseUrl);
     }
@@ -3593,6 +3595,17 @@ async function init() {
   }
   wireEvents();
   const initial = await window.usageWatch.getState();
+  if (plat === 'darwin') {
+    const security = document.getElementById('mac-security');
+    security.hidden = false;
+    security.querySelector('button').addEventListener('click', () =>
+      window.usageWatch.openExternal('x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension'));
+    if (initial.temporaryMacCopy) {
+      document.getElementById('mac-install-note').hidden = false;
+      els.checkLogin.disabled = true;
+      loginLabel.textContent = 'Move to Applications to enable login';
+    }
+  }
   state.config = initial.config;
   state.snapshot = initial.snapshot || state.snapshot;
   state.activity = initial.activity || initial.snapshot?.activity || {};

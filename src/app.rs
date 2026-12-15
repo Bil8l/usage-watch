@@ -593,7 +593,13 @@ fn handle_invoke(
                 .unwrap_or(Json::Null);
             let activity = state.latest_activity.lock().unwrap().clone();
             let updater_state = state.updater.get_state();
+            #[cfg(target_os = "macos")]
+            let temporary_mac = std::env::current_exe()
+                .is_ok_and(|path| crate::platform::unix::process::temporary_mac_copy(&path));
+            #[cfg(not(target_os = "macos"))]
+            let temporary_mac = false;
             let resp = json_obj! {
+                "temporaryMacCopy" => temporary_mac,
                 "config" => renderer_config(&cfg),
                 "supportUrl" => support_url().map(Json::Str).unwrap_or(Json::Null),
                 "architecture" => std::env::consts::ARCH,
@@ -1199,7 +1205,8 @@ pub fn entry() {
                 w.borrow().show_and_focus();
             });
             let _ = cb_state_wv.updater.confirm_startup();
-            #[cfg(windows)]
+            // Refresh a stale login path after the user moves the app to Applications.
+            #[cfg(any(windows, target_os = "macos"))]
             if ui_launch_at_login(&cb_state_wv.engine.get_config()) {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = set_launch_at_login(true, &exe);

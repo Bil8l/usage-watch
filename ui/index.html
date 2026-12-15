@@ -94,6 +94,9 @@
     </div>
 
     <main class="content" id="main-view">
+      <div id="mac-install-note" class="update-banner" hidden>
+        You’re running a temporary copy. Quit Usage Watch, drag it to Applications in Finder, then open that copy each time.
+      </div>
       <div class="state-box" id="loading-state">
         <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
         <p class="state-title">Checking local sessions…</p>
@@ -250,6 +253,9 @@
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="check-login"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#power"/></svg><span id="label-login">Start with Windows</span></label>
                   <input type="checkbox" id="check-login" class="toggle-switch" role="switch" />
+                </div>
+                <div id="mac-security" class="pref-list-row" hidden>
+                  <button type="button" class="btn-small btn-secondary">Open Privacy &amp; Security ↗</button>
                 </div>
                 <div class="pref-list-row">
                   <div class="pref-update-left">

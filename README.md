@@ -120,4 +120,4 @@ Usage Watch is free. If it helps you, you can leave Bil8l a one-time tip.
 
 In GitHub Actions repository secrets, set `MACOS_CERTIFICATE_BASE64` to the base64-encoded Developer ID Application .p12 export including the private key, and `MACOS_CERTIFICATE_PASSWORD` to its export password. Set `APPLE_ID` to the Apple Account email, `APPLE_TEAM_ID` to the matching team ID, and `APPLE_APP_PASSWORD` to an app-specific password. Never commit these values.
 
-Release builds sign and notarize the app before packaging the updater ZIP, then sign and notarize the DMG. Ordinary CI builds use ad hoc signing for testing.
+By default, releases use ad hoc signing and distribute the Mac DMG only. Open the installed copy from Applications each time. A replacement may require fresh approval. To publish an in-app updater ZIP, run the release workflow manually with `sign_macos` enabled. This requires the secrets above and verifies the notarized app after extracting the ZIP.

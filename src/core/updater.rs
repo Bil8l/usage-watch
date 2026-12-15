@@ -1783,6 +1783,20 @@ mod tests {
         assert_eq!(mac_app.get_str("name"), Some("UsageWatch-macOS-app.zip"));
         assert_eq!(mac_app.get_str("kind"), Some("macos-app-zip"));
 
+        let manual_release = json_obj! {
+            "assets" => vec![json_obj! {
+                "name" => "UsageWatch-macOS.dmg",
+                "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.7/UsageWatch-macOS.dmg",
+                "digest" => format!("sha256:{}", sha),
+            }],
+        };
+        for arch in ["aarch64", "x86_64"] {
+            let installer = select_release_asset_for_platform(
+                &manual_release, "macos-app", "macos", arch,
+            ).unwrap();
+            assert_eq!(installer.get_str("kind"), Some("dmg"));
+        }
+
         let linux_x64 =
             select_release_asset_for_platform(&multi_release, "portable", "linux", "x86_64")
                 .unwrap();

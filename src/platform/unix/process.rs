@@ -214,6 +214,13 @@ pub fn run_hidden_cmd(
 
 pub fn open_external_url(url: &str) -> bool {
     let trimmed = url.trim();
+    #[cfg(target_os = "macos")]
+    if trimmed == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension" {
+        return Command::new("/usr/bin/open").arg(trimmed).status().is_ok_and(|s| s.success())
+            || Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?General")
+                .status().is_ok_and(|s| s.success());
+    }
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return false;
     }
@@ -248,6 +255,24 @@ fn resolve_linux_autostart_exec(exe_path: &Path, appimage_env: Option<&str>) -> 
         .unwrap_or_else(|| exe_path.to_path_buf())
 }
 
+pub fn temporary_mac_copy(path: &Path) -> bool {
+    path.strip_prefix("/Volumes").ok().and_then(|p| p.iter().next())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "Usage Watch" || name.starts_with("Usage Watch "))
+        || path.components().any(|part| part.as_os_str() == "AppTranslocation")
+        || path.starts_with(home_dir().join("Downloads"))
+}
+
+#[cfg(test)]
+#[test]
+fn mac_login_uses_installed_copy() {
+    for path in ["/Volumes/Usage Watch", "/private/var/folders/x/AppTranslocation/id/d"] {
+        assert!(temporary_mac_copy(&Path::new(path).join("UsageWatch.app/Contents/MacOS/UsageWatch")));
+    }
+    assert!(temporary_mac_copy(&home_dir().join("Downloads/UsageWatch.app/Contents/MacOS/UsageWatch")));
+    assert!(!temporary_mac_copy(Path::new("/Applications/UsageWatch.app/Contents/MacOS/UsageWatch")));
+}
+
 pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -256,6 +281,9 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> bool {
         if !enabled {
             let _ = fs::remove_file(&plist_path);
             return true;
+        }
+        if temporary_mac_copy(exe_path) || !exe_path.ends_with("Contents/MacOS/UsageWatch") {
+            return false;
         }
         if fs::create_dir_all(&plist_dir).is_err() {
             return false;
@@ -285,7 +313,8 @@ pub fn set_launch_at_login(enabled: bool, exe_path: &Path) -> bool {
 "#,
             exe_escaped
         );
-        fs::write(&plist_path, plist.as_bytes()).is_ok()
+        fs::read_to_string(&plist_path).ok().as_deref() == Some(plist.as_str())
+            || fs::write(&plist_path, plist.as_bytes()).is_ok()
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      sign_macos:
+        description: 'Use Apple Developer ID and publish the notarized in-app updater ZIP'
+        type: boolean
+        default: false
       tag:
         description: 'Release tag (e.g. v1.5.0). Defaults to Cargo.toml version.'
         required: false
@@ -15,7 +19,7 @@ jobs:
   build:
     uses: ./.github/workflows/ci.yml
     with:
-      sign_macos: true
+      sign_macos: ${{ inputs.sign_macos || false }}
     secrets:
       MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -56,7 +60,12 @@ jobs:
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             [[ "$(git rev-list -n1 "$TAG")" == "$GITHUB_SHA" ]] || exit 1
           fi
-          bash scripts/verify-release.sh release-assets
+          # Older clients select any macOS ZIP automatically. Only offer a
+          # replacement bundle after the notarization checks have passed.
+          if [[ "${{ inputs.sign_macos || false }}" != true ]]; then
+            mv release-assets/UsageWatch-macOS-app.zip "$RUNNER_TEMP/"
+          fi
+          SIGN_MACOS="${{ inputs.sign_macos || false }}" bash scripts/verify-release.sh release-assets
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           ls -lh release-assets/
       - name: Publish GitHub Release
