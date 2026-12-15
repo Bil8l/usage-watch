@@ -76,7 +76,8 @@ jobs:
 
   build-macos:
     name: macOS (Universal arm64 + x86_64)
-    runs-on: macos-26
+    # Use the other Apple Silicon runner pool on a retry.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-15' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
