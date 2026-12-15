@@ -7,6 +7,21 @@ on:
     branches: [ main ]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      sign_macos:
+        type: boolean
+        default: false
+    secrets:
+      MACOS_CERTIFICATE_BASE64:
+        required: true
+      MACOS_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      APPLE_APP_PASSWORD:
+        required: true
 
 env:
   UW_SUPPORT_URL: https://ko-fi.com/X8X41GBE8P
@@ -78,6 +93,13 @@ jobs:
       - name: Build Intel (x86_64)
         run: cargo build --locked --release --target x86_64-apple-darwin
       - name: Package Universal .app, .zip, and .dmg
+        env:
+          SIGN_MACOS: ${{ inputs.sign_macos || false }}
+          MACOS_CERTIFICATE_BASE64: ${{ inputs.sign_macos && secrets.MACOS_CERTIFICATE_BASE64 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ inputs.sign_macos && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ inputs.sign_macos && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ inputs.sign_macos && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ inputs.sign_macos && secrets.APPLE_APP_PASSWORD || '' }}
         run: bash scripts/package-macos.sh
       - name: Verify Universal binary CLI probe & icon render
         run: |

@@ -29,7 +29,7 @@ See how much AI usage you have left and when your limits reset. **Usage Watch** 
 
 ### macOS (11+ · Apple Silicon & Intel Universal)
 1. Open `UsageWatch-macOS.dmg` and drag **Usage Watch** to **Applications**.
-2. First launch: if macOS Gatekeeper warns about an unsigned developer app, right-click **Usage Watch** → **Open** (or run `xattr -dr com.apple.quarantine /Applications/UsageWatch.app`).
+2. If macOS says Apple could not verify UsageWatch, click **Done**. Only if you trust the download and have verified its source, go to **System Settings → Privacy & Security**, scroll to **Security**, choose **Open Anyway** for UsageWatch, and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
 3. Click the menu bar icon anytime to toggle the widget, or right-click for options. Use `⌘R` to refresh and `⌘P` to pin on top.
 
 ### Linux
@@ -113,3 +113,10 @@ Usage Watch is free. If it helps you, you can leave Bil8l a one-time tip.
 [![Support Bil8l on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X8X41GBE8P)
 
 [MIT License](LICENSE)
+
+
+### macOS release signing
+
+In GitHub Actions repository secrets, set `MACOS_CERTIFICATE_BASE64` to the base64-encoded Developer ID Application .p12 export including the private key, and `MACOS_CERTIFICATE_PASSWORD` to its export password. Set `APPLE_ID` to the Apple Account email, `APPLE_TEAM_ID` to the matching team ID, and `APPLE_APP_PASSWORD` to an app-specific password. Never commit these values.
+
+Release builds sign and notarize the app before packaging the updater ZIP, then sign and notarize the DMG. Ordinary CI builds use ad hoc signing for testing.

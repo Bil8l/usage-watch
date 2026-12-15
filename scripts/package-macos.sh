@@ -85,8 +85,37 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc sign so Apple Silicon runs the Universal bundle cleanly
-codesign --force --deep --sign - "$APP_DIR"
+if [[ "${SIGN_MACOS:-false}" == true ]]; then
+  : "${MACOS_CERTIFICATE_BASE64:?Missing Developer ID Application certificate}"
+  : "${MACOS_CERTIFICATE_PASSWORD:?Missing certificate password}"
+  : "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_APP_PASSWORD:?}"
+  work="$(mktemp -d)"
+  keychain="$work/signing.keychain-db"
+  trap 'security delete-keychain "$keychain" || true; rm -rf "$work"' EXIT
+  password="$(openssl rand -hex 32)"
+  security create-keychain -p "$password" "$keychain"
+  security unlock-keychain -p "$password" "$keychain"
+  printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 -D > "$work/cert.p12"
+  security import "$work/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+  identity="$(security find-identity -v -p codesigning "$keychain" | awk -v team="($APPLE_TEAM_ID)" '/Developer ID Application:/ && index($0,team) {print $2; exit}')"
+  : "${identity:?No matching Developer ID Application identity}"
+  sign() {
+    codesign --force --keychain "$keychain" --timestamp --options runtime --sign "$identity" "$1"
+    codesign --verify --strict "$1"
+  }
+  notarize() {
+    xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+    xcrun stapler staple "$2"
+    xcrun stapler validate "$2"
+  }
+  sign "$APP_DIR"
+  ditto -c -k --keepParent "$APP_DIR" "$work/app.zip"
+  notarize "$work/app.zip" "$APP_DIR"
+  spctl --assess --type execute --verbose "$APP_DIR"
+else
+  codesign --force --sign - "$APP_DIR"
+fi
 
 # 1. Create app.zip for in-app auto-updater
 rm -f dist/UsageWatch-macOS-app.zip
@@ -104,5 +133,12 @@ hdiutil create \
   -format UDZO \
   dist/UsageWatch-macOS.dmg
 rm -rf "$DMG_STAGE"
+
+if [[ "${SIGN_MACOS:-false}" == true ]]; then
+  dmg=dist/UsageWatch-macOS.dmg
+  sign "$dmg"
+  notarize "$dmg" "$dmg"
+  spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+fi
 
 ls -lh dist/UsageWatch-macOS.dmg dist/UsageWatch-macOS-app.zip
