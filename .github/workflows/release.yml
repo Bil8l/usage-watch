@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       sign_macos:
-        description: 'Use Apple Developer ID and publish the notarized in-app updater ZIP'
+        description: 'Sign and notarize the Mac app and installer with Apple Developer ID'
         type: boolean
         default: false
       tag:
@@ -60,12 +60,7 @@ jobs:
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             [[ "$(git rev-list -n1 "$TAG")" == "$GITHUB_SHA" ]] || exit 1
           fi
-          # Older clients select any macOS ZIP automatically. Only offer a
-          # replacement bundle after the notarization checks have passed.
-          if [[ "${{ inputs.sign_macos || false }}" != true ]]; then
-            mv release-assets/UsageWatch-macOS-app.zip "$RUNNER_TEMP/"
-          fi
-          SIGN_MACOS="${{ inputs.sign_macos || false }}" bash scripts/verify-release.sh release-assets
+          bash scripts/verify-release.sh release-assets
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           ls -lh release-assets/
       - name: Publish GitHub Release
