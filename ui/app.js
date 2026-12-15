@@ -3013,6 +3013,7 @@ function fitInitialAccounts() {
 }
 
 function requestFitHeight(auto = false, instant = false) {
+  if (!els.subOverlay.hidden) return;
   if (auto && (state.settingsOpen || state.config?.ui?.autoFit === false || !state.snapshot)) return;
   // setSecondaryOpen has already fitted the final layout. A simultaneous quota
   // update or ResizeObserver callback must not save an intermediate height.
@@ -3050,6 +3051,7 @@ async function runDiscover() {
 }
 
 function fitSettings() {
+  if (!els.subOverlay.hidden) return;
   if (checkoutReturnHeight !== null || !state.settingsOpen || state.config?.ui?.autoFit === false) return;
   const height = Math.max(480, measureDesiredWindowHeight());
   if (Math.abs(window.innerHeight - height) > 1) {
@@ -3198,17 +3200,29 @@ function quotaTip(row, bucket, rate, mode) {
 function wireDialogFocus() {
   let opener;
   let active = null;
+  let compactHeight = null;
+  const bar = els.topbarDrag.closest('.topbar');
+  const actions = bar.querySelector('.topbar-actions');
   const sync = () => {
     const dialog = [els.subOverlay, els.claimOverlay, els.manageOverlay].find(el => !el.hidden);
     if (dialog === active && (!dialog || dialog.contains(document.activeElement))) return;
     if (!active && dialog) opener = document.activeElement;
+    if (dialog === els.subOverlay && active !== dialog && innerHeight < 280) {
+      compactHeight = innerHeight;
+      window.usageWatch.fitHeight(280, { instant: reduceMotion.matches });
+    } else if (dialog !== els.subOverlay && compactHeight !== null) {
+      window.usageWatch.fitHeight(compactHeight, { instant: reduceMotion.matches });
+      compactHeight = null;
+    }
     active = dialog;
-    for (const child of els.shell.children) child.inert = Boolean(dialog && child !== dialog);
+    // Keep the native drag target reachable without enabling background commands.
+    for (const child of els.shell.children) child.inert = Boolean(dialog && child !== dialog && child !== bar);
+    actions.inert = Boolean(dialog);
     if (dialog) dialog.querySelector('button')?.focus({ preventScroll: true });
     else if (opener?.isConnected) opener.focus({ preventScroll: true });
   };
   const observer = new MutationObserver(sync);
-  for (const overlay of [els.subOverlay, els.claimOverlay]) {
+  for (const overlay of [els.subOverlay, els.claimOverlay, els.manageOverlay]) {
     observer.observe(overlay, { attributes: true, attributeFilter: ['hidden'] });
   }
 }

@@ -72,7 +72,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .tabular, .bucket-right, .sub-time, .sync-meta, .secondary-toggle-meta { font-variant-numeric: tabular-nums }
 .shell { height: 100%; display: flex; flex-direction: column; border: 1px solid var(--edge); position: relative }
 .topbar, .topbar-drag, .topbar-actions, .settings-title-wrap, .settings-header { display: flex; align-items: center }
-.topbar { padding: 0 7px 0 12px; height: 40px; flex: none; gap: 4px }
+.shell { --topbar-height: 40px }
+.topbar { padding: 0 7px 0 12px; height: var(--topbar-height); flex: none; gap: 4px }
 .topbar-drag { -webkit-app-region: drag; height: 100%; flex: 1; min-width: 0; gap: 8px; white-space: nowrap }
 .app-title { font-size: 13px; font-weight: 660; letter-spacing: -.035em }
 .brand-logo { color: var(--fg); flex: none }
@@ -369,7 +370,11 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .matrix-date-pill.is-muted { color: var(--muted) }
 
 /* Sheets, status and overflow */
-.claim-overlay { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: 8px; background: #070a1285; backdrop-filter: blur(5px); grid-template-rows: minmax(0,1fr); grid-template-columns: minmax(0,1fr) }
+.claim-overlay { position: absolute; inset: var(--topbar-height) 0 0; z-index: 3; display: grid; place-items: center; padding: 8px; background: #070a1285; backdrop-filter: blur(5px); grid-template-rows: minmax(0,1fr); grid-template-columns: minmax(0,1fr) }
+@media (max-height: 320px) {
+  .claim-overlay { padding: 3px }
+  .claim-overlay .claim-sheet { padding: 5px 8px }
+}
 .claim-sheet { background: var(--floating); border: 1px solid var(--edge); border-radius: 14px; box-shadow: 0 10px 30px #0004, inset 0 1px var(--shine); width: min(100%,360px); max-height: 100%; padding: 12px }
 .claim-title { font-size: 14px; letter-spacing: -.02em; font-weight: 630; overflow-wrap: anywhere }
 .claim-head .icon-btn { flex: none }
