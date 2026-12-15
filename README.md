@@ -1,12 +1,25 @@
 # Usage Watch
 
-See how much AI usage you have left and when your limits reset. Usage Watch is a lightweight (~1.3 MB), portable native desktop widget built in zero-dependency Rust for **Windows**, **macOS**, and **Linux** — tracking Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, Cursor, and ACP CLI agents.
+[![Website](https://img.shields.io/badge/Website-usagewatch.de-0ea5e9?style=flat-square)](https://usagewatch.de)
+[![Latest Release](https://img.shields.io/github/v/release/Bil8l/usage-watch?style=flat-square)](https://github.com/Bil8l/usage-watch/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Bil8l/usage-watch/total?style=flat-square)](https://github.com/Bil8l/usage-watch/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
 
-**[Download for Windows (x64)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch.exe)** · **[Download for macOS (Apple Silicon & Intel)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg)** · **[Linux packages](#linux)** · [All downloads & release notes](https://github.com/Bil8l/usage-watch/releases/latest)
+See how much AI usage you have left and when your limits reset. **Usage Watch** ([usagewatch.de](https://usagewatch.de)) is a free, lightweight (~1.3 MB), portable native desktop widget built in zero-dependency Rust for **Windows**, **macOS**, and **Linux** — tracking Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, Cursor, and discoverable ACP CLI agents in one pinned window.
+
+**[Visit usagewatch.de](https://usagewatch.de)** · **[Download for Windows (x64)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch.exe)** · **[Download for macOS (Apple Silicon & Intel)](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg)** · **[Linux packages](#linux)** · [All downloads & release notes](https://github.com/Bil8l/usage-watch/releases/latest)
 
 <p align="center">
   <img src="assets/usage-watch.png" width="400" alt="Usage Watch showing five-hour and weekly limits for sample Antigravity and Codex accounts">
 </p>
+
+## Supported providers & guides
+
+- **[All-in-One AI Usage Tracker Overview](https://usagewatch.de/ai-usage-tracker/)** — compare built-in providers, multi-account grouping, OS builds, privacy, and ACP CLI agent discovery (Gemini CLI, OpenCode, Kiro, Goose; detection alone does not guarantee quota readings).
+- **[Claude & Claude Code Usage Tracker](https://usagewatch.de/claude-usage-tracker/)** — monitor 5-hour rolling session limits, weekly caps, and reset countdowns.
+- **[ChatGPT & Codex Usage Tracker](https://usagewatch.de/codex-usage-tracker/)** — track Codex session/weekly limits, compare work and personal accounts, and claim reset credits.
+- **[Antigravity Quota Tracker](https://usagewatch.de/antigravity-usage-tracker/)** — follow Gemini Pro, Gemini Flash, and model pool quotas locally without leaving your editor.
+- **[Cursor & GitHub Copilot Usage Tracker](https://usagewatch.de/cursor-copilot-usage-tracker/)** — keep Cursor billing-cycle usage and GitHub Copilot plan limits visible alongside your other AI tools.
 
 ## Get started
 
