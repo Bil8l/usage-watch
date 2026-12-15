@@ -1102,6 +1102,7 @@ pub fn entry() {
         }
     };
 
+    let fresh_install = !default_config_path().exists();
     let engine = Arc::new(QuotaEngine::new(true));
     let win_handle = Arc::new(UiWindowHandle);
 
@@ -1111,6 +1112,9 @@ pub fn entry() {
     let updater_hwnd_cb = updater_hwnd.clone();
     let last_updater_status = Arc::new(Mutex::new(String::new()));
     let analytics = Arc::new(crate::core::analytics::Analytics::new());
+    if fresh_install {
+        analytics.enable_default();
+    }
     let update_metrics = analytics.clone();
     let updater = Arc::new(AppUpdater::new(
         app_version().to_string(),

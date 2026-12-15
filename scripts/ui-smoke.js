@@ -58,7 +58,7 @@
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
     for (const tab of els.settingsTabs.querySelectorAll('button')) {
-      check(tab.querySelector('use').getBBox().width > 0, 'tab icon ' + tab.textContent);
+      check(tab.scrollWidth <= tab.clientWidth + 1, 'tab width ' + tab.textContent);
       tab.click();
       await sleep(250);
       check(tab.getAttribute('aria-selected') === 'true', tab.textContent);
@@ -66,7 +66,7 @@
       check(els.settingsBody.clientHeight > 230, 'clipped controls');
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
-      if (tab.dataset.settingsTab === 'preferences') {
+      if (tab.dataset.settingsTab === 'about') {
         for (const id of ['guide','privacy','issues']) {
           document.getElementById('btn-' + id).click();
           check(document.getElementById('help').open, 'help dialog ' + id);
@@ -79,31 +79,12 @@
           check(expected.startsWith('https://') && document.getElementById('btn-support').offsetWidth > 0, 'support link');
         }
         const analytics = document.getElementById('check-analytics');
-        check(!analytics.checked && analytics.offsetWidth > 0, 'analytics default');
-        for (const expected of [true, false]) {
+        check(analytics.checked && analytics.offsetWidth > 0, 'analytics default');
+        for (const expected of [false, true]) {
           analytics.click();
           for (let t = 0; analytics.disabled && t < 50; t++) await sleep(25);
           check(!analytics.disabled && analytics.checked === expected && analyticsEnabled === expected, 'analytics consent');
         }
-        const details = document.getElementById('diagnostics');
-        const closedHeight = Math.max(480, measureDesiredWindowHeight());
-        await waitForHeight(closedHeight);
-        details.open = true;
-        const openedHeight = Math.max(480, measureDesiredWindowHeight());
-        check(openedHeight > closedHeight, 'diagnostics changed content height');
-        await waitForHeight(openedHeight);
-        if (openedHeight > innerHeight + 2) {
-          els.settingsBody.scrollTop = els.settingsBody.scrollHeight;
-          check(els.settingsBody.scrollTop > 0, 'oversized settings remain scrollable');
-          els.settingsBody.scrollTop = 0;
-        }
-        const lines = document.getElementById('diagnostic-preview').value.split('\n');
-        check(lines.length === 4 && /^Usage Watch \d+\.\d+\.\d+$/.test(lines[0]), 'app version');
-        check(/^(Windows|macOS|Linux) (x86_64|aarch64)$/.test(lines[1]), 'platform');
-        check(lines[2] === 'Install: Portable' && /^(Edge [\d.]+|WebKit [\d.]+|Engine unavailable)$/.test(lines[3]), 'diagnostic allowlist');
-        check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'diagnostic overflow');
-        details.open = false;
-        await waitForHeight(closedHeight);
       }
     }
     els.btnSettings.click();

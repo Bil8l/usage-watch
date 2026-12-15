@@ -535,8 +535,8 @@ static gboolean on_decide_policy(
         if (uri && !strcmp(uri, "usagewatch://app/donate")) {
             webkit_policy_decision_ignore(decision);
             GtkWidget *popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-            gtk_window_set_title(GTK_WINDOW(popup), "Buy me a coffee · Ko-fi");
-            gtk_window_set_default_size(GTK_WINDOW(popup), 420, 640);
+            gtk_window_set_title(GTK_WINDOW(popup), "Buy me a coffee - Ko-fi");
+            gtk_window_set_default_size(GTK_WINDOW(popup), 400, 460);
             gtk_window_set_transient_for(GTK_WINDOW(popup), GTK_WINDOW(((UWLinuxWindow *)user_data)->window));
             gtk_window_set_destroy_with_parent(GTK_WINDOW(popup), TRUE);
             GtkWidget *checkout = webkit_web_view_new();

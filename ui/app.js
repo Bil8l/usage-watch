@@ -388,7 +388,7 @@ function syncOpacityTrack(pct) {
 }
 
 function setActiveSettingsTab(tabId) {
-  const valid = ['accounts', 'preferences', 'agents'];
+  const valid = ['accounts', 'preferences', 'agents', 'about'];
   const next = valid.includes(tabId) ? tabId : 'accounts';
   if (state.settingsOpen && !els.settingsView.hidden && next !== state.activeSettingsTab) {
     state.tabScroll[state.activeSettingsTab] = els.settingsBody.scrollTop;
@@ -3455,38 +3455,6 @@ function wireEvents() {
   });
 }
 
-function wireDiagnostics(initial) {
-  const preview = document.getElementById('diagnostic-preview');
-  const result = document.getElementById('copy-result');
-  const mac = window.usageWatch.platform === 'darwin';
-  const os = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[window.usageWatch.platform];
-  const arch = ['aarch64', 'x86_64'].includes(initial.architecture) ? initial.architecture : '';
-  const version = initial.updater?.currentVersion;
-  const mode = initial.systemInstall ? 'System' : {
-    'macos-app': 'App bundle', appimage: 'AppImage', portable: 'Portable', source: 'Development'
-  }[initial.updater?.runtimeMode];
-  const engine = navigator.userAgent.match(/Edg\/([\d.]+)/) || navigator.userAgent.match(/AppleWebKit\/([\d.]+)/);
-  const summary = [
-    'Usage Watch ' + (/^\d+\.\d+\.\d+$/.test(version) ? version : 'development'),
-    [os, arch].filter(Boolean).join(' '),
-    'Install: ' + (mode || 'Unknown'),
-    engine ? engine[0].replace('Edg/', 'Edge ').replace('AppleWebKit/', 'WebKit ') : 'Engine unavailable'
-  ].join('\n');
-  preview.value = summary;
-  document.getElementById('btn-copy-diagnostics').addEventListener('click', async () => {
-    preview.select();
-    try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(summary);
-      else if (!document.execCommand('copy')) throw new Error();
-      result.textContent = 'Copied';
-    } catch {
-      preview.focus();
-      preview.select();
-      result.textContent = mac ? 'Press ⌘C to copy' : 'Press Ctrl+C to copy';
-    }
-  });
-}
-
 function wireProjectLinks(supportUrl) {
   const byId = id => document.getElementById(id);
   const dialog = byId('help');
@@ -3576,7 +3544,7 @@ async function init() {
   state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
   wireProjectLinks(initial.supportUrl);
-  wireDiagnostics(initial);
+  document.getElementById('about-version').textContent = initial.updater?.currentVersion ? 'v' + initial.updater.currentVersion : '';
   wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;
   applyConfigToDom(state.config);

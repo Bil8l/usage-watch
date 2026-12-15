@@ -20,11 +20,11 @@ An authenticated request may send a session credential, account identifier and r
 
 ## Optional product analytics
 
-Analytics is off by default. Builds without a configured PostHog project do not display the switch. If you enable **Help improve Usage Watch** in Preferences, the widget sends PostHog your opt-in, first visible live quota reading after consent, up to one visible-use event per local day, and detected in-app update successes or failures. The display events indicate that a reading appeared, without its value.
+Analytics is on by default for new installations starting with 1.5.4. Existing settings are preserved. Builds without a configured PostHog project do not display the switch. When **Help improve Usage Watch** in About is on, the widget sends PostHog an event for manual opt-in, the first visible live quota reading event, up to one visible-use event per local day, and detected in-app update successes or failures. The display events indicate that a reading appeared, without its value.
 
 Events contain a random installation ID, operating system family and app version. The ID links activity across days. Bil8l uses these counts to evaluate adoption, return visits and update reliability. They represent participating installations. The app does not include provider names, account details, quotas, logs or screen recordings in these events. PostHog receives network metadata including your IP address when connecting. The switch shows the hosting region. See [PostHog’s data policy](https://posthog.com/docs/privacy/data-storage).
 
-The local consent record, ID and last counted date are in `analytics.json` in the app folder. Switching analytics off removes the local record and stops future collection. A request already in flight may finish. Failed requests are discarded. Turning it back on creates a new ID. Turning it off does not delete events already received by PostHog.
+The local consent record, ID and last counted date are in `analytics.json` in the app folder. Switching analytics off keeps only a disabled flag and stops future collection. A request already in flight may finish. Failed requests are discarded. Turning it back on creates a new ID. Turning it off does not delete events already received by PostHog.
 
 Links open in your browser. Provider account links can include an email address to select the right account. A public issue can be seen by anyone. Never attach your configuration, session files, logs or unredacted screenshots. Use [private reporting](SECURITY.md) for security concerns.
 

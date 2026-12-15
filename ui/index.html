@@ -153,6 +153,7 @@
         <button type="button" class="settings-tab is-active" role="tab" id="tab-btn-accounts" data-settings-tab="accounts" aria-selected="true" aria-controls="tab-pane-accounts"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#users-round"/></svg>Accounts</button>
         <button type="button" class="settings-tab" role="tab" id="tab-btn-preferences" data-settings-tab="preferences" aria-selected="false" aria-controls="tab-pane-preferences"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#sliders-horizontal"/></svg>Preferences</button>
         <button type="button" class="settings-tab" role="tab" id="tab-btn-agents" data-settings-tab="agents" aria-selected="false" aria-controls="tab-pane-agents"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#bot"/></svg>Agents</button>
+        <button type="button" class="settings-tab" role="tab" id="tab-btn-about" data-settings-tab="about" aria-selected="false" aria-controls="tab-pane-about">About</button>
       </nav>
 
       <div class="settings-body" id="settings-body">
@@ -262,8 +263,10 @@
                 </div>
               </div>
             </div>
+          </section>
+          <section class="settings-tab-pane" id="tab-pane-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
             <div class="settings-sec">
-              <div class="settings-sec-head"><span class="settings-sec-label">About Usage Watch</span></div>
+              <div class="settings-sec-head"><span class="settings-sec-label">Usage Watch <span class="version-badge" id="about-version"></span></span></div>
               <div class="settings-list about-project">
                 <div class="help-links">
                   <button id="btn-guide">Setup guide</button>
@@ -276,16 +279,9 @@
                     <label for="check-analytics">Help improve Usage Watch</label>
                     <input type="checkbox" id="check-analytics" class="toggle-switch" role="switch" aria-describedby="analytics-info" />
                   </div>
-                  <p id="analytics-info">Share opt-in, first and daily visible readings, and update outcomes with PostHog (<span id="analytics-region"></span>). Includes a random installation ID, OS and app version. No quota values or account details. Turning this off removes the local ID.</p>
+                  <p id="analytics-info">Send app activity and update results to PostHog (<span id="analytics-region"></span>). No account details or quota values.</p>
                   <p id="analytics-error" role="alert" hidden></p>
                 </div>
-                <details id="diagnostics">
-                  <summary>Diagnostics</summary>
-                  <p>Review before copying. Nothing is sent automatically.</p>
-                  <textarea id="diagnostic-preview" aria-label="Diagnostic summary" rows="4" readonly spellcheck="false"></textarea>
-                  <button type="button" class="btn-small btn-secondary" id="btn-copy-diagnostics">Copy diagnostics</button>
-                  <span role="status" id="copy-result"></span>
-                </details>
                 <p id="link-error" role="alert" hidden>Couldn’t open your browser. Check your default browser and try again.</p>
               </div>
             </div>
@@ -329,7 +325,7 @@
     <section id="privacy" hidden>
       <p>Usage Watch stores settings, saved sessions and cached readings on this device. Remove saved accounts in Settings. Uninstalling may leave local data behind.</p>
       <p>Enabled providers receive requests for limits and billing dates. Agent discovery contacts the ACP registry and icon hosts. Updates contact GitHub. Provider links may include your email.</p>
-      <p>Optional PostHog analytics sends a random installation ID, OS, version and usage events. Turn it off to delete the local ID.</p>
+      <p>On new installs, PostHog analytics is on by default. It sends a random installation ID, OS, version and usage events. Turn it off to delete the local ID.</p>
       <p>Reports go to private Cloudflare storage for 90 days. Ko-fi handles donations when you open checkout. These services receive connection data such as your IP address.</p>
       <button id="btn-security">Private security report ↗</button>
     </section>

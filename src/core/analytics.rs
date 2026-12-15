@@ -148,14 +148,21 @@ impl Analytics {
         (self.send)(body, s.active.clone());
     }
 
+    pub fn enable_default(&self) {
+        if !self.path.exists() {
+            self.set_enabled(true, false);
+        }
+    }
+
     pub fn consent(&self, enabled: bool) -> bool {
+        self.set_enabled(enabled, true)
+    }
+
+    fn set_enabled(&self, enabled: bool, manual: bool) -> bool {
         let mut guard = self.session.lock().unwrap();
         if !enabled {
             *guard = None;
-            return match std::fs::remove_file(&self.path) {
-                Ok(()) => true,
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            };
+            return write_json_safe(&self.path, &json_obj! {"consent"=>false});
         }
         if self.region.is_empty() {
             return false;
@@ -171,7 +178,9 @@ impl Analytics {
         if !self.save(&s) {
             return false;
         }
-        self.emit(&s, Event::OptIn);
+        if manual {
+            self.emit(&s, Event::OptIn);
+        }
         *guard = Some(s);
         true
     }
@@ -243,7 +252,15 @@ fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
     assert!(a.consent(false));
     a.display("2026-12-16");
     a.update("idle", "updated");
-    assert!(!path.exists());
+    let disabled = open();
+    disabled.enable_default();
+    assert_eq!(disabled.settings().get_bool("enabled"), Some(false));
+    assert!(read_json_safe(&path).unwrap().get("id").is_none());
+    std::fs::remove_file(&path).unwrap();
+    let fresh = open();
+    fresh.enable_default();
+    assert_eq!(fresh.settings().get_bool("enabled"), Some(true));
+    std::fs::remove_file(&path).unwrap();
     let items = events.lock().unwrap();
     assert_eq!(items.len(), 6);
     for (body, active) in items.iter() {
