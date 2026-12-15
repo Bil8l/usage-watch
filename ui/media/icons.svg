@@ -166,4 +166,8 @@
   <path d="M3 9h18" />
   <path d="M9 21V9" />
 </symbol>
+<symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></symbol>
+<symbol id="message" viewBox="0 0 24 24"><path d="M5 3h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-6 4V5a2 2 0 0 1 2-2Z M12 7v4m0 3h.01"/></symbol>
+<symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5Z M9 12l2 2 4-5"/></symbol>
+<symbol id="coffee" viewBox="0 0 24 24"><path d="M3 8h14v7a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6Zm14 1h2a3 3 0 0 1 0 6h-2M6 2v2m4-2v2m4-2v2"/></symbol>
 </svg>

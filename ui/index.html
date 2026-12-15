@@ -266,13 +266,12 @@
           </section>
           <section class="settings-tab-pane" id="tab-pane-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
             <div class="settings-sec">
-              <div class="settings-sec-head"><span class="settings-sec-label">Usage Watch <span class="version-badge" id="about-version"></span></span></div>
-              <div class="settings-list about-project">
+              <div class="about-project">
+                <div class="about-title"><strong>Usage Watch</strong><span class="version-badge" id="about-version"></span></div>
                 <div class="help-links">
-                  <button id="btn-guide">Setup guide</button>
-                  <button id="btn-issues">Report an issue</button>
-                  <button id="btn-privacy">Privacy policy</button>
-                  <span id="support-row" hidden><button id="btn-support">Buy me a coffee</button></span>
+                  <button type="button" id="btn-guide"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#book"/></svg><span>Setup guide</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
+                  <button type="button" id="btn-issues"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#message"/></svg><span>Report an issue</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
+                  <button type="button" id="btn-privacy"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#shield"/></svg><span>Privacy policy</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
                 </div>
                 <div id="analytics-option" hidden>
                   <div class="pref-list-row">
@@ -282,6 +281,7 @@
                   <p id="analytics-info">Send app activity and update results to PostHog (<span id="analytics-region"></span>). No account details or quota values.</p>
                   <p id="analytics-error" role="alert" hidden></p>
                 </div>
+                <div id="support-row" hidden><button type="button" id="btn-support"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#coffee"/></svg>Buy me a coffee</button></div>
                 <p id="link-error" role="alert" hidden>Couldn’t open your browser. Check your default browser and try again.</p>
               </div>
             </div>

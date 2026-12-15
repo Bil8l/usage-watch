@@ -387,7 +387,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .state-box > .glyph { width: 26px; height: 26px; color: var(--accent); margin-bottom: 3px }
 .state-sub { color: var(--muted); max-width: 235px; line-height: 1.5 }
 .state-actions { margin-top: 6px }
-.about-project { padding: 10px; display: grid; gap: 10px; font-size: 12px; line-height: 1.5 }
+.about-project { padding: 2px 0; display: grid; gap: 10px; font-size: 12px; line-height: 1.5 }
 .about-project p, .reconnect-note { margin: 5px 0 0; color: var(--muted); overflow-wrap: anywhere }
 .reconnect-note { font-size: 11px; white-space: normal }
 #link-error { color: var(--crit) }
@@ -519,9 +519,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .switch-advice-banner { display:flex; align-items:center; justify-content:space-between; gap:6px; padding-block:1px }
 .switch-advice-banner button, #close-help { font-size:17px; width:26px; height:24px; color:var(--secondary) }
 .account-head-sub:not(.is-overdue), .sub-strip:not(.is-overdue) { color:var(--muted); font-size:10px; font-weight:400 }
-.help-links { display:grid; grid-template-columns:1fr 1fr; gap:4px }
-.help-links button, #help section button { text-align:left; padding:5px; font-size:12px; color:var(--secondary) }
-.help-links button:hover, #help section button:hover, #close-help:hover, #btn-support { color:var(--accent) }
+#help section button { text-align:left; padding:5px; font-size:12px; color:var(--secondary) }
+#help section button:hover, #close-help:hover { color:var(--accent) }
 #help { width:min(390px,94vw); max-height:94vh; margin:auto; padding:0; border:1px solid var(--edge); background:var(--surface); border-radius:12px; color:var(--text); font-size:12px; line-height:1.45; overflow:hidden }
 #help::backdrop { background:#0009 }
 #help header { display:flex; justify-content:space-between; align-items:center; padding:9px 12px; border-bottom:1px solid var(--line); font-size:14px }
@@ -534,7 +533,16 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 
 .settings-tabs .settings-tab { padding-inline:1px; font-size:clamp(10px,3.1vw,12px) }
 .settings-tabs .glyph { display:none }
-#support-row { grid-column:1/-1 }
-#btn-support { display:block; width:100%; text-align:center; background:#ffc36d; color:#332009; border-radius:8px; font-weight:650; padding:8px }
+.about-title { display:flex; align-items:center; justify-content:space-between; padding:0 3px; font-size:14px }
+.about-title .version-badge { color:var(--muted); font-weight:500; font-size:11px }
+.help-links { display:grid; gap:5px }
+.help-links button, #btn-support { width:100%; min-height:36px; border-radius:8px; font-size:12px; font-weight:570; gap:9px }
+.help-links button { display:grid; grid-template-columns:16px 1fr 14px; align-items:center; text-align:left; padding:0 10px; background:var(--surface); border:1px solid var(--edge); color:var(--text) }
+.help-links button:hover { background:var(--floating); border-color:var(--accent) }
+.help-links .glyph:first-child { color:var(--accent) }
+.help-links .glyph:last-child { color:var(--muted); width:13px }
+#analytics-option { padding:9px 3px 0; border-top:1px solid var(--line) }
+#analytics-option .pref-list-row { min-height:22px; padding:0; font-weight:560 }
+#analytics-info { font-size:11px; line-height:1.4; margin-top:4px }
+#btn-support { display:flex; align-items:center; justify-content:center; background:#ffc36d; color:#332009; font-weight:650 }
 #btn-support:hover { background:#ffd398; color:#332009 }
-#analytics-info { font-size:11px; line-height:1.4 }
