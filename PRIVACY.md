@@ -39,6 +39,6 @@ The app folder is `%USERPROFILE%\.config\LiveUsageWatch` on Windows and `~/.conf
 
 Optional project links lead to independent services. GitHub handles downloads and reports under its [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). If you follow a donation link, [Ko-fi](https://ko-fi.com/privacy) handles that visit. No donation is required.
 
-## In-app reports
+## App and website reports
 
-Submitting a report sends the text you enter to usagewatch.de over HTTPS. Cloudflare processes the connection (including your IP address) and stores the message, a random report ID and receipt time in private KV storage for 90 days for troubleshooting. No diagnostics, account data or logs are attached automatically. Avoid including secrets. Opening the donation panel loads Ko-fi directly.
+Submitting a report sends your message to usagewatch.de over HTTPS. The website also sends your selected topic. The maintainer receives a private email copy in Gmail, where it can remain after the Cloudflare record expires. Cloudflare processes the connection (including your IP address) and stores the message, a random report ID and receipt time in private KV storage for 90 days for troubleshooting. No diagnostics, account data or logs are attached automatically. Avoid including secrets. Opening the donation panel loads Ko-fi directly.
