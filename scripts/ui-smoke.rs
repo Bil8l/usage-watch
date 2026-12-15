@@ -23,7 +23,8 @@ fn main() {
                             let name = match args.as_str() {
                                 Some("accounts") => "accounts.png",
                                 Some("preferences") => "preferences.png",
-                                Some("agents") => "agents.png",
+                                Some("about") => "about.png",
+                                  Some("agents") => "agents.png",
                                 Some("widget") => "widget.png",
                                 _ => std::process::exit(1),
                             };

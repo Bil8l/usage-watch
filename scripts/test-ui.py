@@ -37,5 +37,5 @@ with tempfile.TemporaryDirectory(prefix="usage-watch-smoke-") as tmp:
     if sys.platform == "darwin":
         dest = root / "target/ui-snapshots"
         dest.mkdir(parents=True, exist_ok=True)
-        for view in ("accounts", "preferences", "agents", "widget"):
+        for view in ("accounts", "preferences", "agents", "about", "widget"):
             shutil.copyfile(work / f"{view}.png", dest / f"{view}.png")
