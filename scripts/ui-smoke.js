@@ -2,6 +2,7 @@
 (async () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitForHeight(expected) {
+    if (state.settingsOpen) expected = Math.min(expected, screen.availHeight - 28);
     for (let i = 0; i < 60; ++i) {
       if (Math.abs(innerHeight - expected) <= 2) {
         await sleep(150);
@@ -44,7 +45,7 @@
       check(icon.getBBox().width > 0, 'missing ' + icon.getAttribute('href'));
     }
     els.btnSettings.click();
-    await waitForHeight(480);
+    await waitForHeight(Math.max(480, measureDesiredWindowHeight()));
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
     for (const tab of els.settingsTabs.querySelectorAll('button')) {
@@ -71,13 +72,24 @@
           check(!analytics.disabled && analytics.checked === expected && analyticsEnabled === expected, 'analytics consent');
         }
         const details = document.getElementById('diagnostics');
+        const closedHeight = Math.max(480, measureDesiredWindowHeight());
+        await waitForHeight(closedHeight);
         details.open = true;
+        const openedHeight = Math.max(480, measureDesiredWindowHeight());
+        check(openedHeight > closedHeight, 'diagnostics changed content height');
+        await waitForHeight(openedHeight);
+        if (openedHeight > innerHeight + 2) {
+          els.settingsBody.scrollTop = els.settingsBody.scrollHeight;
+          check(els.settingsBody.scrollTop > 0, 'oversized settings remain scrollable');
+          els.settingsBody.scrollTop = 0;
+        }
         const lines = document.getElementById('diagnostic-preview').value.split('\n');
         check(lines.length === 4 && /^Usage Watch \d+\.\d+\.\d+$/.test(lines[0]), 'app version');
         check(/^(Windows|macOS|Linux) (x86_64|aarch64)$/.test(lines[1]), 'platform');
         check(lines[2] === 'Install: Portable' && /^(Edge [\d.]+|WebKit [\d.]+|Engine unavailable)$/.test(lines[3]), 'diagnostic allowlist');
         check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'diagnostic overflow');
         details.open = false;
+        await waitForHeight(closedHeight);
       }
     }
     els.btnSettings.click();

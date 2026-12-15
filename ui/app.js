@@ -2983,6 +2983,14 @@ async function runDiscover() {
   }
 }
 
+function fitSettings() {
+  if (!state.settingsOpen || state.config?.ui?.autoFit === false) return;
+  const height = Math.max(480, measureDesiredWindowHeight());
+  if (Math.abs(window.innerHeight - height) > 1) {
+    window.usageWatch.fitHeight(height, { auto: true, instant: reduceMotion.matches });
+  }
+}
+
 function setSettingsOpen(open, targetTab = null) {
   const changingView = Boolean(open) !== state.settingsOpen;
   if (changingView && open) widgetHeightBeforeSettings = window.innerHeight;
@@ -3016,15 +3024,12 @@ function setSettingsOpen(open, targetTab = null) {
   renderSubOverlay();
   renderUpdaterUi();
   updateSpaceAwareLayout();
-  if (changingView && open && window.innerHeight < 480) {
-    // Keep a stable viewport across tabs, even when the HUD is only one row.
-    window.usageWatch.fitHeight(480, { instant: reduceMotion.matches });
+  if (changingView && open) {
+    fitSettings();
   } else if (changingView && !open && widgetHeightBeforeSettings !== null) {
     const previous = widgetHeightBeforeSettings;
     widgetHeightBeforeSettings = null;
-    if (Math.abs(window.innerHeight - previous) > 1 || previous < 480) {
-      window.usageWatch.fitHeight(previous, { instant: reduceMotion.matches });
-    }
+    window.usageWatch.fitHeight(previous, { instant: reduceMotion.matches });
   }
   scheduleAutoFit();
 }
@@ -3261,8 +3266,11 @@ function wireEvents() {
   });
   resizeObserver.observe(els.shell);
 
+  // Observe content rather than the resizing viewport to avoid a feedback loop.
+  const settingsObserver = new ResizeObserver(fitSettings);
+  settingsObserver.observe(els.settingsGrid);
+
   // Observe HUD provider list so live provider changes smoothly auto-fit.
-  // Settings scrolls inside the existing window, regardless of tab height.
   let contentFitTimer = null;
   const contentObserver = new ResizeObserver(() => {
     if (state.settingsOpen) return;
@@ -3391,7 +3399,7 @@ function wireEvents() {
     applyConfigToDom(cfg);
     renderUpdaterUi();
     renderProviders();
-    if (enabledFit) { lastFittedHeight = null; scheduleAutoFit(); }
+    if (enabledFit) { lastFittedHeight = null; fitSettings(); scheduleAutoFit(); }
   });
 
   window.usageWatch.onAcpUpdate((disc) => {
