@@ -5,6 +5,22 @@
 
 extern void uw_sparkle_status(int32_t code);
 
+// Sparkle's installer can wrap a signature failure in nested installation
+// errors, including multiple causes when the Developer ID fallback also fails.
+static BOOL hasValidationFailure(NSError *error, NSUInteger depth) {
+    if (![error isKindOfClass:NSError.class] || depth > 8) return NO;
+    if ([error.domain isEqualToString:SUSparkleErrorDomain] &&
+        (error.code == SUSignatureError || error.code == SUValidationError)) return YES;
+    if (hasValidationFailure(error.userInfo[NSUnderlyingErrorKey], depth + 1)) return YES;
+    NSArray *causes = error.userInfo[NSMultipleUnderlyingErrorsKey];
+    if ([causes isKindOfClass:NSArray.class]) {
+        for (NSError *cause in causes) {
+            if (hasValidationFailure(cause, depth + 1)) return YES;
+        }
+    }
+    return NO;
+}
+
 @interface UWSparkleDelegate : NSObject <SPUUpdaterDelegate>
 @end
 
@@ -17,8 +33,7 @@ extern void uw_sparkle_status(int32_t code);
         uw_sparkle_status(2);
     } else if ([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUInstallationCanceledError) {
         uw_sparkle_status(0);
-    } else if ([error.domain isEqualToString:SUSparkleErrorDomain] &&
-               (error.code == SUSignatureError || error.code == SUValidationError)) {
+    } else if (hasValidationFailure(error, 0)) {
         uw_sparkle_status(5);
     } else {
         NSLog(@"Usage Watch Sparkle check failed: %@ (%ld)", error.domain, (long)error.code);
