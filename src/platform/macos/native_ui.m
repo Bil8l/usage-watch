@@ -2,6 +2,9 @@
 // Compiled by build.rs via clang against Cocoa, WebKit, and CoreServices frameworks.
 
 #import <Cocoa/Cocoa.h>
+#ifdef UW_SPARKLE_LAB
+#import "sparkle.m"
+#endif
 #import <WebKit/WebKit.h>
 #import <CoreServices/CoreServices.h>
 #include <stdint.h>
@@ -803,6 +806,15 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         self.callbacks.on_process_failed(self.callbacks.ctx, 1);
     }
 }
+
+#ifdef UW_SPARKLE_LAB
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    if (!self.isQuitting && self.callbacks.on_before_quit) {
+        self.isQuitting = YES;
+        self.callbacks.on_before_quit(self.callbacks.ctx);
+    }
+}
+#endif
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;

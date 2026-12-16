@@ -14,7 +14,8 @@ pub const DEFAULT_PROVIDER_TINTS: &[(&str, &str)] = &[
 ];
 
 pub fn app_config_dir() -> PathBuf {
-    home_dir().join(".config").join("LiveUsageWatch")
+    let folder = if cfg!(uw_sparkle_lab) { "UsageWatchSparkleLab" } else { "LiveUsageWatch" };
+    home_dir().join(".config").join(folder)
 }
 
 pub fn default_config_path() -> PathBuf {

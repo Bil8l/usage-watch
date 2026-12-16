@@ -769,6 +769,7 @@ impl AppUpdater {
             "assetName" => "",
             "assetKind" => Json::Null,
             "runtimeMode" => runtime_mode.clone(),
+            "sparkleLab" => cfg!(uw_sparkle_lab),
             "canAutoUpdate" => false,
             "progress" => json_obj! {
                 "percent" => 0i64,
@@ -801,6 +802,15 @@ impl AppUpdater {
             .lock()
             .map(|g| g.state.clone())
             .unwrap_or_else(|_| Json::object())
+    }
+
+    #[cfg(uw_sparkle_lab)]
+    pub(crate) fn sparkle_state(&self, status: &str, error: &str) {
+        self.apply_patch(json_obj! {
+            "status" => status,
+            "error" => error,
+            "sparkleLab" => true,
+        });
     }
 
     fn apply_patch(&self, patch: Json) -> Json {

@@ -657,7 +657,7 @@ fn apply_window_config(
         win.borrow().set_theme_bg(is_light);
     }
     if let Some(pl) = prev_login {
-        if pl != launch_at_login {
+        if !cfg!(uw_sparkle_lab) && pl != launch_at_login {
             if let Ok(exe_path) = std::env::current_exe() {
                 let _ = set_launch_at_login(launch_at_login, &exe_path);
             }
@@ -702,10 +702,16 @@ fn handle_invoke(
     args: Json,
 ) {
     match channel.as_str() {
+        #[cfg(uw_sparkle_lab)]
+        "quota:refresh" | "account:rescan" | "acp:discover" | "acp:probe-agent" => {
+            state.send_reply(win, id, true, json_obj! {
+                "providers" => Json::array(), "accounts" => Json::array(),
+            }, None);
+        }
         "app:get-state" => {
             let cfg = state.engine.get_config();
             let acp_disc = state.engine.get_acp_discovery();
-            if acp_disc.is_none() {
+            if !cfg!(uw_sparkle_lab) && acp_disc.is_none() {
                 let st = state.clone();
                 let wh = win_handle.clone();
                 std::thread::spawn(move || {
@@ -746,6 +752,12 @@ fn handle_invoke(
             state.send_reply(win, id, true, resp, None);
         }
 
+        #[cfg(uw_sparkle_lab)]
+        "updater:check" | "updater:apply" => {
+            crate::platform::macos::sparkle::check();
+            state.send_reply(win, id, true, state.updater.get_state(), None);
+        }
+        #[cfg(not(uw_sparkle_lab))]
         "updater:check" => {
             let st = state.clone();
             let wh = win_handle.clone();
@@ -766,6 +778,7 @@ fn handle_invoke(
             }
             state.send_reply(win, id, true, Json::Bool(visible), None);
         }
+        #[cfg(not(uw_sparkle_lab))]
         "updater:apply" => trigger_install_update(state, win_handle, Some(id)),
 
         "updater:cancel" => {
@@ -773,6 +786,7 @@ fn handle_invoke(
             state.send_reply(win, id, true, res, None);
         }
 
+        #[cfg(not(uw_sparkle_lab))]
         "quota:refresh" => {
             let force = args
                 .get("force")
@@ -794,6 +808,7 @@ fn handle_invoke(
             });
         }
 
+        #[cfg(not(uw_sparkle_lab))]
         "acp:discover" => {
             let force = args
                 .get("force")
@@ -816,6 +831,7 @@ fn handle_invoke(
             });
         }
 
+        #[cfg(not(uw_sparkle_lab))]
         "acp:probe-agent" => {
             let agent_id = args.as_str().unwrap_or("").to_string();
             let st = state.clone();
@@ -939,6 +955,7 @@ fn handle_invoke(
             state.send_reply(win, id, true, json_obj! { "ok" => true }, None);
         }
 
+        #[cfg(not(uw_sparkle_lab))]
         "account:rescan" => {
             let st = state.clone();
             let wh = win_handle.clone();
@@ -1072,6 +1089,8 @@ fn handle_invoke(
                 cvar.notify_all();
             }
             if ui_auto_check_updates(&next) != ui_auto_check_updates(&prev) {
+                #[cfg(uw_sparkle_lab)]
+                crate::platform::macos::sparkle::set_automatic(ui_auto_check_updates(&next));
                 let (lock, cvar) = &state.update_wake;
                 let mut g = lock.lock().unwrap();
                 *g = g.wrapping_add(1);
@@ -1273,6 +1292,9 @@ pub fn entry() {
     }
 
     // Single-instance lock
+    #[cfg(uw_sparkle_lab)]
+    let single_instance_name = "UsageWatchSparkleLab";
+    #[cfg(not(uw_sparkle_lab))]
     let single_instance_name = "Local\\UsageWatchSingleInstance";
     let _single_instance = match acquire_single_instance_lock(single_instance_name) {
         Some(guard) => guard,
@@ -1308,6 +1330,12 @@ pub fn entry() {
                 let mut last = last_updater_status.lock().unwrap();
                 if *last != st_str {
                     update_metrics.update(&last, st_str);
+                    #[cfg(uw_sparkle_lab)]
+                    if st_str == "error" {
+                        log_event("sparkle-error", json_obj! {
+                            "reason" => st_json.get_str("error").unwrap_or("Unknown update error")
+                        });
+                    }
                     *last = st_str.to_string();
                     let ver = st_json.get_str("latestVersion").unwrap_or("");
                     log_event(
@@ -1384,9 +1412,14 @@ pub fn entry() {
                 w.borrow().set_always_on_top(ui_pinned(&cfg_now));
                 w.borrow().show_and_focus();
             });
+            #[cfg(uw_sparkle_lab)]
+            crate::platform::macos::sparkle::start(
+                cb_state_wv.updater.clone(),
+                ui_auto_check_updates(&cb_state_wv.engine.get_config()),
+            );
             let _ = cb_state_wv.updater.confirm_startup();
             // Refresh a stale login path after the user moves the app to Applications.
-            if !cfg!(debug_assertions) && ui_launch_at_login(&cb_state_wv.engine.get_config()) {
+            if !cfg!(any(debug_assertions, uw_sparkle_lab)) && ui_launch_at_login(&cb_state_wv.engine.get_config()) {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = set_launch_at_login(true, &exe);
                 }
@@ -1450,6 +1483,9 @@ pub fn entry() {
         TrayCommand::SnapCorner(corner) => {
             cb_wh_tray.with_window(|w| w.borrow().snap_to_corner(corner));
         }
+        #[cfg(uw_sparkle_lab)]
+        TrayCommand::RefreshNow | TrayCommand::DiscoverAcp => {}
+        #[cfg(not(uw_sparkle_lab))]
         TrayCommand::RefreshNow => {
             let st = cb_state_tray.clone();
             let wh = cb_wh_tray.clone();
@@ -1464,6 +1500,7 @@ pub fn entry() {
                 );
             });
         }
+        #[cfg(not(uw_sparkle_lab))]
         TrayCommand::DiscoverAcp => {
             let st = cb_state_tray.clone();
             let wh = cb_wh_tray.clone();
@@ -1480,6 +1517,11 @@ pub fn entry() {
                 );
             });
         }
+        #[cfg(uw_sparkle_lab)]
+        TrayCommand::CheckUpdates | TrayCommand::UpdateAction => {
+            crate::platform::macos::sparkle::check();
+        }
+        #[cfg(not(uw_sparkle_lab))]
         TrayCommand::UpdateAction => {
             cb_wh_tray.with_window(|w| w.borrow().show_and_focus());
             let u = cb_state_tray.updater.get_state();
@@ -1489,6 +1531,7 @@ pub fn entry() {
                 let _ = open_external_url(url);
             }
         }
+        #[cfg(not(uw_sparkle_lab))]
         TrayCommand::CheckUpdates => {
             let st = cb_state_tray.clone();
             std::thread::spawn(move || {
@@ -1518,6 +1561,9 @@ pub fn entry() {
     let cb_state_vis = state.clone();
     let on_visibility_changed = Box::new(move |visible: bool| {
         cb_state_vis.is_visible.store(visible, Ordering::Release);
+        if cfg!(uw_sparkle_lab) {
+            return;
+        }
         if visible {
             let st_hint = cb_state_vis.clone();
             cb_state_vis.engine.start_activity_watchers(Arc::new(move || {
@@ -1620,6 +1666,7 @@ pub fn entry() {
     }
 
     // Initial quota poll on background thread
+    #[cfg(not(uw_sparkle_lab))]
     {
         let st = state.clone();
         let wh = win_handle.clone();
@@ -1629,6 +1676,7 @@ pub fn entry() {
     }
 
     // Periodic quota poll loop (respects dynamic pollSeconds changes immediately via Condvar)
+    #[cfg(not(uw_sparkle_lab))]
     {
         let st = state.clone();
         let wh = win_handle.clone();
@@ -1654,6 +1702,7 @@ pub fn entry() {
     }
 
     // Periodic activity poll loop (500ms while visible, sleeps while hidden, wakes immediately on fs hint)
+    #[cfg(not(uw_sparkle_lab))]
     {
         let st = state.clone();
         let wh = win_handle.clone();
@@ -1680,7 +1729,8 @@ pub fn entry() {
         });
     }
 
-    // Periodic update check loop (4s startup delay + every 6h when enabled)
+    // Sparkle owns scheduling in the isolated Mac build.
+    #[cfg(not(uw_sparkle_lab))]
     {
         let st = state.clone();
         std::thread::spawn(move || {
@@ -1714,6 +1764,7 @@ pub fn entry() {
     }
 
     // Account file watcher -> force refresh on local account switch
+    #[cfg(not(uw_sparkle_lab))]
     {
         let st = state.clone();
         let wh = win_handle.clone();

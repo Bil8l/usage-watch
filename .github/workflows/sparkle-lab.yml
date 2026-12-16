@@ -1,0 +1,40 @@
+name: Sparkle rehearsal
+on:
+  push:
+    branches: [codex/sparkle-lab]
+permissions:
+  contents: read
+concurrency:
+  group: sparkle-rehearsal
+  cancel-in-progress: true
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+        scenario: [install, tamper]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify local signing and feed
+        run: |
+          uname -m
+          python -m pip install -q cryptography
+          python scripts/sparkle-lab.py --self-test
+      - name: Exercise Sparkle on disposable Mac
+        run: |
+          args=(--ci)
+          if [[ "${{ matrix.scenario }}" == tamper ]]; then args+=(--tamper); fi
+          python -u scripts/sparkle-lab.py "${args[@]}"
+      - name: Inspect test process events
+        if: failure()
+        run: |
+          tail -40 ~/.config/UsageWatchSparkleLab/runtime.log || true
+          /usr/bin/log show --last 4m --style compact --predicate 'process == "UsageWatch" OR process == "Autoupdate" OR process == "Installer" OR subsystem == "org.sparkle-project.Sparkle"' | tail -60

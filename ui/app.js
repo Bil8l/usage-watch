@@ -3534,7 +3534,7 @@ function renderUpdaterUi() {
   }
   const macDmg = isMacDmgUpdate(u);
   const showMacGuide = isMacDmgGuideVisible(u);
-  document.getElementById('mac-manual-update').hidden = !isMacPlatform() || showMacGuide ||
+  document.getElementById('mac-manual-update').hidden = u.sparkleLab || !isMacPlatform() || showMacGuide ||
     !(u.status === 'error' && !macDmg);
   const aboutGuideWasHidden = els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true;
   if (els.aboutMacDmgGuide) els.aboutMacDmgGuide.hidden = !showMacGuide;
@@ -3595,7 +3595,7 @@ function renderUpdaterUi() {
         els.btnSettingsUpdate.textContent = macDmg ? 'Download' : 'Retry';
       }
     } else {
-      els.updaterSettingsMsg.textContent = 'Software updates';
+      els.updaterSettingsMsg.textContent = u.sparkleLab ? 'Sparkle · Local test' : 'Software updates';
     }
   }
 
@@ -4717,6 +4717,11 @@ async function init() {
   state.snapshot = initial.snapshot || state.snapshot;
   state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
+  if (state.updater?.sparkleLab) {
+    els.checkLogin.disabled = true;
+    els.btnRefresh.disabled = true;
+    setSettingsOpen(true, 'about');
+  }
   checkLocalSessions();
   window.addEventListener('focus', checkLocalSessions);
   setInterval(checkLocalSessions, 20000);
