@@ -3,12 +3,12 @@
 <p align="center">Track AI usage limits and reset times in one desktop widget.</p>
 
 <p align="center">
-  <img src="assets/usage-watch.webp" width="390" alt="Usage Watch refreshing five-hour and weekly quotas for Antigravity, ChatGPT / Codex, and Claude">
+  <img src="assets/usage-watch.webp" width="412" alt="Usage Watch showing Antigravity, two ChatGPT / Codex accounts, Claude, GitHub Copilot, and Cursor with usage bars and reset times">
 </p>
 
 <p align="center">
   <a href="https://github.com/Bil8l/usage-watch/releases/latest"><strong>Download</strong></a> ·
-  <a href="https://usagewatch.de">Live demo</a> ·
+  <a href="https://usagewatch.de">Website</a> ·
   <a href="https://github.com/Bil8l/usage-watch/issues/new/choose">Report a bug</a>
 </p>
 
