@@ -280,9 +280,23 @@
     const livePendingBar = els.providerList.querySelector('[data-account-card-id="antigravity:a2"] .meter-track.is-pending');
     check(livePendingBar && livePendingBar.tabIndex === 0, 'rendered pending weekly bar');
     const tipEl = document.getElementById('control-tip');
-    livePendingBar.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
-    for (let i = 0; tipEl.hidden && i < 40; i++) await sleep(25);
-    await sleep(150);
+    // GTK can finish its final resize after the WebView first reports the target
+    // height. A resize cancels hover, so re-enter only if the viewport moved.
+    let resized = false;
+    const noteResize = () => { resized = true; };
+    window.addEventListener('resize', noteResize);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        resized = false;
+        livePendingBar.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        for (let i = 0; tipEl.hidden && !resized && i < 40; i++) await sleep(25);
+        await sleep(150);
+        if (!resized || !tipEl.hidden) break;
+        await waitForHeight(measureDesiredWindowHeight());
+      }
+    } finally {
+      window.removeEventListener('resize', noteResize);
+    }
     const tipRect = tipEl.getBoundingClientRect();
     check(
       !tipEl.hidden &&
@@ -290,7 +304,10 @@
       tipEl.textContent.includes('Sign in to Antigravity and refresh.') &&
       tipRect.left >= 0 && tipRect.right <= innerWidth + 1 &&
       tipRect.top >= 0 && tipRect.bottom <= innerHeight + 1,
-      'pending weekly hover tooltip visible and within bounds'
+      'pending weekly tooltip ' + JSON.stringify({
+        hidden: tipEl.hidden, text: tipEl.textContent, resized, connected: livePendingBar.isConnected,
+        rect: [tipRect.left, tipRect.top, tipRect.right, tipRect.bottom], viewport: [innerWidth, innerHeight]
+      })
     );
     livePendingBar.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
     await sleep(40);
