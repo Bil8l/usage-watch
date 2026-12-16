@@ -3,7 +3,9 @@
 <p align="center">Track AI usage limits and reset times in one desktop widget.</p>
 
 <p align="center">
-  <img src="assets/usage-watch.webp" width="412" alt="Usage Watch showing Antigravity, two ChatGPT / Codex accounts, Claude, GitHub Copilot, and Cursor with usage bars and reset times">
+  <a href="https://usagewatch.de">
+    <img src="assets/usage-watch.webp" width="760" alt="Sample prompts in Codex and Claude update the active account’s usage alongside Antigravity, GitHub Copilot, and Cursor.">
+  </a>
 </p>
 
 <p align="center">
