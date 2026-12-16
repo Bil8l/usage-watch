@@ -1,10 +1,18 @@
-# Usage Watch
+<h1 align="center">Usage Watch</h1>
 
-See how much AI usage you have left and when your limits reset. Usage Watch is a free desktop widget for **Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, and Cursor**. It uses your existing sign-ins and keeps each account’s readings separate.
+<p align="center">Track AI usage limits and reset times in one desktop widget.</p>
 
-[Download the latest release](https://github.com/Bil8l/usage-watch/releases/latest) · [Website](https://usagewatch.de) · [Report a bug](https://github.com/Bil8l/usage-watch/issues/new/choose)
+<p align="center">
+  <img src="assets/usage-watch.webp" width="390" alt="Usage Watch refreshing five-hour and weekly quotas for Antigravity, ChatGPT / Codex, and Claude">
+</p>
 
-<img src="assets/usage-watch.png" width="376" alt="Usage Watch showing remaining five-hour and weekly quotas for Antigravity and Codex">
+<p align="center">
+  <a href="https://github.com/Bil8l/usage-watch/releases/latest"><strong>Download</strong></a> ·
+  <a href="https://usagewatch.de">Live demo</a> ·
+  <a href="https://github.com/Bil8l/usage-watch/issues/new/choose">Report a bug</a>
+</p>
+
+Usage Watch is free and works with Antigravity, ChatGPT / Codex, Claude, GitHub Copilot, and Cursor. It uses your existing sign-ins and keeps each account’s readings separate.
 
 ## Install
 
