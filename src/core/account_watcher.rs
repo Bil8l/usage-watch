@@ -190,6 +190,12 @@ impl AccountWatcher {
                 FileFilter::Either("credential-user-scope", "window_state.json"),
                 "antigravity:scope",
             ),
+            // Antigravity CLI OAuth token switch
+            (
+                self.home_dir.join(".gemini").join("antigravity-cli"),
+                FileFilter::Exact("antigravity-oauth-token"),
+                "antigravity:cli",
+            ),
             // T3 Code settings / provider instances switch
             (
                 self.home_dir.join(".t3").join("userdata"),

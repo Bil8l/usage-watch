@@ -19,9 +19,10 @@ use std::{
 
 #[derive(Clone, Copy)]
 enum Event {
+    Installed,
     OptIn,
     FirstReading,
-    ActiveDay,
+    ActiveMonth,
     Updated,
     Failed,
 }
@@ -29,9 +30,10 @@ enum Event {
 impl Event {
     fn name(self) -> &'static str {
         match self {
+            Self::Installed => "app_installed",
             Self::OptIn => "analytics_opt_in",
             Self::FirstReading => "first_useful_display",
-            Self::ActiveDay => "visible_usage_day",
+            Self::ActiveMonth => "monthly_active_install",
             Self::Updated => "update_succeeded",
             Self::Failed => "update_failed",
         }
@@ -40,7 +42,7 @@ impl Event {
 
 struct Session {
     id: String,
-    day: String,
+    month: String,
     active: Arc<AtomicBool>,
 }
 
@@ -50,7 +52,8 @@ impl Drop for Session {
     }
 }
 
-type SendEvent = Box<dyn Fn(Json, Arc<AtomicBool>) + Send + Sync>;
+type SendEvent =
+    Box<dyn Fn(Json, Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> + Send + Sync>;
 
 pub struct Analytics {
     path: PathBuf,
@@ -77,7 +80,7 @@ impl Analytics {
             region,
             Box::new(move |mut body, active| {
                 body.set("api_key", Json::Str(token.into()));
-                let _ = std::thread::Builder::new()
+                std::thread::Builder::new()
                     .name("usage-metrics".into())
                     .spawn(move || {
                         if active.load(Ordering::Acquire) {
@@ -92,7 +95,8 @@ impl Analytics {
                                 max_bytes: 4096,
                             });
                         }
-                    });
+                    })
+                    .ok()
             }),
         )
     }
@@ -111,7 +115,11 @@ impl Analytics {
             }
             Some(Session {
                 id: id.into(),
-                day: j.get_str("day").unwrap_or("").into(),
+                // Preserve activation history from daily builds without suppressing
+                // the first monthly event after an upgrade.
+                month: j.get_str("month").unwrap_or_else(|| {
+                    if j.get_str("day").is_some_and(|d| !d.is_empty()) { "0000-00" } else { "" }
+                }).into(),
                 active: Arc::new(AtomicBool::new(true)),
             })
         });
@@ -130,7 +138,7 @@ impl Analytics {
     fn save(&self, session: &Session) -> bool {
         write_json_safe(
             &self.path,
-            &json_obj! {"consent"=>true,"region"=>self.region,"id"=>session.id.clone(),"day"=>session.day.clone()},
+            &json_obj! {"consent"=>true,"region"=>self.region,"id"=>session.id.clone(),"month"=>session.month.clone()},
         )
     }
 
@@ -146,6 +154,56 @@ impl Analytics {
             }
         };
         (self.send)(body, s.active.clone());
+    }
+
+    /// Reports an uncaught panic as an `$exception` for error tracking. Only the
+    /// source location is sent (never the panic message, which may hold user data),
+    /// and only after opt-in. Never blocks on a lock and never panics itself.
+    fn exception(&self, location: &str) {
+        let guard = match self.session.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let Some(s) = guard.as_ref() else { return };
+        let body = json_obj! {
+            "event"=>"$exception",
+            "distinct_id"=>s.id.clone(),
+            "properties"=>json_obj!{
+                "app_version"=>app_version(),
+                "platform"=>std::env::consts::OS,
+                "$process_person_profile"=>false,
+                "$geoip_disable"=>true,
+                "$exception_level"=>"fatal",
+                "$exception_list"=>vec![json_obj!{
+                    "type"=>"panic",
+                    "value"=>format!("panic at {location}"),
+                    "mechanism"=>json_obj!{"handled"=>false,"synthetic"=>false}
+                }]
+            }
+        };
+        // The release profile aborts after the hook, so wait (bounded by the
+        // request timeout) for the report to leave before the process dies.
+        if let Some(handle) = (self.send)(body, s.active.clone()) {
+            let _ = handle.join();
+        }
+    }
+
+    /// Installs the process-wide panic hook that feeds `exception`, then runs the
+    /// previously installed hook.
+    pub fn capture_panics(self: &Arc<Self>) {
+        let analytics = self.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "unknown".into());
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analytics.exception(&location)
+            }));
+            previous(info);
+        }));
     }
 
     pub fn enable_default(&self) {
@@ -172,7 +230,7 @@ impl Analytics {
         }
         let s = Session {
             id: bytes_to_hex(&random_bytes(16)),
-            day: String::new(),
+            month: String::new(),
             active: Arc::new(AtomicBool::new(true)),
         };
         if !self.save(&s) {
@@ -180,29 +238,34 @@ impl Analytics {
         }
         if manual {
             self.emit(&s, Event::OptIn);
+        } else {
+            // Only the first launch without an existing config calls enable_default.
+            self.emit(&s, Event::Installed);
         }
         *guard = Some(s);
         true
     }
 
     pub fn display(&self, day: &str) {
-        if crate::time::parse_ymd_strict(day).is_none() {
+        let Some((year, month, _)) = crate::time::parse_ymd_strict(day) else {
             return;
-        }
+        };
+        let month = format!("{year:04}-{month:02}");
         let mut guard = self.session.lock().unwrap();
         if let Some(s) = guard.as_mut() {
-            if day <= s.day.as_str() {
+            if month <= s.month {
                 return;
             }
-            let first = s.day.is_empty();
-            s.day = day.into();
+            let first = s.month.is_empty();
+            let previous = std::mem::replace(&mut s.month, month);
             if !self.save(s) {
+                s.month = previous;
                 return;
             }
             if first {
                 self.emit(s, Event::FirstReading);
             }
-            self.emit(s, Event::ActiveDay);
+            self.emit(s, Event::ActiveMonth);
         }
     }
 
@@ -221,7 +284,7 @@ impl Analytics {
 }
 
 #[test]
-fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
+fn consent_and_monthly_limits_survive_restart_without_retrying_offline_events() {
     let path = std::env::temp_dir().join(format!(
         "uw-analytics-{}.json",
         bytes_to_hex(&random_bytes(8))
@@ -232,7 +295,10 @@ fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
         Analytics::open(
             path.clone(),
             "EU",
-            Box::new(move |payload, active| events.lock().unwrap().push((payload, active))),
+            Box::new(move |payload, active| {
+                events.lock().unwrap().push((payload, active));
+                None
+            }),
         )
     };
     let a = open();
@@ -246,6 +312,9 @@ fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
     let a = open();
     a.display("2026-12-14");
     a.display("2026-12-15");
+    a.display("2027-01-01");
+    a.display("2027-01-31");
+    a.display("2026-12-31");
     a.update("checking", "error");
     a.update("verifying", "error");
     a.update("idle", "updated");
@@ -260,9 +329,26 @@ fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
     let fresh = open();
     fresh.enable_default();
     assert_eq!(fresh.settings().get_bool("enabled"), Some(true));
+    drop(fresh);
+    let restarted = open();
+    restarted.enable_default();
+    restarted.display("2027-01-01");
+    restarted.display("2027-01-02");
+    drop(restarted);
+    let mut legacy = read_json_safe(&path).unwrap();
+    legacy.set("month", Json::Null);
+    legacy.set("day", Json::from("2027-01-02"));
+    assert!(write_json_safe(&path, &legacy));
+    let upgraded = open();
+    upgraded.display("2027-01-03");
+    drop(upgraded);
     std::fs::remove_file(&path).unwrap();
     let items = events.lock().unwrap();
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.iter().map(|(body, _)| body.get_str("event").unwrap()).collect::<Vec<_>>(), [
+        "analytics_opt_in", "first_useful_display", "monthly_active_install",
+        "monthly_active_install", "update_failed", "update_succeeded",
+        "app_installed", "first_useful_display", "monthly_active_install", "monthly_active_install",
+    ]);
     for (body, active) in items.iter() {
         assert!(!active.load(Ordering::Acquire));
         assert_eq!(body.as_object().unwrap().len(), 3);
@@ -272,4 +358,41 @@ fn consent_and_daily_limits_survive_restart_without_retrying_offline_events() {
         assert_eq!(p.get_bool("$geoip_disable"), Some(true));
         assert_eq!(p.get_bool("$process_person_profile"), Some(false));
     }
+}
+
+#[test]
+fn panic_exception_respects_consent_and_sends_only_location() {
+    let path = std::env::temp_dir().join(format!(
+        "uw-analytics-exc-{}.json",
+        bytes_to_hex(&random_bytes(8))
+    ));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev_clone = events.clone();
+    let a = Analytics::open(
+        path.clone(),
+        "EU",
+        Box::new(move |payload, _active| {
+            ev_clone.lock().unwrap().push(payload);
+            None
+        }),
+    );
+    // Opted out / no session -> nothing sent
+    a.exception("src/app.rs:42");
+    assert!(events.lock().unwrap().is_empty());
+
+    // Enabled -> sends fatal $exception with source location only
+    assert!(a.consent(true));
+    a.exception("src/app.rs:42");
+    let items = events.lock().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].get_str("event"), Some("$exception"));
+    let props = items[1].get("properties").unwrap();
+    assert_eq!(props.get_bool("$geoip_disable"), Some(true));
+    assert_eq!(props.get_bool("$process_person_profile"), Some(false));
+    let list = props.get("$exception_list").unwrap().as_array().unwrap();
+    assert_eq!(list[0].get_str("value"), Some("panic at src/app.rs:42"));
+
+    drop(items);
+    drop(a);
+    let _ = std::fs::remove_file(&path);
 }

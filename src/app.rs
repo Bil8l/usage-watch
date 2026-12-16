@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -33,6 +33,8 @@ use crate::platform::window::{
 };
 
 const ACTIVITY_POLL_MS: u64 = 500;
+const POST_WORK_DEBOUNCE_MS: u64 = 1_200;
+const POST_WORK_COOLDOWN_MS: i64 = 5_000;
 const UPDATE_STARTUP_DELAY_MS: u64 = 4_000;
 const UPDATE_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
 const RUNTIME_LOG_MAX_BYTES: u64 = 128 * 1024;
@@ -180,8 +182,10 @@ struct SharedState {
     latest_snapshot: Mutex<Option<Json>>,
     latest_activity: Mutex<Json>,
     last_activity_json: Mutex<String>,
-    prev_working_keys: Mutex<HashSet<String>>,
+    prev_working_counts: Mutex<HashMap<String, i64>>,
     prev_ag_active_accounts: Mutex<HashSet<String>>,
+    pending_post_work_providers: Mutex<HashSet<String>>,
+    last_post_work_refresh: Mutex<HashMap<String, i64>>,
     hwnd: AtomicI64,
     is_visible: AtomicBool,
     is_quitting: AtomicBool,
@@ -408,6 +412,89 @@ fn run_poll(
     visible
 }
 
+fn is_quota_provider_id(id: &str) -> bool {
+    matches!(id, "antigravity" | "claude" | "codex" | "copilot" | "cursor")
+}
+
+fn run_subset_refresh(
+    state: &Arc<SharedState>,
+    win_handle: &Arc<UiWindowHandle>,
+    provider_ids: &[String],
+    opts: PollOpts,
+) {
+    if provider_ids.is_empty() {
+        return;
+    }
+    if state.latest_snapshot.lock().unwrap().is_none() {
+        let _ = run_poll(state, win_handle, opts);
+        return;
+    }
+
+    push_event_async(state, win_handle, "quota:loading", Json::Bool(true));
+    let new_cards = state.engine.poll_subset(provider_ids, opts);
+    if !new_cards.is_empty() {
+        let mut by_type: HashMap<String, Vec<Json>> = HashMap::new();
+        for card in new_cards {
+            let pt = card
+                .get_str("providerType")
+                .or_else(|| card.get_str("id"))
+                .unwrap_or("")
+                .to_string();
+            if !pt.is_empty() {
+                by_type.entry(pt).or_default().push(card);
+            }
+        }
+        if !by_type.is_empty() {
+            let mut guard = state.latest_snapshot.lock().unwrap();
+            if let Some(ref mut snap) = *guard {
+                if let Some(provs) = snap.get_mut("providers").and_then(|v| v.as_array_mut()) {
+                    let mut merged: Vec<Json> = Vec::with_capacity(provs.len() + by_type.len());
+                    let mut inserted: HashSet<String> = HashSet::new();
+                    for existing in provs.drain(..) {
+                        let pt = existing
+                            .get_str("providerType")
+                            .or_else(|| existing.get_str("id"))
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(replacements) = by_type.get(&pt) {
+                            if inserted.insert(pt) {
+                                merged.extend(replacements.iter().cloned());
+                            }
+                        } else {
+                            merged.push(existing);
+                        }
+                    }
+                    for (pt, cards) in by_type {
+                        if inserted.insert(pt) {
+                            merged.extend(cards);
+                        }
+                    }
+                    *provs = merged;
+                }
+                snap.set("updatedAt", Json::from(now_ms()));
+            }
+        }
+        if let Some(vis) = publish_snapshot(state, win_handle, None) {
+            let cfg = state.engine.get_config();
+            let threshold = ui_alert_threshold(&cfg);
+            let provs = vis
+                .get("providers")
+                .and_then(|v| v.as_array())
+                .unwrap_or(&[]);
+            let alert_msg = state.alerts.lock().unwrap().collect(provs, threshold);
+            if let Some(content) = alert_msg {
+                let wh = win_handle.clone();
+                state.post_ui(move || {
+                    wh.with_window(|w| {
+                        w.borrow().show_balloon("Usage Watch · Low quota", &content);
+                    });
+                });
+            }
+        }
+    }
+    push_event_async(state, win_handle, "quota:loading", Json::Bool(false));
+}
+
 fn run_activity_poll(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>) {
     if state.is_quitting.load(Ordering::Acquire) || !state.is_visible.load(Ordering::Acquire) {
         return;
@@ -443,13 +530,15 @@ fn run_activity_poll(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>)
         push_event_async(state, win_handle, "activity:update", activity.clone());
     }
 
-    // Detect working -> idle transitions & finished Antigravity accounts for 1200ms post-work refresh
-    let mut cur_working: HashSet<String> = HashSet::new();
+    // Detect working -> idle transitions, concurrent task completions, and finished Antigravity
+    // accounts for a debounced, rate-limited targeted refresh of the relevant provider(s).
+    let mut cur_counts: HashMap<String, i64> = HashMap::new();
     let mut cur_ag_accounts: HashSet<String> = HashSet::new();
     if let Some(entries) = activity.as_object() {
         for (pid, st) in entries {
             if st.get_bool("working") == Some(true) {
-                cur_working.insert(pid.clone());
+                let count = st.get_i64("activeCount").filter(|&c| c > 0).unwrap_or(1);
+                cur_counts.insert(pid.clone(), count);
                 if pid == "antigravity" {
                     if let Some(keys) = st.get("activeAccountKeys").and_then(|v| v.as_array()) {
                         for k in keys {
@@ -463,37 +552,80 @@ fn run_activity_poll(state: &Arc<SharedState>, win_handle: &Arc<UiWindowHandle>)
         }
     }
 
-    let finished_any = {
-        let mut prev = state.prev_working_keys.lock().unwrap();
-        let stopped = prev.iter().any(|k| !cur_working.contains(k));
-        *prev = cur_working;
-        stopped
-    };
-    let finished_ag = {
+    let mut finished_providers: HashSet<String> = HashSet::new();
+    {
+        let mut prev = state.prev_working_counts.lock().unwrap();
+        for (pid, prev_cnt) in prev.iter() {
+            let cur_cnt = cur_counts.get(pid).copied().unwrap_or(0);
+            if cur_cnt < *prev_cnt && is_quota_provider_id(pid) {
+                finished_providers.insert(pid.clone());
+            }
+        }
+        *prev = cur_counts;
+    }
+    {
         let mut prev_ag = state.prev_ag_active_accounts.lock().unwrap();
-        let stopped = prev_ag.iter().any(|k| !cur_ag_accounts.contains(k));
+        if prev_ag.iter().any(|k| !cur_ag_accounts.contains(k)) {
+            finished_providers.insert("antigravity".to_string());
+        }
         *prev_ag = cur_ag_accounts;
-        stopped
-    };
+    }
 
-    if finished_any || finished_ag {
+    if !finished_providers.is_empty() {
+        {
+            let mut pending = state.pending_post_work_providers.lock().unwrap();
+            pending.extend(finished_providers);
+        }
         let gen = state.post_work_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let st = state.clone();
         let wh = win_handle.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1200));
-            if st.is_quitting.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(POST_WORK_DEBOUNCE_MS));
+            if st.is_quitting.load(Ordering::Acquire)
+                || st.post_work_gen.load(Ordering::Acquire) != gen
+            {
                 return;
             }
-            if st.post_work_gen.load(Ordering::Acquire) != gen {
+            let wait_ms = {
+                let now = now_ms();
+                let pending = st.pending_post_work_providers.lock().unwrap();
+                let last_map = st.last_post_work_refresh.lock().unwrap();
+                pending
+                    .iter()
+                    .filter_map(|pid| last_map.get(pid))
+                    .map(|&last| (last + POST_WORK_COOLDOWN_MS) - now)
+                    .max()
+                    .unwrap_or(0)
+            };
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis(wait_ms as u64));
+                if st.is_quitting.load(Ordering::Acquire)
+                    || st.post_work_gen.load(Ordering::Acquire) != gen
+                {
+                    return;
+                }
+            }
+            let target_ids: Vec<String> = {
+                let mut pending = st.pending_post_work_providers.lock().unwrap();
+                let ids: Vec<String> = pending.drain().collect();
+                let now = now_ms();
+                let mut last_map = st.last_post_work_refresh.lock().unwrap();
+                for pid in &ids {
+                    last_map.insert(pid.clone(), now);
+                }
+                ids
+            };
+            if target_ids.is_empty() {
                 return;
             }
-            let _ = run_poll(
+            let refresh_ag = target_ids.iter().any(|id| id == "antigravity");
+            run_subset_refresh(
                 &st,
                 &wh,
+                &target_ids,
                 PollOpts {
-                    force: false,
-                    refresh_antigravity: finished_ag,
+                    force: true,
+                    refresh_antigravity: refresh_ag,
                 },
             );
         });
@@ -1119,6 +1251,7 @@ pub fn entry() {
     let updater_hwnd_cb = updater_hwnd.clone();
     let last_updater_status = Arc::new(Mutex::new(String::new()));
     let analytics = Arc::new(crate::core::analytics::Analytics::new());
+    analytics.capture_panics();
     if fresh_install {
         analytics.enable_default();
     }
@@ -1164,8 +1297,10 @@ pub fn entry() {
         latest_snapshot: Mutex::new(None),
         latest_activity: Mutex::new(Json::object()),
         last_activity_json: Mutex::new(String::new()),
-        prev_working_keys: Mutex::new(HashSet::new()),
+        prev_working_counts: Mutex::new(HashMap::new()),
         prev_ag_active_accounts: Mutex::new(HashSet::new()),
+        pending_post_work_providers: Mutex::new(HashSet::new()),
+        last_post_work_refresh: Mutex::new(HashMap::new()),
         hwnd: AtomicI64::new(0),
         is_visible: AtomicBool::new(false),
         is_quitting: AtomicBool::new(false),

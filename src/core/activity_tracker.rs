@@ -3,7 +3,7 @@
 //! Detects whether each AI provider is actively working right now using
 //! 100% local, zero-rate-limit signals:
 //! - Antigravity: all live daemon hubs (`ConversationService/ListConversations`)
-//!   + mtime-gated `conversation_summaries.db` (`CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle`,
+//!   + mtime-gated IDE & CLI `conversation_summaries.db` (`CASCADE_RUN_STATUS_RUNNING` / `not_fully_idle`,
 //!   covering nested child tasks & subagents) + T3 Code `statev2.sqlite`.
 //! - Claude Code: recursive directory watches + top-level & `subagents/*.jsonl` transcripts
 //!   + daemon-era live session status files.
@@ -159,15 +159,22 @@ fn stat_safe(path: &Path) -> Option<FileStat> {
 }
 
 fn newest_mtime_ms(paths: &[PathBuf]) -> i64 {
+    newest_mtime_and_size_fp(paths).0
+}
+
+fn newest_mtime_and_size_fp(paths: &[PathBuf]) -> (i64, u64) {
     let mut max = 0i64;
-    for p in paths {
+    let mut fp = 0u64;
+    for (idx, p) in paths.iter().enumerate() {
         if let Some(st) = stat_safe(p) {
             if st.mtime_ms > max {
                 max = st.mtime_ms;
             }
+            let shift = ((idx * 17) % 64) as u32;
+            fp ^= st.size.wrapping_add(1).rotate_left(shift);
         }
     }
-    max
+    (max, fp)
 }
 
 pub fn parse_sql_timestamp_ms(raw: &Json) -> Option<i64> {
@@ -627,6 +634,7 @@ struct ClaudeLiveStatus {
 
 struct DbCheckCacheEntry {
     mtime_ms: i64,
+    size_fp: u64,
     result: Json,
 }
 
@@ -666,8 +674,11 @@ impl WatchedFileList {
 
 pub struct ActivityTracker {
     home_dir: PathBuf,
+    custom_home: bool,
     cached_ag_hubs: Vec<AgHubInfo>,
     t3_profiles: HashMap<String, String>,
+    ag_cli_account: Option<String>,
+    ag_cli_oauth_cache: (i64, Option<String>),
     hub_email_cache: HashMap<u32, String>,
     last_ag_hub_scan: i64,
 
@@ -695,10 +706,14 @@ pub struct ActivityTracker {
 
 impl ActivityTracker {
     pub fn new(home_dir_opt: Option<PathBuf>) -> Self {
+        let custom_home = home_dir_opt.is_some();
         Self {
             home_dir: home_dir_opt.unwrap_or_else(home_dir),
+            custom_home,
             cached_ag_hubs: Vec::new(),
             t3_profiles: HashMap::new(),
+            ag_cli_account: None,
+            ag_cli_oauth_cache: (0, None),
             hub_email_cache: HashMap::new(),
             last_ag_hub_scan: 0,
             tail_cache: HashMap::new(),
@@ -849,6 +864,19 @@ impl ActivityTracker {
             });
         }
         {
+            let dir = self.home_dir.join(".gemini").join("antigravity-cli");
+            let pending = Arc::clone(&self.hint_pending);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("conversation_summaries.db")
+                    || name == "jetbox_summaries_proto.pb"
+                {
+                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                }
+            });
+        }
+        {
             let dir = self.home_dir.join(".copilot");
             let pending = Arc::clone(&self.hint_pending);
             let disposed = Arc::clone(&self.disposed);
@@ -886,6 +914,12 @@ impl ActivityTracker {
         self.t3_cache = None;
     }
 
+    pub fn set_ag_cli_account(&mut self, email: Option<String>) {
+        self.ag_cli_account = email
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| e.contains('@'));
+    }
+
     fn get_cached_tail<F>(&mut self, file_path: &Path, st: FileStat, classifier: F) -> Json
     where
         F: Fn(&[String]) -> Json,
@@ -921,29 +955,32 @@ impl ActivityTracker {
     }
 
     fn get_antigravity_daemon_dirs(&self) -> Vec<PathBuf> {
-        let user_profile = std::env::var("USERPROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.home_dir.clone());
-        let local_app = user_local_data_root(None);
-        let app_data = user_config_root(None);
-
-        let candidates = [
+        let mut candidates = vec![
             self.home_dir
                 .join(".gemini")
                 .join("antigravity")
                 .join("daemon"),
-            user_profile
-                .join(".gemini")
-                .join("antigravity")
-                .join("daemon"),
-            local_app.join("Antigravity").join("daemon"),
-            local_app.join("antigravity").join("daemon"),
-            app_data.join("Antigravity").join("daemon"),
-            app_data.join("antigravity").join("daemon"),
             self.home_dir.join(".antigravity").join("daemon"),
         ];
+        if !self.custom_home {
+            let user_profile = std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.home_dir.clone());
+            let local_app = user_local_data_root(None);
+            let app_data = user_config_root(None);
+            candidates.extend([
+                user_profile
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("daemon"),
+                local_app.join("Antigravity").join("daemon"),
+                local_app.join("antigravity").join("daemon"),
+                app_data.join("Antigravity").join("daemon"),
+                app_data.join("antigravity").join("daemon"),
+            ]);
+        }
 
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -1106,20 +1143,15 @@ impl ActivityTracker {
         None
     }
 
-    fn check_antigravity_summaries_db(&mut self, now: i64) -> Json {
-        let db_path = self
-            .home_dir
-            .join(".gemini")
-            .join("antigravity")
-            .join("conversation_summaries.db");
+    fn check_antigravity_summary_db(&mut self, cache_key: &str, db_path: &Path, now: i64) -> Json {
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.to_path_buf(), wal_path]);
         if latest_mtime == 0 || (now - latest_mtime) > AG_DB_STALE_MS {
             return json_obj! { "working" => false };
         }
 
-        if let Some(cached) = self.db_check_cache.get("antigravity") {
-            if cached.mtime_ms == latest_mtime {
+        if let Some(cached) = self.db_check_cache.get(cache_key) {
+            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
                 if cached.result.get_bool("working") == Some(true)
                     && (now - latest_mtime) > AG_DB_STALE_MS
                 {
@@ -1130,7 +1162,7 @@ impl ActivityTracker {
         }
 
         let mut result = json_obj! { "working" => false };
-        if let Some(db) = SqliteDb::open_readonly(&db_path) {
+        if let Some(db) = SqliteDb::open_readonly(db_path) {
             let sql = "SELECT status, not_fully_idle, killed, nesting_depth, last_modified_time \
                        FROM conversation_summaries \
                        WHERE killed = 0 \
@@ -1145,13 +1177,76 @@ impl ActivityTracker {
         }
 
         self.db_check_cache.insert(
-            "antigravity".to_string(),
+            cache_key.to_string(),
             DbCheckCacheEntry {
                 mtime_ms: latest_mtime,
+                size_fp,
                 result: result.clone(),
             },
         );
         result
+    }
+
+    fn get_antigravity_cli_oauth_email(&mut self) -> Option<String> {
+        let tok_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        let Some(st) = stat_safe(&tok_path) else {
+            self.ag_cli_oauth_cache = (0, None);
+            return None;
+        };
+        if self.ag_cli_oauth_cache.0 == st.mtime_ms {
+            return self.ag_cli_oauth_cache.1.clone();
+        }
+        let email = read_json_safe(&tok_path).and_then(|parsed| {
+            parsed
+                .get_str("id_token_email")
+                .or_else(|| parsed.get_str("email"))
+                .map(str::trim)
+                .filter(|s| s.contains('@'))
+                .map(|s| s.to_ascii_lowercase())
+        });
+        self.ag_cli_oauth_cache = (st.mtime_ms, email.clone());
+        email
+    }
+
+    fn unique_hub_email(live_responding: &[AgHubQueryResult]) -> Option<String> {
+        let mut unique: Option<&str> = None;
+        for r in live_responding {
+            if let Some(ref email) = r.email {
+                match unique {
+                    None => unique = Some(email.as_str()),
+                    Some(prev) if prev == email.as_str() => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        unique.map(str::to_string)
+    }
+
+    fn resolve_antigravity_cli_account(
+        &mut self,
+        live_responding: &[AgHubQueryResult],
+    ) -> Option<String> {
+        if let Some(email) = self.get_antigravity_cli_oauth_email() {
+            return Some(email);
+        }
+        if let Some(ref email) = self.ag_cli_account {
+            return Some(email.clone());
+        }
+        if self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-unified-session")
+            .exists()
+        {
+            if let Some(email) = Self::unique_hub_email(live_responding) {
+                return Some(email);
+            }
+        }
+        None
     }
 
     fn merge_antigravity_hub_results(
@@ -1181,47 +1276,101 @@ impl ActivityTracker {
 
         let conv_list: Vec<Json> = all_convs.into_values().collect();
         let rpc_res = classify_antigravity_conversations(&conv_list);
-        let db_res = self.check_antigravity_summaries_db(now);
 
-        let primary_email = live_responding
-            .iter()
-            .find_map(|r| r.email.clone());
-        if db_res.get_bool("working") == Some(true) && active_accounts.is_empty() {
-            if let Some(pe) = primary_email {
-                active_accounts.push(pe);
+        let ide_db_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity")
+            .join("conversation_summaries.db");
+        let ide_db_res = self.check_antigravity_summary_db("antigravity_ide_db", &ide_db_path, now);
+
+        let cli_db_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversation_summaries.db");
+        let cli_db_res = self.check_antigravity_summary_db("antigravity_cli_db", &cli_db_path, now);
+
+        let rpc_working = rpc_res.get_bool("working") == Some(true);
+        let ide_db_working = ide_db_res.get_bool("working") == Some(true);
+        let cli_db_working = cli_db_res.get_bool("working") == Some(true);
+
+        let unique_ide_email = Self::unique_hub_email(live_responding);
+        if ide_db_working && active_accounts.is_empty() {
+            if let Some(ref pe) = unique_ide_email {
+                if seen_accounts.insert(pe.clone()) {
+                    active_accounts.push(pe.clone());
+                }
             }
         }
 
-        let rpc_working = rpc_res.get_bool("working") == Some(true);
-        let db_working = db_res.get_bool("working") == Some(true);
+        // Track whether CLI activity could not be attributed to an explicit account
+        // while another non-unified IDE account is active, so UI never misattributes it.
+        let mut cli_unattributed_conflict = false;
+        if cli_db_working {
+            if let Some(cli_email) = self.resolve_antigravity_cli_account(live_responding) {
+                if seen_accounts.insert(cli_email.clone()) {
+                    active_accounts.push(cli_email);
+                }
+            } else if !live_responding.is_empty() {
+                cli_unattributed_conflict = true;
+            }
+        }
 
-        if rpc_working && db_working {
-            let count = rpc_res
-                .get_i64("activeCount")
-                .unwrap_or(1)
-                .max(db_res.get_i64("activeCount").unwrap_or(1));
-            let detail = if count > 1 {
-                format!("{} active runs", count)
+        let ide_count = if rpc_working || ide_db_working {
+            let rpc_c = if rpc_working {
+                rpc_res.get_i64("activeCount").unwrap_or(1)
             } else {
-                rpc_res
-                    .get_str("detail")
-                    .or_else(|| db_res.get_str("detail"))
-                    .unwrap_or("Agent running")
-                    .to_string()
+                0
             };
-            return json_obj! {
-                "working" => true,
-                "activeCount" => count,
-                "activeAccountKeys" => active_accounts,
-                "detail" => detail,
+            let db_c = if ide_db_working {
+                ide_db_res.get_i64("activeCount").unwrap_or(1)
+            } else {
+                0
             };
+            rpc_c.max(db_c)
+        } else {
+            0
+        };
+        let cli_count = if cli_db_working {
+            cli_db_res.get_i64("activeCount").unwrap_or(1)
+        } else {
+            0
+        };
+        let total_count = ide_count + cli_count;
+
+        if total_count == 0 {
+            return json_obj! { "working" => false };
         }
 
-        let mut base = if rpc_working { rpc_res } else { db_res };
-        if base.get_bool("working") == Some(true) {
-            base.set("activeAccountKeys", Json::from(active_accounts));
+        let detail = if total_count > 1 {
+            format!("{} active runs", total_count)
+        } else if rpc_working {
+            rpc_res
+                .get_str("detail")
+                .unwrap_or("Agent running")
+                .to_string()
+        } else if ide_db_working {
+            ide_db_res
+                .get_str("detail")
+                .unwrap_or("Agent running")
+                .to_string()
+        } else {
+            cli_db_res
+                .get_str("detail")
+                .unwrap_or("Agent running")
+                .to_string()
+        };
+
+        let mut out = json_obj! {
+            "working" => true,
+            "activeCount" => total_count,
+            "detail" => detail,
+        };
+        if !active_accounts.is_empty() || cli_unattributed_conflict {
+            out.set("activeAccountKeys", Json::from(active_accounts));
         }
-        base
+        out
     }
 
     fn active_t3_accounts(&mut self, now: i64) -> Vec<String> {
@@ -1304,7 +1453,6 @@ impl ActivityTracker {
                 .collect();
             if discovered.is_empty() {
                 self.cached_ag_hubs.clear();
-                return json_obj! { "working" => false };
             }
             discovered
         } else {
@@ -1604,13 +1752,13 @@ impl ActivityTracker {
     fn check_codex_sqlite_active(&mut self, now: i64) -> Json {
         let db_path = self.home_dir.join(".codex").join("sqlite").join("codex.db");
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
         if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
             return json_obj! { "working" => false };
         }
 
         if let Some(cached) = self.db_check_cache.get("codex_db") {
-            if cached.mtime_ms == latest_mtime {
+            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
                 if cached.result.get_bool("working") == Some(true)
                     && (now - latest_mtime) > DEFAULT_STALE_MS
                 {
@@ -1670,6 +1818,7 @@ impl ActivityTracker {
             "codex_db".to_string(),
             DbCheckCacheEntry {
                 mtime_ms: latest_mtime,
+                size_fp,
                 result: result.clone(),
             },
         );
@@ -1850,13 +1999,13 @@ impl ActivityTracker {
         // 2. Check session-store.db only if recently modified (mtime-gated)
         let db_path = cop_dir.join("session-store.db");
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
         if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
             return json_obj! { "working" => false };
         }
 
         if let Some(cached) = self.db_check_cache.get("copilot") {
-            if cached.mtime_ms == latest_mtime {
+            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
                 if cached.result.get_bool("working") == Some(true)
                     && (now - latest_mtime) > DEFAULT_STALE_MS
                 {
@@ -1883,6 +2032,7 @@ impl ActivityTracker {
             "copilot".to_string(),
             DbCheckCacheEntry {
                 mtime_ms: latest_mtime,
+                size_fp,
                 result: result.clone(),
             },
         );
@@ -1974,13 +2124,13 @@ impl ActivityTracker {
             .join("opencode")
             .join("opencode.db");
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let latest_mtime = newest_mtime_ms(&[db_path.clone(), wal_path]);
+        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
         if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
             return json_obj! { "working" => false };
         }
 
         if let Some(cached) = self.db_check_cache.get("acp:opencode") {
-            if cached.mtime_ms == latest_mtime {
+            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
                 if cached.result.get_bool("working") == Some(true)
                     && (now - latest_mtime) > DEFAULT_STALE_MS
                 {
@@ -2037,6 +2187,7 @@ impl ActivityTracker {
             "acp:opencode".to_string(),
             DbCheckCacheEntry {
                 mtime_ms: latest_mtime,
+                size_fp,
                 result: result.clone(),
             },
         );
@@ -2076,9 +2227,7 @@ impl ActivityTracker {
                     "detail" => detail,
                 };
                 if let Some(keys) = st.get("activeAccountKeys").and_then(|v| v.as_array()) {
-                    if !keys.is_empty() {
-                        payload.set("activeAccountKeys", Json::Arr(keys.to_vec()));
-                    }
+                    payload.set("activeAccountKeys", Json::Arr(keys.to_vec()));
                 }
                 out.set(id.clone(), payload);
             } else {
@@ -2385,5 +2534,139 @@ mod tests {
         let all = read_tail_lines(&tmp, 1024);
         assert_eq!(all, vec!["line-one-very-long", "line-two", "line-three"]);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn detects_antigravity_cli_db_concurrent_agents_cache_and_account_attribution() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_ag_cli_act_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let ide_dir = tmp.join(".gemini").join("antigravity");
+        let cli_dir = tmp.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&ide_dir).unwrap();
+        fs::create_dir_all(&cli_dir).unwrap();
+
+        let ide_db = ide_dir.join("conversation_summaries.db");
+        let cli_db = cli_dir.join("conversation_summaries.db");
+
+        let schema = "CREATE TABLE conversation_summaries (\
+            conversation_id TEXT PRIMARY KEY,\
+            status TEXT NOT NULL DEFAULT '',\
+            not_fully_idle NUMERIC NOT NULL DEFAULT 0,\
+            killed NUMERIC NOT NULL DEFAULT 0,\
+            nesting_depth INTEGER NOT NULL DEFAULT 0,\
+            last_modified_time DATETIME NOT NULL\
+        );";
+
+        let now = now_ms();
+        let recent_ts = crate::time::format_iso_utc(now - 2_000);
+        let stale_ts = crate::time::format_iso_utc(now - AG_DB_STALE_MS - 60_000);
+
+        SqliteDb::exec_test_sql(&ide_db, &[schema]);
+        SqliteDb::exec_test_sql(
+            &cli_db,
+            &[
+                schema,
+                &format!(
+                    "INSERT INTO conversation_summaries VALUES \
+                     ('cli-neon', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0, '{}'),\
+                     ('cli-killed', 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, '{}'),\
+                     ('cli-stale', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0, '{}');",
+                    recent_ts, recent_ts, stale_ts
+                ),
+            ],
+        );
+
+        let mut tracker = ActivityTracker::new(Some(tmp.clone()));
+        tracker.set_ag_cli_account(Some("cli-user@example.com".to_string()));
+
+        // 1. CLI running alone without any IDE hub running
+        let busy1 = tracker.check_antigravity(now_ms());
+        assert_eq!(busy1.get_bool("working"), Some(true));
+        assert_eq!(busy1.get_i64("activeCount"), Some(1));
+        assert_eq!(
+            busy1
+                .get("activeAccountKeys")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["cli-user@example.com"])
+        );
+        // Both DBs are cached independently
+        assert!(tracker.db_check_cache.contains_key("antigravity_ide_db"));
+        assert!(tracker.db_check_cache.contains_key("antigravity_cli_db"));
+
+        // 2. Concurrent IDE + CLI agents (both running simultaneously)
+        SqliteDb::exec_test_sql(
+            &ide_db,
+            &[&format!(
+                "INSERT INTO conversation_summaries VALUES \
+                 ('ide-1', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0, '{}');",
+                recent_ts
+            )],
+        );
+        SqliteDb::exec_test_sql(
+            &cli_db,
+            &[&format!(
+                "INSERT INTO conversation_summaries VALUES \
+                 ('cli-sub', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 1, '{}');",
+                recent_ts
+            )],
+        );
+        // Ensure filesystem mtime/size changes are visible cleanly
+        let busy_both = tracker.check_antigravity(now_ms() + 1_000);
+        assert_eq!(busy_both.get_bool("working"), Some(true));
+        assert_eq!(busy_both.get_i64("activeCount"), Some(3));
+        assert_eq!(busy_both.get_str("detail"), Some("3 active runs"));
+
+        // 3. Never attribute CLI activity to an unrelated IDE hub account when CLI identity is unknown
+        let mut unattributed = ActivityTracker::new(Some(tmp.clone()));
+        let fake_hub = AgHubQueryResult {
+            email: Some("other-ide@example.com".to_string()),
+            hub: AgHubInfo {
+                pid: 999999,
+                csrf_token: "tok".to_string(),
+                http_port: Some(12345),
+                https_port: None,
+            },
+            conversations: vec![json_obj! {
+                "id" => "c1",
+                "state" => json_obj! { "runState" => "RUN_STATE_IDLE" },
+            }],
+        };
+        // Set IDE DB idle while CLI DB is still running
+        SqliteDb::exec_test_sql(
+            &ide_db,
+            &["UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;"],
+        );
+        let merged = unattributed.merge_antigravity_hub_results(&[fake_hub], now_ms() + 2_000);
+        assert_eq!(merged.get_bool("working"), Some(true));
+        assert_eq!(
+            merged
+                .get("activeAccountKeys")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "unknown CLI account must not be attributed to unrelated IDE hub account"
+        );
+
+        // 4. Stopping CLI transitions cleanly back to idle
+        SqliteDb::exec_test_sql(
+            &cli_db,
+            &["UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;"],
+        );
+        // Bump file size/mtime deterministically via DELETE + VACUUM or extra row
+        SqliteDb::exec_test_sql(
+            &cli_db,
+            &[&format!(
+                "INSERT INTO conversation_summaries VALUES ('cli-done', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 0, '{}');",
+                recent_ts
+            )],
+        );
+        let idle = tracker.check_antigravity(now_ms() + 3_000);
+        assert_eq!(idle.get_bool("working"), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

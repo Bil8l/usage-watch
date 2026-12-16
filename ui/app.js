@@ -1131,7 +1131,7 @@ function computeLivePacePct(resetIso, windowSec, displayMode, now = Date.now()) 
 }
 
 let analyticsEnabled = false;
-let lastDisplayDay = '';
+let lastDisplayMonth = '';
 
 function wireAnalytics(settings) {
   if (!['EU', 'US'].includes(settings?.region)) return;
@@ -1147,11 +1147,11 @@ function wireAnalytics(settings) {
     try {
       if (!await window.usageWatch.setAnalytics(toggle.checked)) throw new Error();
       analyticsEnabled = toggle.checked;
-      lastDisplayDay = '';
+      lastDisplayMonth = '';
     } catch {
       error.textContent = 'Could not save this preference. Please retry before restarting.';
       error.hidden = false;
-      toggle.checked = !toggle.checked;
+      toggle.checked = false;
     } finally {
       toggle.disabled = false;
     }
@@ -1161,19 +1161,29 @@ function wireAnalytics(settings) {
 function countVisibleReading(now) {
   const date = new Date(now);
   const day = new Date(now - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  if (day === lastDisplayDay || els.providerList.hidden) return;
+  const month = day.slice(0, 7);
+  if (month === lastDisplayMonth || document.hidden || els.mainView.hidden || els.providerList.hidden ||
+      els.mainView.inert || document.getElementById('help').open ||
+      !els.subOverlay?.hidden || !els.claimOverlay?.hidden || !els.manageOverlay?.hidden) return;
+  const viewport = els.mainView.getBoundingClientRect();
+  if (viewport.height <= 0 || viewport.width <= 0) return;
   const visible = [...els.providerList.querySelectorAll('.bucket-pct')].some(node => {
+    if (node.closest('[inert], [hidden]') || node.closest('.bucket-row')?.dataset.estimated) return false;
     const id = node.closest('.account-entity')?.dataset.accountCardId;
     if (!node.textContent.includes('%') || !state.snapshot?.providers?.some(p => p.id === id && p.status === 'live')) return false;
     const rect = node.getBoundingClientRect();
-    return rect.height > 0 && rect.top >= els.mainView.getBoundingClientRect().top && rect.bottom <= innerHeight;
+    return rect.height > 0 && rect.width > 0 &&
+      rect.top >= viewport.top && rect.bottom <= Math.min(innerHeight, viewport.bottom) &&
+      rect.left >= viewport.left && rect.right <= Math.min(innerWidth, viewport.right);
   });
   if (!visible) return;
-  lastDisplayDay = day;
+  lastDisplayMonth = month;
   // A native window can still be hidden while its web view is rendering.
   window.usageWatch.recordDisplay(day).then(visible => {
-    if (visible === false && lastDisplayDay === day) lastDisplayDay = '';
-  }).catch(() => {});
+    if (visible === false && lastDisplayMonth === month) lastDisplayMonth = '';
+  }).catch(() => {
+    if (lastDisplayMonth === month) lastDisplayMonth = '';
+  });
 }
 
 let nextReset = Infinity;
@@ -1751,9 +1761,11 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
     const reset = document.createElement('span');
     reset.className = 'bucket-reset';
     if (b.estimatedReset) {
+      row.dataset.estimated = 'true';
       reset.textContent = 'Est.';
       row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
     } else if (b.pendingSync && b.lastVerifiedAt) {
+      row.dataset.estimated = 'true';
       reset.textContent = 'Last seen';
     } else if (b.resetAt) {
       reset.dataset.resetAt = b.resetAt;
@@ -1856,7 +1868,7 @@ function summarizeSectionLowest(sec, displayMode) {
 
 function isAccountWorking(prov, provAct) {
   if (!provAct || !provAct.working) return false;
-  if (Array.isArray(provAct.activeAccountKeys) && provAct.activeAccountKeys.length > 0 && prov.accountKey) {
+  if (Array.isArray(provAct.activeAccountKeys) && prov.accountKey) {
     return provAct.activeAccountKeys.includes(String(prov.accountKey).toLowerCase());
   }
   return prov.isActiveAccount !== false;

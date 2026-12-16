@@ -420,6 +420,7 @@ impl QuotaEngine {
 
         let mut ag_res: Vec<Json> = Vec::new();
         let mut ag_t3_profiles: HashMap<String, String> = HashMap::new();
+        let mut ag_cli_account: Option<String> = None;
         let mut claude_res: Option<Json> = None;
         let mut codex_res: Vec<Json> = Vec::new();
         let mut copilot_res: Option<Json> = None;
@@ -484,9 +485,10 @@ impl QuotaEngine {
             };
 
             if let Some(h) = h_ag {
-                if let Ok((cards, t3_map)) = h.join() {
+                if let Ok((cards, t3_map, cli_acct)) = h.join() {
                     ag_res = cards;
                     ag_t3_profiles = t3_map;
+                    ag_cli_account = cli_acct;
                 }
             }
             if let Some(h) = h_claude {
@@ -524,6 +526,7 @@ impl QuotaEngine {
         if en_ag {
             let mut tracker = self.activity_tracker.lock().unwrap();
             tracker.set_t3_profiles(ag_t3_profiles);
+            tracker.set_ag_cli_account(ag_cli_account);
         }
 
         let now = now_ms();
@@ -644,6 +647,7 @@ impl QuotaEngine {
 
         let mut ag_res: Vec<Json> = Vec::new();
         let mut ag_t3_profiles: HashMap<String, String> = HashMap::new();
+        let mut ag_cli_account: Option<String> = None;
         let mut claude_res: Option<Json> = None;
         let mut codex_res: Vec<Json> = Vec::new();
         let mut copilot_res: Option<Json> = None;
@@ -749,9 +753,10 @@ impl QuotaEngine {
             };
 
             if let Some(h) = h_ag {
-                if let Ok((cards, t3_map)) = h.join() {
+                if let Ok((cards, t3_map, cli_acct)) = h.join() {
                     ag_res = cards;
                     ag_t3_profiles = t3_map;
+                    ag_cli_account = cli_acct;
                 }
             }
             if let Some(h) = h_claude {
@@ -792,6 +797,7 @@ impl QuotaEngine {
         if en_ag {
             let mut tracker = self.activity_tracker.lock().unwrap();
             tracker.set_t3_profiles(ag_t3_profiles);
+            tracker.set_ag_cli_account(ag_cli_account);
         }
 
         let now = now_ms();

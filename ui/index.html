@@ -290,7 +290,7 @@
                     <label for="check-analytics">Help improve Usage Watch</label>
                     <input type="checkbox" id="check-analytics" class="toggle-switch" role="switch" aria-describedby="analytics-info" />
                   </div>
-                  <p id="analytics-info">Send app activity and update results to PostHog (<span id="analytics-region"></span>). No account details or quota values.</p>
+                  <p id="analytics-info">Share first launch, first live reading, monthly activity, update results and crash locations with PostHog (<span id="analytics-region"></span>). No account details or quota values.</p>
                   <p id="analytics-error" role="alert" hidden></p>
                 </div>
                 <div id="support-row" hidden><button type="button" id="btn-support"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#coffee"/></svg>Buy me a coffee</button></div>
@@ -338,7 +338,7 @@
     <section id="privacy" hidden>
       <p>Usage Watch stores settings, saved sessions and cached readings on this device. Remove saved accounts in Settings. Uninstalling may leave local data behind.</p>
       <p>Enabled providers receive requests for limits and billing dates. Agent discovery contacts the ACP registry and icon hosts. Updates contact GitHub. Provider links may include your email.</p>
-      <p>On new installs, PostHog analytics is on by default. It sends a random installation ID, OS, version and usage events. Turn it off to delete the local ID.</p>
+      <p>On new installs, PostHog analytics is on by default. It sends a random installation ID, OS, version, first launch, first live reading, update results and crash locations (file and line only). Activity is counted once each month when a live quota is visible. Turn it off to delete the local ID.</p>
       <p>Reports go to private Cloudflare storage for 90 days. Ko-fi handles donations when you open checkout. These services receive connection data such as your IP address.</p>
       <button id="btn-security">Private security report ↗</button>
     </section>

@@ -73,6 +73,356 @@ struct FetchHit {
     user: Json,
     source: String,
     fetched_at: Option<i64>,
+    status_detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadAssistTier {
+    pub plan_name: String,
+    pub tier_id: String,
+    pub is_paid: bool,
+    pub eligible: bool,
+    pub status_detail: Option<String>,
+}
+
+const MAX_FIVE_HOUR_RESET_AHEAD_MS: i64 = 12 * 3600 * 1000;
+
+fn is_third_party_model_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("claude") || lower.contains("gpt") || lower.contains("openai")
+}
+
+fn is_gemini_model_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if is_third_party_model_text(&lower) {
+        return false;
+    }
+    lower.contains("gemini")
+        || lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("hydrogen")
+        || lower.contains("orchestrator")
+}
+
+fn is_gemini_group_name(s: &str) -> bool {
+    contains_ascii_ci(s, "gemini")
+}
+
+fn is_5h_bucket(b: &Json) -> bool {
+    let bid = b.get_str("bucketId").or_else(|| b.get_str("id")).unwrap_or("");
+    let disp = b
+        .get_str("displayName")
+        .or_else(|| b.get_str("name"))
+        .unwrap_or("");
+    let win = b.get_str("window").unwrap_or("");
+    contains_ascii_ci(bid, "5h") || contains_five_hour(disp) || win.eq_ignore_ascii_case("5h")
+}
+
+fn is_weekly_bucket(b: &Json) -> bool {
+    let bid = b.get_str("bucketId").or_else(|| b.get_str("id")).unwrap_or("");
+    let disp = b
+        .get_str("displayName")
+        .or_else(|| b.get_str("name"))
+        .unwrap_or("");
+    let win = b.get_str("window").unwrap_or("");
+    contains_ascii_ci(bid, "weekly")
+        || contains_ascii_ci(bid, "week")
+        || contains_ascii_ci(disp, "weekly")
+        || win.eq_ignore_ascii_case("weekly")
+}
+
+pub(crate) fn classify_load_code_assist_tier(load_json: &Json) -> LoadAssistTier {
+    let paid_tier = load_json.get("paidTier").filter(|v| v.is_object());
+    let cur_tier = load_json.get("currentTier").filter(|v| v.is_object());
+    let project = non_empty_str(load_json.get_str("cloudaicompanionProject"));
+    let ineligible_first = load_json
+        .get("ineligibleTiers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .filter(|v| v.is_object());
+
+    if let Some(pt) = paid_tier {
+        let raw_name = pt.get_str("name").unwrap_or("").trim();
+        let tier_id = pt.get_str("id").unwrap_or("").trim().to_string();
+        let plan_name = if contains_ascii_ci(raw_name, "ultra")
+            || contains_ascii_ci(&tier_id, "ultra")
+        {
+            "Ultra".to_string()
+        } else if contains_ascii_ci(raw_name, "pro") || contains_ascii_ci(&tier_id, "pro") {
+            "Pro".to_string()
+        } else if contains_word_free(raw_name) || contains_ascii_ci(&tier_id, "free") {
+            "Free".to_string()
+        } else if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            "Paid".to_string()
+        };
+        let is_paid = !plan_name.eq_ignore_ascii_case("Free");
+        return LoadAssistTier {
+            plan_name,
+            tier_id,
+            is_paid,
+            eligible: true,
+            status_detail: None,
+        };
+    }
+
+    if let Some(ct) = cur_tier {
+        let raw_name = ct.get_str("name").unwrap_or("").trim();
+        let tier_id = ct.get_str("id").unwrap_or("").trim().to_string();
+        let plan_name = if contains_ascii_ci(raw_name, "ultra")
+            || contains_ascii_ci(&tier_id, "ultra")
+        {
+            "Ultra".to_string()
+        } else if contains_ascii_ci(raw_name, "pro") || contains_ascii_ci(&tier_id, "pro") {
+            "Pro".to_string()
+        } else if contains_word_free(raw_name) || contains_ascii_ci(&tier_id, "free") {
+            "Free".to_string()
+        } else if contains_ascii_ci(&tier_id, "enterprise")
+            || contains_ascii_ci(raw_name, "enterprise")
+        {
+            "Enterprise".to_string()
+        } else if contains_ascii_ci(&tier_id, "team") || contains_ascii_ci(raw_name, "team") {
+            "Team".to_string()
+        } else if contains_ascii_ci(&tier_id, "standard")
+            || contains_ascii_ci(raw_name, "standard")
+        {
+            "Standard".to_string()
+        } else if !raw_name.is_empty() && !raw_name.eq_ignore_ascii_case("antigravity") {
+            raw_name.to_string()
+        } else {
+            "Free".to_string()
+        };
+        let is_paid = !plan_name.eq_ignore_ascii_case("Free");
+        return LoadAssistTier {
+            plan_name,
+            tier_id,
+            is_paid,
+            eligible: true,
+            status_detail: None,
+        };
+    }
+
+    // Neither paidTier nor currentTier is active: never fabricate "Pro".
+    let tier_id = ineligible_first
+        .and_then(|t| t.get_str("tierId"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if ineligible_first.is_some() || project.is_none() {
+        let detail = if let Some(inel) = ineligible_first {
+            if let Some(msg) = non_empty_str(inel.get_str("validationErrorMessage")) {
+                format!("Free plan · {}", msg.trim_end_matches('.'))
+            } else if inel.get_str("reasonCode") == Some("VALIDATION_REQUIRED") {
+                "Free plan · Verify your account to continue".to_string()
+            } else {
+                "Free plan · not eligible for Antigravity".to_string()
+            }
+        } else {
+            "Free plan · no active usage quota".to_string()
+        };
+        return LoadAssistTier {
+            plan_name: "Free".to_string(),
+            tier_id,
+            is_paid: false,
+            eligible: false,
+            status_detail: Some(detail),
+        };
+    }
+
+    LoadAssistTier {
+        plan_name: "Free".to_string(),
+        tier_id,
+        is_paid: false,
+        eligible: true,
+        status_detail: None,
+    }
+}
+
+pub(crate) fn assemble_t3_oauth_groups(
+    models_json: Option<&Json>,
+    summary_json: Option<&Json>,
+    quota_json: Option<&Json>,
+    now: i64,
+) -> Vec<Json> {
+    let mut groups: Vec<Json> = Vec::new();
+
+    // Check retrieveUserQuota buckets for any Gemini weekly entry
+    let gemini_quota_weekly = quota_json
+        .and_then(|j| j.get("buckets"))
+        .and_then(|b| b.as_array())
+        .and_then(|buckets| {
+            buckets.iter().find(|b| {
+                let model_bucket = format!(
+                    "{} {}",
+                    b.get_str("modelId").unwrap_or(""),
+                    b.get_str("bucketId").unwrap_or("")
+                );
+                let window_id = format!(
+                    "{} {} {}",
+                    b.get_str("tokenType").unwrap_or(""),
+                    b.get_str("window").unwrap_or(""),
+                    b.get_str("bucketId").unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                is_gemini_model_text(&model_bucket)
+                    && (window_id.contains("week") || window_id.contains("7d"))
+                    && b.get_f64("remainingFraction").is_some()
+            })
+        });
+
+    let mut third_party_disabled = false;
+
+    // 1. Gemini Models group from fetchAvailableModels
+    if let Some(models_obj) = models_json
+        .and_then(|j| j.get("models"))
+        .and_then(|m| m.as_object())
+    {
+        let mut saw_3p_model = false;
+        let mut saw_enabled_3p_model = false;
+        for (id, m) in models_obj {
+            let label = m
+                .get_str("displayName")
+                .or_else(|| m.get_str("label"))
+                .unwrap_or("");
+            let ident = format!("{} {}", id, label);
+            if is_third_party_model_text(&ident) {
+                saw_3p_model = true;
+                if !id.to_ascii_lowercase().ends_with("-disabled")
+                    && m.get("quotaInfo")
+                        .and_then(|qi| qi.get_f64("remainingFraction"))
+                        .is_some()
+                {
+                    saw_enabled_3p_model = true;
+                }
+            }
+        }
+        if saw_3p_model && !saw_enabled_3p_model {
+            third_party_disabled = true;
+        }
+
+        let mut gemini_entries: Vec<(f64, &Json)> = models_obj
+            .iter()
+            .filter_map(|(id, m)| {
+                let label = m
+                    .get_str("displayName")
+                    .or_else(|| m.get_str("label"))
+                    .unwrap_or("");
+                let ident = format!("{} {}", id, label);
+                if !is_gemini_model_text(&ident) {
+                    return None;
+                }
+                let qi = m.get("quotaInfo")?;
+                let rem = qi.get_f64("remainingFraction")?;
+                Some((rem, qi))
+            })
+            .collect();
+
+        if !gemini_entries.is_empty() {
+            gemini_entries
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (rem, picked) = gemini_entries[0];
+            let reset_val = picked.get("resetTime").cloned().unwrap_or(Json::Null);
+            let reset_ms = to_timestamp_ms_json(&reset_val);
+            // A 5-hour rolling window cannot reset >12h ahead; Free-tier accounts
+            // only expose a 7-day weekly reset on fetchAvailableModels.
+            let is_weekly_reset =
+                reset_ms.map_or(false, |ms| ms - now > MAX_FIVE_HOUR_RESET_AHEAD_MS);
+            let mut gemini_buckets = if is_weekly_reset {
+                vec![json_obj! {
+                    "bucketId" => "gemini-weekly",
+                    "displayName" => "Weekly Limit Remaining",
+                    "remainingFraction" => rem,
+                    "resetTime" => reset_val,
+                }]
+            } else {
+                vec![json_obj! {
+                    "bucketId" => "gemini-5h",
+                    "displayName" => "Five Hour Limit Remaining",
+                    "remainingFraction" => rem,
+                    "resetTime" => reset_val,
+                }]
+            };
+            if !is_weekly_reset {
+                if let Some(gq) = gemini_quota_weekly {
+                    if let Some(w_rem) = gq.get_f64("remainingFraction") {
+                        gemini_buckets.push(json_obj! {
+                            "bucketId" => "gemini-weekly",
+                            "displayName" => "Weekly Limit Remaining",
+                            "remainingFraction" => w_rem,
+                            "resetTime" => gq.get("resetTime").cloned().unwrap_or(Json::Null),
+                        });
+                    }
+                }
+            }
+            groups.push(json_obj! {
+                "displayName" => "Gemini Models",
+                "buckets" => gemini_buckets,
+            });
+        }
+    }
+
+    // 2. Claude and GPT models group (or additional groups) from retrieveUserQuotaSummary
+    if let Some(api_groups) = summary_json
+        .and_then(|j| j.get("groups"))
+        .and_then(|g| g.as_array())
+    {
+        for g in api_groups {
+            let Some(g_buckets) = g.get("buckets").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            if g_buckets.is_empty() {
+                continue;
+            }
+            let g_name = g.get_str("displayName").unwrap_or("");
+            if third_party_disabled
+                && (contains_ascii_ci(g_name, "claude") || contains_ascii_ci(g_name, "gpt"))
+                && g_buckets.iter().all(|b| {
+                    b.get("resetTime").and_then(to_iso_string_json).is_none()
+                        && b.get_f64("remainingFraction")
+                            .map_or(true, |f| (f - 1.0).abs() < 1e-6)
+                })
+            {
+                continue;
+            }
+            if let Some(existing) = groups.iter_mut().find(|x| {
+                x.get_str("displayName")
+                    .map(|n| {
+                        n.eq_ignore_ascii_case(g_name)
+                            || (is_gemini_group_name(n) && is_gemini_group_name(g_name))
+                    })
+                    .unwrap_or(false)
+            }) {
+                if let Some(ex_buckets) = existing
+                    .get_mut("buckets")
+                    .and_then(|b| b.as_array_mut())
+                {
+                    // A partial summary must not erase a window from the other quota source.
+                    for bucket in g_buckets {
+                        let bid = bucket.get_str("bucketId");
+                        let b_is_5h = is_5h_bucket(bucket);
+                        let b_is_weekly = is_weekly_bucket(bucket);
+                        if let Some(pos) = ex_buckets.iter().position(|b| {
+                            b.get_str("bucketId") == bid
+                                || (b_is_5h && is_5h_bucket(b))
+                                || (b_is_weekly && is_weekly_bucket(b))
+                        }) {
+                            if bucket.get_f64("remainingFraction").is_some() {
+                                ex_buckets[pos] = bucket.clone();
+                            }
+                        } else {
+                            ex_buckets.push(bucket.clone());
+                        }
+                    }
+                }
+            } else {
+                groups.push(g.clone());
+            }
+        }
+    }
+
+    groups
 }
 
 fn default_rpc_body() -> Json {
@@ -298,22 +648,99 @@ fn parse_random_port_line(line: &str) -> (Option<u16>, Option<u16>) {
     (http_port, https_port)
 }
 
+fn parse_cli_login_email(status: &str) -> Option<String> {
+    let lower = status.to_ascii_lowercase();
+    let needle = "signed in as";
+    let pos = lower.find(needle)?;
+    let rest = &lower[pos + needle.len()..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '.' | ',' | ';' | ':' | '"' | '\''));
+    if token.contains('@') && !token.is_empty() {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
 fn matches_cli_login(status: &str, email: &str) -> bool {
     let target = email.trim().to_ascii_lowercase();
     if target.is_empty() {
         return false;
     }
-    let lower = status.to_ascii_lowercase();
-    let needle = "signed in as";
-    let Some(pos) = lower.find(needle) else {
-        return false;
-    };
-    let rest = &lower[pos + needle.len()..];
-    if !rest.starts_with(char::is_whitespace) {
-        return false;
+    parse_cli_login_email(status).as_deref() == Some(target.as_str())
+}
+
+pub(crate) fn convert_agy_cli_usage_to_summary(usage_json: &Json) -> Option<Json> {
+    if usage_json.get_str("status") != Some("SUCCESS") {
+        return None;
     }
-    let token = rest.split_whitespace().next().unwrap_or("");
-    token.contains('@') && token == target
+    let command = usage_json.get("command")?;
+    if command.get_str("name") != Some("usage") {
+        return None;
+    }
+    let raw_groups = command
+        .get("data")
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())?;
+    let mut groups: Vec<Json> = Vec::new();
+    for g in raw_groups {
+        let Some(raw_buckets) = g.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        if raw_buckets.is_empty() {
+            continue;
+        }
+        let display_name = g
+            .get_str("name")
+            .or_else(|| g.get_str("displayName"))
+            .unwrap_or("");
+        let mut buckets: Vec<Json> = Vec::new();
+        for b in raw_buckets {
+            let Some(rem) = b
+                .get_f64("remaining_fraction")
+                .or_else(|| b.get_f64("remainingFraction"))
+                .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+            else {
+                continue;
+            };
+            let bucket_id = b
+                .get_str("id")
+                .or_else(|| b.get_str("bucketId"))
+                .unwrap_or("");
+            let b_name = b
+                .get_str("name")
+                .or_else(|| b.get_str("displayName"))
+                .unwrap_or("");
+            let window = b.get_str("window").unwrap_or("");
+            let reset_time = b
+                .get("reset_time")
+                .or_else(|| b.get("resetTime"))
+                .cloned()
+                .unwrap_or(Json::Null);
+            buckets.push(json_obj! {
+                "bucketId" => bucket_id,
+                "displayName" => b_name,
+                "window" => window,
+                "remainingFraction" => rem,
+                "resetTime" => reset_time,
+            });
+        }
+        if !buckets.is_empty() {
+            groups.push(json_obj! {
+                "displayName" => display_name,
+                "buckets" => buckets,
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    Some(json_obj! { "groups" => groups })
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -424,10 +851,22 @@ pub(crate) fn apply_verified_weekly_carry_forward(
             let old_weekly = prev
                 .get("sections")
                 .and_then(|s| s.as_array())
-                .and_then(|secs| secs.iter().find(|s| s.get_str("id") == Some("gemini-models")))
+                .and_then(|secs| {
+                    secs.iter().find(|s| {
+                        s.get_str("id")
+                            .map(|id| contains_ascii_ci(id, "gemini"))
+                            .unwrap_or(false)
+                    })
+                })
                 .and_then(|s| s.get("buckets"))
                 .and_then(|b| b.as_array())
-                .and_then(|bks| bks.iter().find(|b| b.get_str("id") == Some("gemini-weekly")));
+                .and_then(|bks| {
+                    bks.iter().find(|b| {
+                        b.get_str("id")
+                            .map(|id| contains_ascii_ci(id, "weekly"))
+                            .unwrap_or(false)
+                    })
+                });
 
             if let Some(old) = old_weekly {
                 let checked_at = old.get_i64("lastVerifiedAt").or_else(|| {
@@ -448,10 +887,11 @@ pub(crate) fn apply_verified_weekly_carry_forward(
                         let old_reset = old.get("resetAt").cloned().unwrap_or(Json::Null);
                         if let Some(secs) = card.get_mut("sections").and_then(|s| s.as_array_mut())
                         {
-                            if let Some(sec) = secs
-                                .iter_mut()
-                                .find(|s| s.get_str("id") == Some("gemini-models"))
-                            {
+                            if let Some(sec) = secs.iter_mut().find(|s| {
+                                s.get_str("id")
+                                    .map(|id| contains_ascii_ci(id, "gemini"))
+                                    .unwrap_or(false)
+                            }) {
                                 if let Some(bks) =
                                     sec.get_mut("buckets").and_then(|b| b.as_array_mut())
                                 {
@@ -473,17 +913,19 @@ pub(crate) fn apply_verified_weekly_carry_forward(
         }
     }
 
-    if source != "t3_oauth_cache" {
+    if source != "t3_oauth_cache" && source != "agy_cli_cache" {
         if let Some(secs) = card.get_mut("sections").and_then(|s| s.as_array_mut()) {
-            if let Some(sec) = secs
-                .iter_mut()
-                .find(|s| s.get_str("id") == Some("gemini-models"))
-            {
+            if let Some(sec) = secs.iter_mut().find(|s| {
+                s.get_str("id")
+                    .map(|id| contains_ascii_ci(id, "gemini"))
+                    .unwrap_or(false)
+            }) {
                 if let Some(bks) = sec.get_mut("buckets").and_then(|b| b.as_array_mut()) {
-                    if let Some(weekly) = bks
-                        .iter_mut()
-                        .find(|b| b.get_str("id") == Some("gemini-weekly"))
-                    {
+                    if let Some(weekly) = bks.iter_mut().find(|b| {
+                        b.get_str("id")
+                            .map(|id| contains_ascii_ci(id, "weekly"))
+                            .unwrap_or(false)
+                    }) {
                         let is_pending = weekly.get_bool("pendingSync") == Some(true);
                         if !is_pending && weekly.get_f64("remainingPct").is_some() {
                             weekly.set("lastVerifiedAt", Json::from(fetched_at.unwrap_or(now)));
@@ -631,20 +1073,12 @@ impl AntigravityProvider {
             .and_then(|g| g.as_array())?;
         let buckets = groups
             .iter()
-            .find(|g| {
-                g.get_str("name")
-                    .map(|n| n.eq_ignore_ascii_case("gemini models"))
-                    .unwrap_or(false)
-            })
+            .find(|g| g.get_str("name").map(is_gemini_group_name).unwrap_or(false))
             .and_then(|g| g.get("buckets"))
             .and_then(|b| b.as_array())?;
 
-        let weekly = buckets
-            .iter()
-            .find(|b| b.get_str("id") == Some("gemini-weekly"))?;
-        let session = buckets
-            .iter()
-            .find(|b| b.get_str("id") == Some("gemini-5h"))?;
+        let weekly = buckets.iter().find(|b| is_weekly_bucket(b))?;
+        let session = buckets.iter().find(|b| is_5h_bucket(b))?;
 
         if !five_hour_rem.is_finite() {
             return None;
@@ -762,6 +1196,8 @@ impl AntigravityProvider {
                             user: cached.get("user").cloned().unwrap_or_else(Json::object),
                             source: "t3_oauth".to_string(),
                             fetched_at: Some(fetched_at),
+                            status_detail: non_empty_str(cached.get_str("statusDetail"))
+                                .map(str::to_string),
                         });
                     }
                 }
@@ -791,12 +1227,49 @@ impl AntigravityProvider {
                         summary: summary.clone(),
                         user: stale.get("user").cloned().unwrap_or_else(Json::object),
                         source: "t3_oauth_cache".to_string(),
-                        fetched_at: None,
+                        fetched_at: stale.get_i64("fetchedAt"),
+                        status_detail: non_empty_str(stale.get_str("statusDetail"))
+                            .map(str::to_string)
+                            .or_else(|| Some("Cached · sign in again to refresh".to_string())),
                     });
                 }
             }
             return None;
         };
+
+        let tier = classify_load_code_assist_tier(&load_json);
+
+        let user = json_obj! {
+            "userStatus" => json_obj! {
+                "email" => acct.email.clone(),
+                "planStatus" => json_obj! {
+                    "planInfo" => json_obj! {
+                        "planName" => tier.plan_name.clone(),
+                    }
+                },
+                "userTier" => json_obj! {
+                    "id" => tier.tier_id.clone(),
+                }
+            }
+        };
+
+        if !tier.eligible {
+            let summary = json_obj! { "groups" => Json::array() };
+            let cache_obj = json_obj! {
+                "fetchedAt" => now,
+                "summary" => summary.clone(),
+                "user" => user.clone(),
+                "statusDetail" => tier.status_detail.clone(),
+            };
+            write_json_safe(&cache_file, &cache_obj);
+            return Some(FetchHit {
+                summary,
+                user,
+                source: "t3_oauth".to_string(),
+                fetched_at: None,
+                status_detail: tier.status_detail,
+            });
+        }
 
         let project = non_empty_str(load_json.get_str("cloudaicompanionProject"))
             .unwrap_or("aicode-consumers")
@@ -831,148 +1304,61 @@ impl AntigravityProvider {
             .as_ref()
             .filter(|r| r.ok)
             .and_then(|r| r.json());
-        let summary_json = summary_res.as_ref().and_then(|r| r.json());
-        let quota_json = quota_res.as_ref().and_then(|r| r.json());
-
-        let mut groups: Vec<Json> = Vec::new();
-
-        // Check retrieveUserQuota buckets for any Gemini weekly entry
-        let gemini_quota_weekly = quota_json
+        let summary_json = summary_res
             .as_ref()
-            .and_then(|j| j.get("buckets"))
-            .and_then(|b| b.as_array())
-            .and_then(|buckets| {
-                buckets.iter().find(|b| {
-                    let model_bucket = format!(
-                        "{} {}",
-                        b.get_str("modelId").unwrap_or(""),
-                        b.get_str("bucketId").unwrap_or("")
-                    )
-                    .to_ascii_lowercase();
-                    let window_id = format!(
-                        "{} {} {}",
-                        b.get_str("tokenType").unwrap_or(""),
-                        b.get_str("window").unwrap_or(""),
-                        b.get_str("bucketId").unwrap_or("")
-                    )
-                    .to_ascii_lowercase();
-                    model_bucket.contains("gemini")
-                        && (window_id.contains("week") || window_id.contains("7d"))
-                        && b.get_f64("remainingFraction").is_some()
-                })
-            });
-
-        // 1. Gemini Models group from fetchAvailableModels
-        if let Some(models_obj) = models_json
+            .filter(|r| r.ok)
+            .and_then(|r| r.json());
+        let quota_json = quota_res
             .as_ref()
-            .and_then(|j| j.get("models"))
-            .and_then(|m| m.as_object())
-        {
-            let mut gemini_entries: Vec<(f64, &Json)> = models_obj
-                .iter()
-                .filter_map(|(id, m)| {
-                    if !id.to_ascii_lowercase().starts_with("gemini") {
-                        return None;
-                    }
-                    let qi = m.get("quotaInfo")?;
-                    let rem = qi.get_f64("remainingFraction")?;
-                    Some((rem, qi))
-                })
-                .collect();
+            .filter(|r| r.ok)
+            .and_then(|r| r.json());
 
-            if !gemini_entries.is_empty() {
-                gemini_entries
-                    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                let (rem, picked) = gemini_entries[0];
-                let mut gemini_buckets = vec![json_obj! {
-                    "bucketId" => "gemini-5h",
-                    "displayName" => "Five Hour Limit Remaining",
-                    "remainingFraction" => rem,
-                    "resetTime" => picked.get("resetTime").cloned().unwrap_or(Json::Null),
-                }];
-                if let Some(gq) = gemini_quota_weekly {
-                    if let Some(w_rem) = gq.get_f64("remainingFraction") {
-                        gemini_buckets.push(json_obj! {
-                            "bucketId" => "gemini-weekly",
-                            "displayName" => "Weekly Limit Remaining",
-                            "remainingFraction" => w_rem,
-                            "resetTime" => gq.get("resetTime").cloned().unwrap_or(Json::Null),
-                        });
-                    }
-                }
-                groups.push(json_obj! {
-                    "displayName" => "Gemini Models",
-                    "buckets" => gemini_buckets,
-                });
-            }
-        }
-
-        // 2. Claude and GPT models group (or additional groups) from retrieveUserQuotaSummary
-        if let Some(api_groups) = summary_json
-            .as_ref()
-            .and_then(|j| j.get("groups"))
-            .and_then(|g| g.as_array())
-        {
-            for g in api_groups {
-                let Some(g_buckets) = g.get("buckets").and_then(|b| b.as_array()) else {
-                    continue;
-                };
-                if g_buckets.is_empty() {
-                    continue;
-                }
-                let g_name = g.get_str("displayName").unwrap_or("");
-                if let Some(existing) = groups.iter_mut().find(|x| {
-                    x.get_str("displayName")
-                        .map(|n| n.eq_ignore_ascii_case(g_name))
-                        .unwrap_or(false)
-                }) {
-                    if let Some(ex_buckets) = existing
-                        .get_mut("buckets")
-                        .and_then(|b| b.as_array_mut())
-                    {
-                        // A partial summary must not erase a window from the other quota source.
-                        for bucket in g_buckets {
-                            let bid = bucket.get_str("bucketId");
-                            if let Some(pos) =
-                                ex_buckets.iter().position(|b| b.get_str("bucketId") == bid)
-                            {
-                                if bucket.get_f64("remainingFraction").is_some() {
-                                    ex_buckets[pos] = bucket.clone();
-                                }
-                            } else {
-                                ex_buckets.push(bucket.clone());
-                            }
-                        }
-                    }
-                } else {
-                    groups.push(g.clone());
-                }
-            }
-        }
+        let mut groups = assemble_t3_oauth_groups(
+            models_json.as_ref(),
+            summary_json.as_ref(),
+            quota_json.as_ref(),
+            now,
+        );
 
         if groups.is_empty() {
+            if !tier.is_paid {
+                let summary = json_obj! { "groups" => Json::array() };
+                let detail = Some("Free plan · no active usage quota".to_string());
+                let cache_obj = json_obj! {
+                    "fetchedAt" => now,
+                    "summary" => summary.clone(),
+                    "user" => user.clone(),
+                    "statusDetail" => detail.clone(),
+                };
+                write_json_safe(&cache_file, &cache_obj);
+                return Some(FetchHit {
+                    summary,
+                    user,
+                    source: "t3_oauth".to_string(),
+                    fetched_at: None,
+                    status_detail: detail,
+                });
+            }
             return None;
         }
 
         // Fill missing Gemini weekly via double-verified `agy` CLI check
         if let Some(gemini) = groups.iter_mut().find(|g| {
             g.get_str("displayName")
-                .map(|n| n.eq_ignore_ascii_case("gemini models"))
+                .map(is_gemini_group_name)
                 .unwrap_or(false)
         }) {
             let five_hour = gemini
                 .get("buckets")
                 .and_then(|b| b.as_array())
-                .and_then(|bks| bks.iter().find(|b| b.get_str("bucketId") == Some("gemini-5h")))
+                .and_then(|bks| bks.iter().find(|b| is_5h_bucket(b)))
                 .cloned();
             let has_weekly = gemini
                 .get("buckets")
                 .and_then(|b| b.as_array())
                 .map(|bks| {
-                    bks.iter().any(|b| {
-                        contains_ascii_ci(b.get_str("bucketId").unwrap_or(""), "week")
-                            && b.get_f64("remainingFraction").is_some()
-                    })
+                    bks.iter()
+                        .any(|b| is_weekly_bucket(b) && b.get_f64("remainingFraction").is_some())
                 })
                 .unwrap_or(false);
 
@@ -991,41 +1377,7 @@ impl AntigravityProvider {
             }
         }
 
-        let paid_tier = load_json.get("paidTier");
-        let cur_tier = load_json.get("currentTier");
-        let raw_tier_name = paid_tier
-            .and_then(|t| t.get_str("name"))
-            .or_else(|| cur_tier.and_then(|t| t.get_str("name")))
-            .unwrap_or("Pro");
-        let tier_id_raw = paid_tier
-            .and_then(|t| t.get_str("id"))
-            .or_else(|| cur_tier.and_then(|t| t.get_str("id")))
-            .unwrap_or("");
-
-        let plan_name = if contains_ascii_ci(raw_tier_name, "ultra") {
-            "Ultra".to_string()
-        } else if contains_ascii_ci(raw_tier_name, "pro") {
-            "Pro".to_string()
-        } else if contains_ascii_ci(tier_id_raw, "free") {
-            "Free".to_string()
-        } else {
-            raw_tier_name.to_string()
-        };
-
         let summary = json_obj! { "groups" => groups };
-        let user = json_obj! {
-            "userStatus" => json_obj! {
-                "email" => acct.email.clone(),
-                "planStatus" => json_obj! {
-                    "planInfo" => json_obj! {
-                        "planName" => plan_name,
-                    }
-                },
-                "userTier" => json_obj! {
-                    "id" => tier_id_raw,
-                }
-            }
-        };
 
         let cache_obj = json_obj! {
             "fetchedAt" => now,
@@ -1039,6 +1391,7 @@ impl AntigravityProvider {
             user,
             source: "t3_oauth".to_string(),
             fetched_at: None,
+            status_detail: None,
         })
     }
 
@@ -1151,11 +1504,135 @@ impl AntigravityProvider {
         live
     }
 
+    fn resolve_cli_account_email(&self, single_ide_email: Option<&str>) -> Option<String> {
+        let tok_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        if let Some(parsed) = read_json_safe(&tok_path) {
+            if let Some(email) = parsed
+                .get_str("id_token_email")
+                .or_else(|| parsed.get_str("email"))
+                .map(str::trim)
+                .filter(|s| s.contains('@'))
+            {
+                return Some(email.to_ascii_lowercase());
+            }
+        }
+        if let Some(ide_email) = single_ide_email {
+            if self
+                .home_dir
+                .join(".gemini")
+                .join("antigravity-unified-session")
+                .exists()
+            {
+                return Some(ide_email.to_ascii_lowercase());
+            }
+        }
+        if !self.home_dir.join(".gemini").join("antigravity-cli").is_dir() {
+            return None;
+        }
+        let status = Self::run_agy_command(&self.home_dir, &["login", "--status"], 3000)?;
+        parse_cli_login_email(&status)
+    }
+
+    fn fetch_agy_cli_account(
+        &self,
+        email: &str,
+        previous_plan: Option<&str>,
+        force: bool,
+        now: i64,
+    ) -> Option<FetchHit> {
+        let cache_file = self
+            .cache_dir
+            .join(format!("ag_cli_{}.json", short_hash(email, 10)));
+        if !force {
+            if let Some(cached) = read_json_safe(&cache_file) {
+                if let (Some(fetched_at), Some(summary)) =
+                    (cached.get_i64("fetchedAt"), cached.get("summary"))
+                {
+                    if fetched_at > 0 && (now - fetched_at) < T3_OAUTH_CACHE_MS {
+                        return Some(FetchHit {
+                            summary: summary.clone(),
+                            user: cached.get("user").cloned().unwrap_or_else(Json::object),
+                            source: "agy_cli".to_string(),
+                            fetched_at: Some(fetched_at),
+                            status_detail: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let before = Self::run_agy_command(&self.home_dir, &["login", "--status"], 4000);
+        let live_summary = before
+            .as_deref()
+            .filter(|s| matches_cli_login(s, email))
+            .and_then(|_| Self::run_agy_command(&self.home_dir, &["usage", "--json"], 6000))
+            .and_then(|raw| Json::parse(&raw).ok())
+            .and_then(|parsed| convert_agy_cli_usage_to_summary(&parsed))
+            .filter(|_| {
+                Self::run_agy_command(&self.home_dir, &["login", "--status"], 4000)
+                    .as_deref()
+                    .map_or(false, |after| matches_cli_login(after, email))
+            });
+
+        let Some(summary) = live_summary else {
+            if let Some(stale) = read_json_safe(&cache_file) {
+                if let Some(summary) = stale.get("summary") {
+                    return Some(FetchHit {
+                        summary: summary.clone(),
+                        user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                        source: "agy_cli_cache".to_string(),
+                        fetched_at: stale.get_i64("fetchedAt"),
+                        status_detail: Some("Cached · refresh to sync CLI quota".to_string()),
+                    });
+                }
+            }
+            return None;
+        };
+
+        let mut user_status = json_obj! { "email" => email };
+        if let Some(plan) = previous_plan.map(str::trim).filter(|s| !s.is_empty()) {
+            user_status.set(
+                "planStatus",
+                json_obj! { "planInfo" => json_obj! { "planName" => plan } },
+            );
+        }
+        let user = json_obj! { "userStatus" => user_status };
+        let cache_obj = json_obj! {
+            "fetchedAt" => now,
+            "summary" => summary.clone(),
+            "user" => user.clone(),
+        };
+        write_json_safe(&cache_file, &cache_obj);
+
+        Some(FetchHit {
+            summary,
+            user,
+            source: "agy_cli".to_string(),
+            fetched_at: Some(now),
+            status_detail: None,
+        })
+    }
+
     fn rpc_call(
         port: u16,
         token: &str,
         rpc_path: &str,
         use_https: bool,
+    ) -> crate::platform::http::HttpResponse {
+        Self::rpc_call_with_body(port, token, rpc_path, use_https, &default_rpc_body(), 1800)
+    }
+
+    fn rpc_call_with_body(
+        port: u16,
+        token: &str,
+        rpc_path: &str,
+        use_https: bool,
+        body: &Json,
+        timeout_ms: u32,
     ) -> crate::platform::http::HttpResponse {
         let scheme = if use_https { "https" } else { "http" };
         let url = format!("{}://127.0.0.1:{}{}", scheme, port, rpc_path);
@@ -1163,11 +1640,34 @@ impl AntigravityProvider {
             ("Content-Type", "application/json"),
             ("x-codeium-csrf-token", token),
         ];
-        let body = default_rpc_body();
-        json_request("POST", &url, &headers, Some(&body), 1800, false)
+        json_request("POST", &url, &headers, Some(body), timeout_ms, false)
     }
 
-    fn query_hub(hub: &DaemonHub) -> Option<FetchHit> {
+    fn rpc_call_summary(
+        port: u16,
+        token: &str,
+        use_https: bool,
+        force_refresh: bool,
+    ) -> crate::platform::http::HttpResponse {
+        if force_refresh {
+            let mut body = default_rpc_body();
+            body.set("forceRefresh", Json::Bool(true));
+            let res = Self::rpc_call_with_body(
+                port,
+                token,
+                RPC_SUMMARY_PATH,
+                use_https,
+                &body,
+                3500,
+            );
+            if res.ok {
+                return res;
+            }
+        }
+        Self::rpc_call(port, token, RPC_SUMMARY_PATH, use_https)
+    }
+
+    fn query_hub(hub: &DaemonHub, force_refresh: bool) -> Option<FetchHit> {
         let mut attempts: Vec<(u16, bool)> = Vec::new();
         if let Some(p) = hub.http_port {
             attempts.push((p, false));
@@ -1178,7 +1678,9 @@ impl AntigravityProvider {
 
         for (port, is_https) in attempts {
             let (sum_res, user_res) = thread::scope(|s| {
-                let t1 = s.spawn(|| Self::rpc_call(port, &hub.csrf_token, RPC_SUMMARY_PATH, is_https));
+                let t1 = s.spawn(|| {
+                    Self::rpc_call_summary(port, &hub.csrf_token, is_https, force_refresh)
+                });
                 let t2 = s.spawn(|| {
                     Self::rpc_call(port, &hub.csrf_token, RPC_USER_STATUS_PATH, is_https)
                 });
@@ -1195,6 +1697,7 @@ impl AntigravityProvider {
                             user,
                             source: "local_rpc".to_string(),
                             fetched_at: None,
+                            status_detail: None,
                         });
                     }
                 }
@@ -1393,6 +1896,7 @@ impl AntigravityProvider {
                                                 user,
                                                 source: "headless_rpc".to_string(),
                                                 fetched_at: None,
+                                                status_detail: None,
                                             });
                                             return;
                                         }
@@ -1501,10 +2005,7 @@ impl AntigravityProvider {
 
             let weekly_exhausted = raw_buckets
                 .iter()
-                .find(|b| {
-                    contains_ascii_ci(b.get_str("bucketId").unwrap_or(""), "weekly")
-                        || contains_ascii_ci(b.get_str("displayName").unwrap_or(""), "weekly")
-                })
+                .find(|b| is_weekly_bucket(b))
                 .and_then(|b| b.get_f64("remainingFraction"))
                 .map_or(false, |f| f <= 0.0);
 
@@ -1519,10 +2020,8 @@ impl AntigravityProvider {
                     let used_pct = remaining_pct.and_then(|r| clamp_pct(100.0 - r));
                     let reset_at = b.get("resetTime").and_then(to_iso_string_json);
 
-                    let is_5h =
-                        contains_ascii_ci(b_id_raw, "5h") || contains_five_hour(b_display);
-                    let is_weekly = contains_ascii_ci(b_id_raw, "weekly")
-                        || contains_ascii_ci(b_display, "weekly");
+                    let is_5h = is_5h_bucket(b);
+                    let is_weekly = is_weekly_bucket(b);
                     let window_seconds: Option<i64> = if is_5h {
                         Some(5 * 3600)
                     } else if is_weekly {
@@ -1603,27 +2102,42 @@ impl AntigravityProvider {
             });
         }
 
-        if sections.is_empty() {
-            return None;
-        }
-
-        let plan_info_name = plan_info.and_then(|p| non_empty_str(p.get_str("planName")));
-        let plan_name = plan_info_name
-            .unwrap_or(if source == "headless_rpc" {
-                "Headless"
-            } else {
-                "IDE"
-            });
         let tier_id = user_status_obj
             .get("userTier")
             .and_then(|t| t.get_str("id"))
             .unwrap_or("")
             .to_ascii_lowercase();
-        let paid_plan = plan_info_name.map_or(false, |n| !contains_word_free(n))
-            || tier_id.contains("pro")
-            || tier_id.contains("ultra")
-            || tier_id.contains("team")
-            || tier_id.contains("enterprise");
+        let plan_info_name = plan_info.and_then(|p| non_empty_str(p.get_str("planName")));
+        let plan_mentions_paid = plan_info_name.map_or(false, |n| {
+            contains_ascii_ci(n, "pro")
+                || contains_ascii_ci(n, "ultra")
+                || contains_ascii_ci(n, "team")
+                || contains_ascii_ci(n, "enterprise")
+                || contains_ascii_ci(n, "standard")
+        });
+        let tier_is_free = tier_id.contains("free") && !plan_mentions_paid;
+        let plan_name = if tier_is_free || plan_info_name.map_or(false, contains_word_free) {
+            "Free"
+        } else {
+            plan_info_name.unwrap_or(if source == "headless_rpc" {
+                "Headless"
+            } else if source == "agy_cli" || source == "agy_cli_cache" {
+                "CLI"
+            } else {
+                "IDE"
+            })
+        };
+        let paid_plan = !tier_is_free
+            && (plan_info_name.map_or(false, |n| !contains_word_free(n))
+                || tier_id.contains("pro")
+                || tier_id.contains("ultra")
+                || tier_id.contains("team")
+                || tier_id.contains("enterprise"));
+        let status_detail = meta.get_str("statusDetail").unwrap_or("");
+
+        if sections.is_empty() && !(plan_name == "Free" && !status_detail.is_empty()) {
+            return None;
+        }
 
         let account_email = non_empty_str(user_status_obj.get_str("email"))
             .or_else(|| non_empty_str(meta.get_str("email")));
@@ -1637,7 +2151,11 @@ impl AntigravityProvider {
             .map(|s| s.to_string())
             .unwrap_or_else(|| format_account_handle(account_email, account_name, "Google"));
 
-        let subscription = extract_subscription_from_user_status(user_status_obj, now);
+        let subscription = if plan_name == "Free" {
+            Json::Null
+        } else {
+            extract_subscription_from_user_status(user_status_obj, now)
+        };
         let billing_url = if let Some(email) = account_email {
             format!(
                 "https://accounts.google.com/AccountChooser?Email={}&continue={}",
@@ -1658,7 +2176,6 @@ impl AntigravityProvider {
         );
         let is_active_account = meta.get_bool("isActiveAccount").unwrap_or(true);
         let status = non_empty_str(meta.get_str("status")).unwrap_or("live");
-        let status_detail = meta.get_str("statusDetail").unwrap_or("");
         let fetched_at = meta.get_i64("fetchedAt").filter(|&t| t > 0).unwrap_or(now);
 
         Some(json_obj! {
@@ -1701,8 +2218,12 @@ impl AntigravityProvider {
         let key = raw_email
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "default".to_string());
-        if live_cards_by_key.contains_key(&key) {
-            return;
+        let is_cached_source = hit.source == "t3_oauth_cache" || hit.source == "agy_cli_cache";
+        if let Some(existing) = live_cards_by_key.get(&key) {
+            let existing_is_cached = existing.get_str("status") == Some("cached");
+            if !existing_is_cached || is_cached_source {
+                return;
+            }
         }
         let in_t3 = key != "default" && t3_emails.contains(&key);
         let reg_entry = reg.get("antigravity", &key);
@@ -1714,16 +2235,23 @@ impl AntigravityProvider {
             "IDE + T3"
         } else if hit.source == "headless_rpc" {
             "Headless"
+        } else if hit.source == "agy_cli" || hit.source == "agy_cli_cache" {
+            "CLI"
         } else {
             "IDE"
         });
 
-        let meta = json_obj! {
+        let mut meta = json_obj! {
             "accountKey" => key.clone(),
             "alias" => alias,
             "sourceLabel" => source_label,
-            "isActiveAccount" => hit.source != "t3_oauth" && hit.source != "t3_oauth_cache",
+            "isActiveAccount" => hit.source != "t3_oauth" && hit.source != "t3_oauth_cache" && hit.source != "agy_cli_cache",
+            "status" => if is_cached_source { "cached" } else { "live" },
+            "statusDetail" => hit.status_detail.unwrap_or_default(),
         };
+        if let Some(ts) = hit.fetched_at {
+            meta.set("fetchedAt", Json::from(ts));
+        }
 
         let Some(mut card) = Self::normalize(&hit.summary, &hit.user, &hit.source, &meta, now)
         else {
@@ -1740,7 +2268,9 @@ impl AntigravityProvider {
             now,
         );
 
-        live_order.push(key.clone());
+        if !live_order.iter().any(|k| k == &key) {
+            live_order.push(key.clone());
+        }
         live_cards_by_key.insert(key, card);
     }
 
@@ -1748,7 +2278,7 @@ impl AntigravityProvider {
         &self,
         registry: &mut AccountRegistry,
         opts: &AntigravityFetchOpts,
-    ) -> (Vec<Json>, HashMap<String, String>) {
+    ) -> (Vec<Json>, HashMap<String, String>, Option<String>) {
         let now = now_ms();
         let force = opts.force || opts.refresh_antigravity;
         let t3_accounts = self.discover_t3_antigravity_tokens();
@@ -1771,14 +2301,17 @@ impl AntigravityProvider {
         let mut live_order: Vec<String> = Vec::new();
         let mut live_cards_by_key: HashMap<String, Json> = HashMap::new();
 
-        // 1. Fast path: probe ALL live PID-verified IDE daemon hubs in parallel (up to 8)
+        // 1. Fast path: probe ALL live PID-verified IDE daemon hubs in parallel (up to 8).
+        // Pass forceRefresh=true to RetrieveUserQuotaSummary (with automatic fallback) so
+        // quota consumed by Antigravity CLI is reflected immediately rather than staying stale
+        // in the IDE language server's cache.
         let live_hubs = self.find_live_daemon_hubs();
         if !live_hubs.is_empty() {
             let hubs_slice = &live_hubs[..live_hubs.len().min(8)];
             let results: Vec<Option<FetchHit>> = thread::scope(|s| {
                 let handles: Vec<_> = hubs_slice
                     .iter()
-                    .map(|h| s.spawn(move || Self::query_hub(h)))
+                    .map(|h| s.spawn(move || Self::query_hub(h, true)))
                     .collect();
                 handles
                     .into_iter()
@@ -1797,6 +2330,13 @@ impl AntigravityProvider {
                 );
             }
         }
+
+        let single_ide_email = if live_order.len() == 1 && live_order[0].contains('@') {
+            Some(live_order[0].as_str())
+        } else {
+            None
+        };
+        let cli_email = self.resolve_cli_account_email(single_ide_email);
 
         // 2. Fetch ALL additional T3 Code Antigravity accounts directly via Google Cloud Code OAuth API
         let missing_t3: Vec<&T3Account> = t3_accounts
@@ -1837,12 +2377,55 @@ impl AntigravityProvider {
             }
         }
 
-        // 3. Fallback: running process inspection if no daemon hubs or T3 accounts responded
+        // 2b. Standalone Antigravity CLI account: fetch live quota when not already live via IDE hub
+        if let Some(ref email) = cli_email {
+            let dismissed = registry
+                .get("antigravity", email)
+                .and_then(|e| e.get_bool("dismissed"))
+                .unwrap_or(false);
+            let needs_cli_fetch = !dismissed
+                && live_cards_by_key
+                    .get(email)
+                    .map(|c| c.get_str("status") == Some("cached"))
+                    .unwrap_or(true);
+            if needs_cli_fetch {
+                let prev_plan = registry.get("antigravity", email).and_then(|e| {
+                    e.get("lastSnapshot")
+                        .and_then(|s| s.get_str("plan"))
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !p.eq_ignore_ascii_case("IDE")
+                                && !p.eq_ignore_ascii_case("Headless")
+                        })
+                        .map(str::to_string)
+                });
+                if let Some(hit) =
+                    self.fetch_agy_cli_account(email, prev_plan.as_deref(), force, now)
+                {
+                    let label = if t3_emails.contains(email) {
+                        Some("CLI + T3")
+                    } else {
+                        Some("CLI")
+                    };
+                    Self::record_hit(
+                        hit,
+                        label,
+                        &t3_emails,
+                        &mut live_order,
+                        &mut live_cards_by_key,
+                        registry,
+                        now,
+                    );
+                }
+            }
+        }
+
+        // 3. Fallback: running process inspection if no daemon hubs or T3/CLI accounts responded
         if live_cards_by_key.is_empty() {
             let procs = self.find_running_process_fallback();
             for p in procs {
                 if p.http_port.is_some() {
-                    if let Some(hit) = Self::query_hub(&p) {
+                    if let Some(hit) = Self::query_hub(&p, true) {
                         Self::record_hit(
                             hit,
                             None,
@@ -1890,14 +2473,17 @@ impl AntigravityProvider {
             let card_id = make_account_card_id("antigravity", key, idx == 0);
             final_card.set("id", Json::from(card_id));
 
-            let patch = json_obj! {
-                "accountId" => final_card.get("accountId").cloned().unwrap_or(Json::Null),
-                "email" => final_card.get("accountEmail").cloned().unwrap_or(Json::Null),
-                "sourceLabel" => final_card.get("accountSource").cloned().unwrap_or(Json::Null),
-                "isActiveNow" => true,
-                "lastSnapshot" => final_card.clone(),
-            };
-            registry.upsert("antigravity", key, patch, now);
+            let is_live = final_card.get_str("status") == Some("live");
+            if is_live {
+                let patch = json_obj! {
+                    "accountId" => final_card.get("accountId").cloned().unwrap_or(Json::Null),
+                    "email" => final_card.get("accountEmail").cloned().unwrap_or(Json::Null),
+                    "sourceLabel" => final_card.get("accountSource").cloned().unwrap_or(Json::Null),
+                    "isActiveNow" => true,
+                    "lastSnapshot" => final_card.clone(),
+                };
+                registry.upsert("antigravity", key, patch, now);
+            }
             cards.push(final_card);
             idx += 1;
         }
@@ -1919,7 +2505,8 @@ impl AntigravityProvider {
                 .and_then(|s| s.as_array())
                 .map(|a| !a.is_empty())
                 .unwrap_or(false);
-            if !has_sections {
+            let is_free_card = snap.get_str("plan") == Some("Free");
+            if !has_sections && !is_free_card {
                 continue;
             }
 
@@ -1946,7 +2533,7 @@ impl AntigravityProvider {
             cards.push(card);
         }
 
-        (cards, t3_profiles_map)
+        (cards, t3_profiles_map, cli_email)
     }
 }
 
@@ -2304,6 +2891,315 @@ mod tests {
         assert_eq!(
             parse_random_port_line("server listening on random port at 51235 for HTTPS"),
             (None, Some(51235))
+        );
+    }
+
+    #[test]
+    fn classifies_load_code_assist_tiers_without_defaulting_to_pro() {
+        // Ineligible / unverified personal account (no paidTier, no currentTier, no project)
+        let ineligible_load = json_obj! {
+            "allowedTiers" => vec![json_obj! {
+                "id" => "standard-tier",
+                "name" => "Antigravity",
+                "isDefault" => true,
+            }],
+            "ineligibleTiers" => vec![json_obj! {
+                "reasonCode" => "VALIDATION_REQUIRED",
+                "tierId" => "free-tier",
+                "tierName" => "Antigravity",
+                "validationErrorMessage" => "Verify your account to continue.",
+            }],
+            "isWorkspaceUser" => false,
+        };
+        let t_inel = classify_load_code_assist_tier(&ineligible_load);
+        assert_eq!(t_inel.plan_name, "Free");
+        assert_eq!(t_inel.tier_id, "free-tier");
+        assert!(!t_inel.is_paid);
+        assert!(!t_inel.eligible);
+        assert_eq!(
+            t_inel.status_detail.as_deref(),
+            Some("Free plan · Verify your account to continue")
+        );
+
+        // Empty loadCodeAssist payload must never default to Pro
+        let empty_load = json_obj! { "isWorkspaceUser" => false };
+        let t_empty = classify_load_code_assist_tier(&empty_load);
+        assert_eq!(t_empty.plan_name, "Free");
+        assert!(!t_empty.is_paid);
+        assert!(!t_empty.eligible);
+
+        // Eligible Free account
+        let free_load = json_obj! {
+            "currentTier" => json_obj! { "id" => "free-tier", "name" => "Antigravity" },
+            "cloudaicompanionProject" => "aicode-consumers",
+        };
+        let t_free = classify_load_code_assist_tier(&free_load);
+        assert_eq!(t_free.plan_name, "Free");
+        assert_eq!(t_free.tier_id, "free-tier");
+        assert!(!t_free.is_paid);
+        assert!(t_free.eligible);
+        assert!(t_free.status_detail.is_none());
+
+        // Pro account (has both currentTier=free-tier and paidTier=g1-pro-tier)
+        let pro_load = json_obj! {
+            "currentTier" => json_obj! { "id" => "free-tier", "name" => "Antigravity" },
+            "paidTier" => json_obj! { "id" => "g1-pro-tier", "name" => "Google AI Pro" },
+            "cloudaicompanionProject" => "aicode-consumers",
+        };
+        let t_pro = classify_load_code_assist_tier(&pro_load);
+        assert_eq!(t_pro.plan_name, "Pro");
+        assert_eq!(t_pro.tier_id, "g1-pro-tier");
+        assert!(t_pro.is_paid);
+        assert!(t_pro.eligible);
+
+        // Ultra account
+        let ultra_load = json_obj! {
+            "paidTier" => json_obj! { "id" => "g1-ultra-tier", "name" => "Google AI Ultra" },
+            "cloudaicompanionProject" => "aicode-consumers",
+        };
+        let t_ultra = classify_load_code_assist_tier(&ultra_load);
+        assert_eq!(t_ultra.plan_name, "Ultra");
+        assert!(t_ultra.is_paid);
+        assert!(t_ultra.eligible);
+    }
+
+    #[test]
+    fn free_weekly_reset_is_not_mislabeled_as_5h_and_disabled_3p_omitted() {
+        let now = parse_date_ms("2026-12-14T18:50:00Z").unwrap();
+        let models_json = json_obj! {
+            "models" => json_obj! {
+                "gemini-3-flash" => json_obj! {
+                    "quotaInfo" => json_obj! {
+                        "remainingFraction" => 1.0,
+                        "resetTime" => "2026-12-21T18:50:25Z",
+                    }
+                },
+                "claude-opus-5-5-disabled" => json_obj! {
+                    "quotaInfo" => Json::Null,
+                },
+                "claude-sonnet-5-5-disabled" => json_obj! {
+                    "quotaInfo" => Json::Null,
+                },
+            }
+        };
+        let summary_json = json_obj! {
+            "groups" => vec![
+                json_obj! {
+                    "displayName" => "Gemini Models",
+                    "buckets" => vec![json_obj! {
+                        "bucketId" => "gemini-weekly",
+                        "displayName" => "Weekly Limit Remaining",
+                        "window" => "weekly",
+                        "resetTime" => "2026-12-21T18:50:24Z",
+                        "remainingFraction" => 1.0,
+                    }],
+                },
+                json_obj! {
+                    "displayName" => "Claude and GPT models",
+                    "buckets" => vec![
+                        json_obj! {
+                            "bucketId" => "3p-weekly",
+                            "displayName" => "Weekly Limit Remaining",
+                            "remainingFraction" => 1.0,
+                        },
+                        json_obj! {
+                            "bucketId" => "3p-5h",
+                            "displayName" => "Five Hour Limit Remaining",
+                            "remainingFraction" => 1.0,
+                        },
+                    ],
+                },
+            ]
+        };
+
+        let groups =
+            assemble_t3_oauth_groups(Some(&models_json), Some(&summary_json), None, now);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].get_str("displayName"), Some("Gemini Models"));
+        let bks = groups[0].get("buckets").unwrap().as_array().unwrap();
+        assert_eq!(bks.len(), 1);
+        assert_eq!(bks[0].get_str("bucketId"), Some("gemini-weekly"));
+    }
+
+    #[test]
+    fn normalize_renders_free_ineligible_card_without_quota_or_paid_flag() {
+        let now = parse_date_ms("2026-12-14T18:50:00Z").unwrap();
+        let summary = json_obj! { "groups" => Json::array() };
+        let user = json_obj! {
+            "userStatus" => json_obj! {
+                "email" => "freeuser@gmail.com",
+                "planStatus" => json_obj! {
+                    "planInfo" => json_obj! { "planName" => "Free" }
+                },
+                "userTier" => json_obj! { "id" => "free-tier" }
+            }
+        };
+        let meta = json_obj! {
+            "accountKey" => "freeuser@gmail.com",
+            "sourceLabel" => "T3 Code",
+            "statusDetail" => "Free plan · Verify your account to continue",
+        };
+        let card = AntigravityProvider::normalize(&summary, &user, "t3_oauth", &meta, now)
+            .expect("free ineligible card");
+        assert_eq!(card.get_str("plan"), Some("Free"));
+        assert_eq!(card.get_bool("paidPlan"), Some(false));
+        assert_eq!(
+            card.get_str("statusDetail"),
+            Some("Free plan · Verify your account to continue")
+        );
+        assert!(card.get("sections").unwrap().as_array().unwrap().is_empty());
+        assert!(card.get("subscription").unwrap().is_null());
+
+        // Generic "Antigravity" planName with free-tier userTier id must still normalize as Free
+        let summary_with_bucket = json_obj! {
+            "groups" => vec![json_obj! {
+                "displayName" => "Gemini Models",
+                "buckets" => vec![json_obj! {
+                    "bucketId" => "gemini-weekly",
+                    "displayName" => "Weekly Limit Remaining",
+                    "remainingFraction" => 0.8,
+                }],
+            }]
+        };
+        let user_generic = json_obj! {
+            "userStatus" => json_obj! {
+                "email" => "freeuser@gmail.com",
+                "planStatus" => json_obj! {
+                    "planInfo" => json_obj! { "planName" => "Antigravity" }
+                },
+                "userTier" => json_obj! { "id" => "free-tier" }
+            }
+        };
+        let card2 = AntigravityProvider::normalize(
+            &summary_with_bucket,
+            &user_generic,
+            "local_rpc",
+            &Json::object(),
+            now,
+        )
+        .expect("free tier card");
+        assert_eq!(card2.get_str("plan"), Some("Free"));
+        assert_eq!(card2.get_bool("paidPlan"), Some(false));
+    }
+
+    #[test]
+    fn gemini_4_model_groups_and_agy_cli_usage_parse_5h_and_weekly_accurately() {
+        let now = parse_date_ms("2026-12-16T01:00:00Z").unwrap();
+        // fetchAvailableModels returning placeholder IDs with Gemini 4 display names
+        let models_json = json_obj! {
+            "models" => json_obj! {
+                "MODEL_PLACEHOLDER_M532" => json_obj! {
+                    "displayName" => "Gemini 4 Neon (High)",
+                    "quotaInfo" => json_obj! {
+                        "remainingFraction" => 0.44876,
+                        "resetTime" => "2026-12-16T03:08:25Z",
+                    }
+                },
+                "MODEL_PLACEHOLDER_M427" => json_obj! {
+                    "displayName" => "Gemini 4 Carbon (High)",
+                    "quotaInfo" => json_obj! {
+                        "remainingFraction" => 0.44876,
+                        "resetTime" => "2026-12-16T03:08:25Z",
+                    }
+                },
+                "MODEL_PLACEHOLDER_M525" => json_obj! {
+                    "displayName" => "Gemini 4 Hydrogen (High)",
+                    "quotaInfo" => json_obj! {
+                        "remainingFraction" => 0.44876,
+                        "resetTime" => "2026-12-16T03:08:25Z",
+                    }
+                },
+                "MODEL_PLACEHOLDER_M400" => json_obj! {
+                    "displayName" => "Claude Opus 5.5 (Low)",
+                    "quotaInfo" => json_obj! {
+                        "remainingFraction" => 1.0,
+                        "resetTime" => "2026-12-16T06:01:15Z",
+                    }
+                },
+            }
+        };
+        let summary_json = json_obj! {
+            "groups" => vec![
+                json_obj! {
+                    "displayName" => "Gemini Models",
+                    "buckets" => vec![
+                        json_obj! {
+                            "bucketId" => "gemini-weekly",
+                            "displayName" => "Weekly Limit Remaining",
+                            "window" => "weekly",
+                            "remainingFraction" => 0.4551,
+                            "resetTime" => "2026-12-20T08:12:26Z",
+                        },
+                        json_obj! {
+                            "bucketId" => "gemini-5h",
+                            "displayName" => "Five Hour Limit Remaining",
+                            "window" => "5h",
+                            "remainingFraction" => 0.44876,
+                            "resetTime" => "2026-12-16T03:08:25Z",
+                        },
+                    ],
+                },
+            ]
+        };
+
+        let groups =
+            assemble_t3_oauth_groups(Some(&models_json), Some(&summary_json), None, now);
+        assert_eq!(groups.len(), 1);
+        let bks = groups[0].get("buckets").unwrap().as_array().unwrap();
+        assert_eq!(bks.len(), 2);
+        assert!(bks.iter().any(|b| b.get_str("bucketId") == Some("gemini-5h")));
+        assert!(bks.iter().any(|b| b.get_str("bucketId") == Some("gemini-weekly")));
+
+        // agy usage --json conversion
+        let cli_usage = json_obj! {
+            "status" => "SUCCESS",
+            "command" => json_obj! {
+                "name" => "usage",
+                "data" => json_obj! {
+                    "groups" => vec![
+                        json_obj! {
+                            "name" => "Gemini Models",
+                            "buckets" => vec![
+                                json_obj! {
+                                    "id" => "gemini-weekly",
+                                    "name" => "Weekly Limit Remaining",
+                                    "window" => "weekly",
+                                    "remaining_fraction" => 0.4333,
+                                    "reset_time" => "2026-12-20T08:12:26Z",
+                                },
+                                json_obj! {
+                                    "id" => "gemini-5h",
+                                    "name" => "Five Hour Limit Remaining",
+                                    "window" => "5h",
+                                    "remaining_fraction" => 0.3715,
+                                    "reset_time" => "2026-12-16T03:08:25Z",
+                                },
+                            ],
+                        }
+                    ]
+                }
+            }
+        };
+        let converted = convert_agy_cli_usage_to_summary(&cli_usage).expect("cli summary");
+        let card = AntigravityProvider::normalize(
+            &converted,
+            &json_obj! { "userStatus" => json_obj! { "email" => "user@example.com" } },
+            "agy_cli",
+            &json_obj! { "accountKey" => "user@example.com", "sourceLabel" => "CLI" },
+            now,
+        )
+        .expect("normalized cli card");
+        assert_eq!(card.get_str("plan"), Some("CLI"));
+        assert_eq!(card.get_str("status"), Some("live"));
+        let secs = card.get("sections").unwrap().as_array().unwrap();
+        let cbks = secs[0].get("buckets").unwrap().as_array().unwrap();
+        assert_eq!(cbks[0].get_str("id"), Some("gemini-5h"));
+        assert_eq!(cbks[0].get_f64("remainingPct"), Some(37.2));
+        assert_eq!(cbks[1].get_str("id"), Some("gemini-weekly"));
+        assert_eq!(cbks[1].get_f64("remainingPct"), Some(43.3));
+        assert_eq!(
+            parse_cli_login_email("Signed in as User@Example.com (Google OAuth)."),
+            Some("user@example.com".to_string())
         );
     }
 }

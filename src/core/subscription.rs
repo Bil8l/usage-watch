@@ -586,11 +586,22 @@ pub fn annotate_provider_subscriptions(providers: &mut [Json], cfg: &Json, now: 
             .filter(|v| v.is_object());
         let manual_cfg = acct_manual.or(provider_manual);
 
+        let is_free = prov
+            .get_str("plan")
+            .map(|p| p.eq_ignore_ascii_case("free"))
+            .unwrap_or(false);
         let api_sub = prov
             .get("subscription")
             .filter(|v| v.is_object())
             .cloned();
-        let resolved = resolve_provider_subscription(&base_id, api_sub.as_ref(), manual_cfg, now);
+        let resolved = if is_free {
+            api_sub
+                .as_ref()
+                .filter(|a| a.get_str("status") == Some("past_due"))
+                .and_then(|a| finalize_subscription(a, Some(&base_id), now))
+        } else {
+            resolve_provider_subscription(&base_id, api_sub.as_ref(), manual_cfg, now)
+        };
         prov.set("subscription", Json::from(resolved));
     }
 }
@@ -831,5 +842,17 @@ mod tests {
         assert_eq!(cards[0].get("subscription").unwrap().get_str("label"), Some("Renews Dec 20"));
         assert_eq!(cards[1].get("subscription").unwrap().get_str("label"), Some("Ends Dec 28"));
         assert!(cards[2].get("subscription").unwrap().is_null());
+
+        // Free accounts must not display stale manual renewal badges (only API past_due)
+        let free_cfg = json_obj! {
+            "accountSubscriptions" => json_obj! {
+                "antigravity:free@example.com" => json_obj! { "purchaseDate" => "2026-12-09", "cycle" => "monthly", "autoRenew" => true }
+            }
+        };
+        let mut free_cards = vec![
+            json_obj! { "id" => "antigravity:1111", "providerType" => "antigravity", "accountKey" => "free@example.com", "plan" => "Free", "subscription" => Json::Null },
+        ];
+        annotate_provider_subscriptions(&mut free_cards, &free_cfg, now);
+        assert!(free_cards[0].get("subscription").unwrap().is_null());
     }
 }

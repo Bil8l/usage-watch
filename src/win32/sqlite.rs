@@ -334,6 +334,29 @@ impl SqliteDb {
         Ok(rows)
     }
 
+    #[cfg(test)]
+    pub fn exec_test_sql(path: &Path, stmts: &[&str]) {
+        let api = sqlite_api().expect("winsqlite3.dll available");
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        unsafe {
+            let mut db: *mut c_void = std::ptr::null_mut();
+            let rc = (api.open_v2)(c_path.as_ptr(), &mut db, 6, std::ptr::null());
+            assert_eq!(rc, SQLITE_OK);
+            for sql in stmts {
+                let cs = CString::new(*sql).unwrap();
+                let mut stmt: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    (api.prepare_v2)(db, cs.as_ptr(), -1, &mut stmt, std::ptr::null_mut()),
+                    SQLITE_OK
+                );
+                let step_rc = (api.step)(stmt);
+                assert!(step_rc == SQLITE_DONE || step_rc == SQLITE_ROW);
+                (api.finalize)(stmt);
+            }
+            (api.close_v2)(db);
+        }
+    }
+
     pub fn row_get<'a>(row: &'a [(String, SqlValue)], col: &str) -> Option<&'a SqlValue> {
         row.iter().find(|(k, _)| k == col).map(|(_, v)| v)
     }
