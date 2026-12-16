@@ -720,21 +720,18 @@ impl ClaudeProvider {
             return Vec::new();
         }
 
-        let (mut email, mut uuid, mut name) = self
-            .read_local_oauth_account()
-            .unwrap_or((None, None, None));
-
-        if email.is_none() && uuid.is_none() {
-            if let Some(prof) = read_json_safe(&self.profile_cache_path).and_then(|c| c.get("data").cloned()) {
-                if let Some(acct) = prof.get("account") {
-                    email = non_empty_str(acct.get_str("email")).map(String::from);
-                    uuid = non_empty_str(acct.get_str("uuid")).map(String::from);
-                    if name.is_none() {
-                        name = non_empty_str(acct.get_str("display_name"))
-                            .or_else(|| non_empty_str(acct.get_str("full_name")))
-                            .map(String::from);
-                    }
-                }
+        let local = if self.explicit_token.is_none() && auth.plan != "Desktop" {
+            self.read_local_oauth_account()
+        } else {
+            None
+        };
+        let (mut email, mut uuid, mut name) = local.unwrap_or_default();
+        let scoped = self.for_session(&auth.token);
+        if let Some(prof) = read_json_safe(&scoped.profile_cache_path) {
+            if let Some(acct) = prof.get("data").and_then(|v| v.get("account")) {
+                email = non_empty_str(acct.get_str("email")).map(String::from);
+                uuid = non_empty_str(acct.get_str("uuid")).map(String::from);
+                name = non_empty_str(acct.get_str("display_name")).map(String::from);
             }
         }
 
@@ -742,7 +739,7 @@ impl ClaudeProvider {
             .as_deref()
             .map(|e| e.to_ascii_lowercase())
             .or_else(|| uuid.clone())
-            .unwrap_or_else(|| "default".to_string());
+            .unwrap_or_else(|| crate::utils::short_hash(&auth.token, 32));
         let label = format_account_handle(email.as_deref(), name.as_deref(), "Claude");
         let source_label = if self.explicit_token.is_some() {
             "Config"
@@ -829,7 +826,16 @@ impl ClaudeProvider {
         )
     }
 
-    fn fetch_profile(&self, force: bool, now: i64) -> Option<Json> {
+    fn for_session(&self, token: &str) -> Self {
+        let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), self.explicit_token.clone());
+        let key = crate::utils::short_hash(token, 32);
+        scoped.profile_cache_path = self.cache_dir.join(format!("claude_profile_{key}.json"));
+        scoped.cache_path = self.cache_dir.join(format!("claude_usage_{key}.json"));
+        scoped.backoff_path = self.cache_dir.join(format!("claude_backoff_{key}.json"));
+        scoped
+    }
+
+    fn fetch_profile(&self, force: bool, now: i64, auth: &AuthCredential) -> Option<Json> {
         let cached = read_json_safe(&self.profile_cache_path);
         if !force {
             if let Some(ref c) = cached {
@@ -841,20 +847,7 @@ impl ClaudeProvider {
             }
         }
 
-        let Some(auth) = self.resolve_auth() else {
-            return cached.and_then(|c| c.get("data").cloned());
-        };
-
-        let mut res = self.call_profile_api(&auth.token);
-        if (res.status == 401 || res.status == 403) && self.explicit_token.is_none() {
-            self.try_cli_token_refresh();
-            if let Some(fresh_auth) = self.resolve_auth() {
-                if fresh_auth.token != auth.token {
-                    res = self.call_profile_api(&fresh_auth.token);
-                }
-            }
-        }
-
+        let res = self.call_profile_api(&auth.token);
         if res.ok {
             if let Some(json) = res.json() {
                 let cache_obj = json_obj! {
@@ -1394,6 +1387,22 @@ impl ClaudeProvider {
     }
 
     pub fn fetch(&self, registry: &mut AccountRegistry, force: bool) -> Option<Json> {
+        let auth = self.resolve_auth()?;
+        let scoped = self.for_session(&auth.token);
+        let mut card = scoped.fetch_session(registry, force, &auth)?;
+        if self.resolve_auth()?.token != auth.token {
+            return None;
+        }
+        if matches!(card.get_str("accountKey"), None | Some("default")) {
+            let item = self.discover_local_accounts(now_ms()).pop()?;
+            card.set("accountKey", Json::from(item.account_key));
+            card.set("accountLabel", Json::from(item.label));
+            card.set("accountEmail", Json::from(item.email));
+        }
+        Some(card)
+    }
+
+    fn fetch_session(&self, registry: &mut AccountRegistry, force: bool, auth: &AuthCredential) -> Option<Json> {
         let now = now_ms();
         let cached = read_json_safe(&self.cache_path);
         let cached_age = cached
@@ -1403,7 +1412,7 @@ impl ClaudeProvider {
             .map(|t| now - t)
             .unwrap_or(i64::MAX);
 
-        let profile_early = self.fetch_profile(force, now);
+        let profile_early = self.fetch_profile(force, now, auth);
 
         // If the account is on the Free plan, clear stale Pro usage cache and return a clean Free card
         if is_free_plan_profile(profile_early.as_ref()) {
@@ -1437,8 +1446,11 @@ impl ClaudeProvider {
         }
 
         // 1. Primary path: Claude Code CLI stream-json `get_usage`
-        if self.explicit_token.is_none() && self.find_claude_binary().is_some() {
+        if self.explicit_token.is_none() && auth.plan != "Desktop" && self.find_claude_binary().is_some() {
             if let Some(cli_res) = self.fetch_via_cli_control(9500) {
+                if self.resolve_auth()?.token != auth.token {
+                    return None;
+                }
                 clear_backoff(&self.backoff_path);
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
@@ -1478,25 +1490,12 @@ impl ClaudeProvider {
             );
         }
 
-        let Some(auth) = self.resolve_auth() else {
-            return self.from_cache(
-                registry,
-                Some("cached"),
-                Some("No active Claude session"),
-                None,
-                now,
-                profile_early.as_ref(),
-            );
-        };
-
-        let mut res = self.call_usage_api(&auth.token);
-
+        let res = self.call_usage_api(&auth.token);
         if (res.status == 401 || res.status == 403) && self.explicit_token.is_none() {
             self.try_cli_token_refresh();
-            if let Some(fresh_auth) = self.resolve_auth() {
-                if fresh_auth.token != auth.token {
-                    res = self.call_usage_api(&fresh_auth.token);
-                }
+            // A refreshed credential must resolve its own profile before fetching usage.
+            if self.resolve_auth()?.token != auth.token {
+                return None;
             }
         }
 
@@ -1529,7 +1528,7 @@ impl ClaudeProvider {
                 let meta = json_obj! {
                     "fetchedAt" => now,
                     "status" => "live",
-                    "plan" => auth.plan,
+                    "plan" => auth.plan.clone(),
                     "source" => "oauth_api",
                     "alias" => alias,
                 };
@@ -1561,7 +1560,7 @@ impl ClaudeProvider {
             Some(json_obj! {
                 "id" => "claude",
                 "name" => "Claude",
-                "plan" => auth.plan,
+                "plan" => auth.plan.clone(),
                 "status" => "error",
                 "statusDetail" => err_msg,
                 "fetchedAt" => now,

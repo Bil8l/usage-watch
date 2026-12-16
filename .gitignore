@@ -10,3 +10,4 @@ Thumbs.db
 .claude/
 .impeccable/
 skills-lock.json
+.env

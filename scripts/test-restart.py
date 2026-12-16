@@ -84,6 +84,10 @@ with tempfile.TemporaryDirectory(prefix="uw-restart-", ignore_cleanup_errors=os.
     shutil.copy2(original, exe)
     payload = work / "payload"
     if mac:
+        import plistlib
+        import re
+        version = re.search(r'^version\s*=\s*"([^"]+)"', (work / "Cargo.toml").read_text(), re.M).group(1)
+        (exe.parent.parent / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
         subprocess.run(["codesign", "--force", "--sign", "-", exe], check=True)
         subprocess.run(["ditto", "-c", "-k", "--keepParent", install / "UsageWatch.app", payload], check=True)
     else:

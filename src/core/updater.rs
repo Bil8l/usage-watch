@@ -292,7 +292,7 @@ pub fn select_release_asset_for_platform(
         if runtime_mode == "macos-app" {
             let exact = assets.iter().find(|a| {
                 let n = a.get_str("name").unwrap_or("").to_ascii_lowercase();
-                n == "usagewatch-macos-app.zip" || (n.contains("macos") && n.ends_with(".zip"))
+                n == "usagewatch-macos-app.zip"
             });
             if let Some(a) = exact {
                 return normalize_asset(a, "macos-app-zip");
@@ -839,6 +839,10 @@ impl AppUpdater {
     }
 
     fn can_auto_update_asset(&self, asset: Option<&Json>) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::platform::unix::process::temporary_mac_copy(&self.exec_path) {
+            return false;
+        }
         let has_sha = asset
             .and_then(|a| a.get_str("sha256"))
             .map(|s| !s.is_empty())
@@ -1404,13 +1408,19 @@ fn launch_and_monitor(
 
     // Monitor up to 20s (100 * 200ms) for `started` acknowledgement or premature crash
     for _ in 0..100 {
-        if started_path.exists() {
+        if fs::read_to_string(started_path).is_ok_and(|v| v == result_version) {
             return Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
             return Err("Startup failed".to_string());
         }
         thread::sleep(Duration::from_millis(200));
+    }
+    // A running process alone does not confirm the requested Mac version.
+    if cfg!(target_os = "macos") {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Updated app did not confirm startup".to_string());
     }
     Ok(())
 }
@@ -1551,6 +1561,12 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
         let app_p = extract_dir.join("UsageWatch.app");
         if !app_p.is_dir()
             || app_p.is_symlink()
+            || !app_p.join("Contents/MacOS/UsageWatch").is_file()
+            || !Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", "Print :CFBundleShortVersionString"])
+                .arg(app_p.join("Contents/Info.plist"))
+                .output()
+                .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == version)
             || !Command::new("/usr/sbin/spctl")
                 .args(["--assess", "--type", "execute"])
                 .arg(&app_p)
@@ -1612,7 +1628,6 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
             replace_file_with_retry(&target_path, &backup_app)
                 .map_err(|e| format!("Backup app failed: {}", e))?;
             if let Err(e) = replace_file_with_retry(new_app, &target_path) {
-                let _ = replace_file_with_retry(&backup_app, &target_path);
                 return Err(format!("Swap app failed: {}", e));
             }
             swapped = true;
@@ -1630,15 +1645,21 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
     };
 
     if outcome.is_err() {
-        if swapped {
-            if is_macos_app {
-                let _ = fs::remove_dir_all(&target_path);
-                let _ = replace_file_with_retry(&backup_app, &target_path);
-            } else {
-                let _ = replace_file_with_retry(&backup, &target_path);
+        if is_macos_app && backup_app.exists() {
+            // Preserve the backup if either move fails. Never clean up the
+            // only remaining copy of the user's previous installation.
+            if swapped && replace_file_with_retry(&target_path, &work_dir.join("failed.app")).is_err() {
+                return 1;
             }
+            if replace_file_with_retry(&backup_app, &target_path).is_err() {
+                return 1;
+            }
+        } else if swapped && !is_macos_app {
+            let _ = replace_file_with_retry(&backup, &target_path);
         }
-        let _ = launch_and_monitor(&launch_path, "rollback", &work_dir, &started);
+        if launch_and_monitor(&launch_path, "rollback", &work_dir, &started).is_err() {
+            return 1;
+        }
     }
 
     // 6. Clean up staging files and schedule removal of updater + work_dir
@@ -1783,8 +1804,13 @@ mod tests {
         assert_eq!(mac_app.get_str("name"), Some("UsageWatch-macOS-app.zip"));
         assert_eq!(mac_app.get_str("kind"), Some("macos-app-zip"));
 
+        // A similarly named ZIP must not displace the supported installer.
+        let unrelated_zip = json_obj! {
+            "name" => "UsageWatch-macOS-symbols.zip",
+            "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.6.0/UsageWatch-macOS-symbols.zip",
+        };
         let manual_release = json_obj! {
-            "assets" => vec![json_obj! {
+            "assets" => vec![unrelated_zip, json_obj! {
                 "name" => "UsageWatch-macOS.dmg",
                 "browser_download_url" => "https://github.com/Bil8l/usage-watch/releases/download/v1.5.7/UsageWatch-macOS.dmg",
                 "digest" => format!("sha256:{}", sha),

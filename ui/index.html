@@ -98,8 +98,9 @@
     </div>
 
     <main class="content" id="main-view">
+      <div id="account-prompt" aria-live="polite" hidden></div>
       <div id="mac-install-note" class="update-banner" hidden>
-        You’re running a temporary copy. Quit Usage Watch, drag it to Applications in Finder, then open that copy each time.
+        Move UsageWatch to Applications and open it there.
       </div>
       <div class="state-box" id="loading-state">
         <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -169,24 +170,20 @@
             <div class="settings-sec">
               <div class="settings-sec-head">
                 <span class="settings-sec-label">Providers</span>
-                <div class="settings-head-actions">
-                  <span class="rescan-status" id="rescan-status" role="status" aria-live="polite" hidden></span>
+                <span class="settings-hint" id="provider-hint">Select a dot to edit color</span>
+                <span class="rescan-status" id="rescan-status" role="status" aria-live="polite" hidden></span>
+              </div>
+              <div class="provider-chips-grid" id="provider-toggles">
                   <button type="button" class="btn-discover btn-rescan" id="btn-account-rescan" aria-label="Rescan local accounts">
                     <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#refresh-cw"/></svg>
                     <span>Rescan</span>
                   </button>
-                </div>
               </div>
-              <div class="provider-chips-grid" id="provider-toggles"></div>
               <div id="provider-tint-drawer"></div>
-              <details class="available-accounts" id="available-accounts" hidden>
-                <summary class="available-accounts-summary">
-                  <span class="available-accounts-title">Available accounts</span>
-                  <span class="available-accounts-count tabular" id="available-accounts-count"></span>
-                </summary>
-                <div class="settings-list available-accounts-list" id="available-accounts-list"></div>
-              </details>
-              <details class="restore-list" id="removed-providers" hidden><summary>Removed providers</summary><div></div></details>
+              <section class="available-accounts" id="available-accounts" hidden>
+                <div class="available-heading">Available accounts</div>
+                <div id="available-accounts-list"></div>
+              </section>
             </div>
             <div class="accounts-matrix" id="accounts-matrix">
               <label class="va-row ag-models-row" for="check-ag-models">
@@ -282,13 +279,23 @@
                 <div class="pref-list-row about-updates">
                   <div class="pref-update-left">
                     <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
-                    <button type="button" id="release-notes" aria-controls="release-copy" aria-expanded="false">What’s new</button>
+                    <button type="button" id="release-notes" class="release-notes-link" aria-controls="whats-new-view"><span>What’s new</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
                   </div>
                   <div class="updater-inline-btns" id="updater-settings-row">
                     <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
-                    <button type="button" class="btn-discover" id="btn-check-updates" aria-label="Check for updates">Check</button>
+                    <button type="button" class="btn-discover" id="btn-check-updates" aria-label="Check for updates">Check for updates</button>
                   </div>
-                  <div id="release-copy" hidden></div>
+                  <div class="mac-dmg-guide" id="about-mac-dmg-guide" hidden>
+                    <div class="mac-dmg-actions">
+                      <button type="button" class="btn-xs mac-privacy-btn" id="btn-about-mac-privacy">
+                        <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#shield"/></svg>
+                        <span>Open Privacy &amp; Security</span>
+                        <svg class="glyph mac-ext-glyph" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg>
+                      </button>
+                      <button type="button" class="mac-redownload-btn" id="btn-about-mac-redownload">Download again</button>
+                    </div>
+                  </div>
+                  <button type="button" id="mac-manual-update" class="mac-redownload-btn" hidden>Download installer ↗</button>
                   <label class="auto-check" for="check-updates">Automatically check for updates
                     <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
                   </label>
@@ -334,6 +341,58 @@
               </div>
             </div>
           </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="whats-new-panel" id="whats-new-view" aria-labelledby="whats-new-title" hidden>
+      <div class="whats-new-header" id="whats-new-header">
+        <button type="button" class="whats-new-back" id="btn-whats-new-back" aria-label="Back to About">
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-left"/></svg>
+          <span>About</span>
+        </button>
+        <button type="button" class="icon-btn" id="btn-whats-new-close" aria-label="Close What’s new">
+          <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#x"/></svg>
+        </button>
+      </div>
+
+      <div class="whats-new-body" id="whats-new-body" tabindex="0" aria-label="Release history">
+        <div class="whats-new-content" id="whats-new-content">
+          <div class="whats-new-intro">
+            <div class="whats-new-heading-row">
+              <h2 class="whats-new-title" id="whats-new-title">What’s new</h2>
+              <span class="whats-new-version tabular" id="whats-new-version"></span>
+            </div>
+            <div class="whats-new-meta-row" id="whats-new-meta-row">
+              <span class="whats-new-status" id="whats-new-status" role="status"></span>
+              <button type="button" class="btn-update-cta whats-new-update-btn" id="btn-whats-new-update" hidden>Update</button>
+            </div>
+            <div class="update-progress whats-new-progress" id="whats-new-progress" hidden>
+              <div class="update-progress-fill" id="whats-new-progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="mac-dmg-guide mac-dmg-card" id="whats-new-mac-dmg-guide" hidden>
+                    <div class="mac-dmg-actions">
+              <button type="button" class="btn-xs mac-privacy-btn" id="btn-whats-new-mac-privacy">
+                <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#shield"/></svg>
+                <span>Open Privacy &amp; Security</span>
+                <svg class="glyph mac-ext-glyph" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg>
+              </button>
+              <button type="button" class="mac-redownload-btn" id="btn-whats-new-mac-redownload">Download again</button>
+            </div>
+          </div>
+
+          <ul class="whats-new-list" id="whats-new-list"></ul>
+
+          <div id="version-history"></div>
+          <div class="whats-new-footer" id="whats-new-footer">
+            <button type="button" class="whats-new-external" id="btn-whats-new-github">
+              <span>All releases on GitHub</span>
+              <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg>
+            </button>
+            <p class="whats-new-link-error" id="whats-new-link-error" role="alert" hidden>Couldn’t open your browser. Check your default browser and try again.</p>
+          </div>
         </div>
       </div>
     </section>

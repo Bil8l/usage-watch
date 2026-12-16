@@ -31,9 +31,58 @@ pub struct PollOpts {
     pub refresh_antigravity: bool,
 }
 
+#[derive(Default)]
 struct LastGoodEntry {
     at: i64,
     list: Vec<Json>,
+}
+
+impl LastGoodEntry {
+    // Both full and targeted polls pass through here. Only identified accounts
+    // may survive a switch. Provider-wide fallback is limited to short outages.
+    fn reconcile(&mut self, provider: &str, mut cards: Vec<Json>, now: i64) -> Vec<Json> {
+        let outage = cards.is_empty();
+        for card in &mut cards {
+            let key = card.get_str("accountKey").unwrap_or("");
+            let previous = self.list.iter().position(|p| p.get_str("accountKey").unwrap_or("") == key);
+            let live = card.get_str("status") == Some("live");
+            let measured = card.get("sections").and_then(Json::as_array).is_some_and(|s| !s.is_empty());
+            if live && (measured || card.get_str("plan") == Some("Free")) {
+                if let Some(index) = previous {
+                    self.list[index] = card.clone();
+                } else {
+                    self.list.push(card.clone());
+                }
+                self.at = now;
+            } else if let Some(index) = previous {
+                if !key.is_empty() && key != "default" {
+                    let saved = &self.list[index];
+                    if let Some(sections) = saved.get("sections") {
+                        card.set("sections", sections.clone());
+                        card.set("fetchedAt", saved.get("fetchedAt").cloned().unwrap_or(Json::Null));
+                    }
+                }
+            }
+        }
+        for saved in &self.list {
+            let key = saved.get_str("accountKey").unwrap_or("");
+            if key.is_empty() || key == "default" {
+                if !outage || now - self.at >= TRANSIENT_GRACE_MS {
+                    continue;
+                }
+            } else if cards.iter().any(|c| c.get_str("accountKey") == Some(key)) {
+                continue;
+            }
+            let mut frozen = saved.clone();
+            let id = crate::utils::make_account_card_id(provider, key, cards.is_empty());
+            frozen.set("id", Json::from(id));
+            frozen.set("status", Json::from("cached"));
+            frozen.set("isActiveAccount", Json::from(false));
+            frozen.set("statusDetail", Json::from("Last verified usage"));
+            cards.push(frozen);
+        }
+        cards
+    }
 }
 
 pub struct QuotaEngine {
@@ -359,6 +408,7 @@ impl QuotaEngine {
 
         let mut reg = self.account_registry.lock().unwrap();
         let mut available: Vec<Json> = Vec::new();
+        let mut sessions = Vec::new();
 
         for acct in discovered {
             let ptype = acct.provider_type.as_str();
@@ -394,6 +444,15 @@ impl QuotaEngine {
                     })
                 })
                 .unwrap_or(false);
+
+            sessions.push(json_obj! {
+                "providerType" => ptype,
+                "accountKey" => akey,
+                "label" => acct.label.clone(),
+                "sourceLabel" => acct.source_label.clone(),
+                "enabled" => prov_enabled,
+                "restricted" => is_hidden || is_dismissed,
+            });
 
             // Already visible on the dashboard -> never duplicate.
             if prov_enabled && !is_dismissed && !is_hidden && is_in_snapshot {
@@ -435,6 +494,7 @@ impl QuotaEngine {
         json_obj! {
             "scannedAt" => now,
             "accounts" => Json::Arr(available),
+            "sessions" => Json::Arr(sessions),
         }
     }
 
@@ -610,7 +670,7 @@ impl QuotaEngine {
     pub fn get_removed_accounts(&self) -> Vec<Json> {
         let mut reg = self.account_registry.lock().unwrap();
         let mut out = Vec::new();
-        for ptype in ["antigravity", "codex", "claude"] {
+        for ptype in ["antigravity", "codex", "claude", "copilot", "cursor"] {
             for entry in reg.list_by_provider(ptype, true) {
                 if entry.get_bool("dismissed") == Some(true) {
                     out.push(json_obj! {
@@ -626,7 +686,7 @@ impl QuotaEngine {
     pub fn get_known_accounts(&self) -> Vec<Json> {
         let mut reg = self.account_registry.lock().unwrap();
         let mut out = Vec::new();
-        for ptype in ["antigravity", "codex", "claude"] {
+        for ptype in ["antigravity", "codex", "claude", "copilot", "cursor"] {
             for entry in reg.list_by_provider(ptype, false) {
                 let last_live = entry
                     .get_i64("lastLiveAt")
@@ -915,37 +975,17 @@ impl QuotaEngine {
                     })
                     .collect();
 
-                if !valid.is_empty() {
-                    let mut enriched = Vec::with_capacity(valid.len());
-                    for mut val in valid {
-                        let ptype = val.get_str("providerType").unwrap_or(id).to_string();
-                        val.set("providerType", Json::Str(ptype.clone()));
-                        val.set("iconSvg", Json::Str(icons.get_provider_icon_svg(&ptype)));
-                        if let Some(card_id) = val.get_str("id") {
-                            api_subs.insert(
-                                card_id.to_string(),
-                                val.get("subscription").cloned().unwrap_or(Json::Null),
-                            );
-                        }
-                        enriched.push(val);
-                    }
-                    let has_live = enriched.iter().any(|v| {
-                        v.get_str("status") == Some("live")
-                            && v.get("sections")
-                                .and_then(|s| s.as_array())
-                                .map(|a| !a.is_empty())
-                                .unwrap_or(false)
-                    });
-                    if has_live {
-                        last_good.insert(
-                            id.to_string(),
-                            LastGoodEntry {
-                                at: now,
-                                list: enriched.clone(),
-                            },
+                let history = last_good.entry(id.to_string()).or_default();
+                for mut val in history.reconcile(id, valid, now) {
+                    val.set("providerType", Json::from(id));
+                    val.set("iconSvg", Json::Str(icons.get_provider_icon_svg(id)));
+                    if let Some(card_id) = val.get_str("id") {
+                        api_subs.insert(
+                            card_id.to_string(),
+                            val.get("subscription").cloned().unwrap_or(Json::Null),
                         );
                     }
-                    providers.extend(enriched);
+                    providers.push(val);
                 }
             }
         }
@@ -1207,55 +1247,17 @@ impl QuotaEngine {
                     })
                     .collect();
 
-                if !valid.is_empty() {
-                    let mut enriched = Vec::with_capacity(valid.len());
-                    for mut val in valid {
-                        let ptype = val.get_str("providerType").unwrap_or(id).to_string();
-                        val.set("providerType", Json::Str(ptype.clone()));
-                        val.set("iconSvg", Json::Str(icons.get_provider_icon_svg(&ptype)));
-                        if let Some(card_id) = val.get_str("id") {
-                            api_subs.insert(
-                                card_id.to_string(),
-                                val.get("subscription").cloned().unwrap_or(Json::Null),
-                            );
-                        }
-                        enriched.push(val);
-                    }
-                    let has_live = enriched.iter().any(|v| {
-                        v.get_str("status") == Some("live")
-                            && v.get("sections")
-                                .and_then(|s| s.as_array())
-                                .map(|a| !a.is_empty())
-                                .unwrap_or(false)
-                    });
-                    if has_live {
-                        last_good.insert(
-                            id.to_string(),
-                            LastGoodEntry {
-                                at: now,
-                                list: enriched.clone(),
-                            },
+                let history = last_good.entry(id.to_string()).or_default();
+                for mut val in history.reconcile(id, valid, now) {
+                    val.set("providerType", Json::from(id));
+                    val.set("iconSvg", Json::Str(icons.get_provider_icon_svg(id)));
+                    if let Some(card_id) = val.get_str("id") {
+                        api_subs.insert(
+                            card_id.to_string(),
+                            val.get("subscription").cloned().unwrap_or(Json::Null),
                         );
                     }
-                    providers.extend(enriched);
-                    continue;
-                }
-
-                // Transient blip protection
-                if let Some(prev) = last_good.get(id) {
-                    if now - prev.at < TRANSIENT_GRACE_MS {
-                        for item in &prev.list {
-                            let mut cloned = item.clone();
-                            let ptype = cloned.get_str("providerType").unwrap_or(id).to_string();
-                            cloned.set("iconSvg", Json::Str(icons.get_provider_icon_svg(&ptype)));
-                            cloned.set("status", Json::Str("cached".to_string()));
-                            cloned.set(
-                                "statusDetail",
-                                Json::Str("Reconnecting · showing last reading".to_string()),
-                            );
-                            providers.push(cloned);
-                        }
-                    }
+                    providers.push(val);
                 }
             }
 
@@ -1372,6 +1374,40 @@ fn has_ascii_word(haystack: &str, needle: &str) -> bool {
 mod tests {
     use super::*;
     use crate::core::account_registry::NoopTokenStorage;
+
+    #[test]
+    fn switch_retains_only_the_same_accounts_verified_usage() {
+        for provider in ["antigravity", "codex", "copilot", "cursor", "claude"] {
+            let mut history = LastGoodEntry::default();
+            let reading = |key: &str, amount: i64| json_obj! {
+                "id" => provider,
+                "accountKey" => key,
+                "status" => "live",
+                "fetchedAt" => amount,
+                "sections" => vec![json_obj! { "remainingPct" => amount }],
+            };
+            let first = reading("a", 27);
+            let second = reading("b", 82);
+            history.reconcile(provider, vec![first.clone()], 1);
+            let switched = history.reconcile(provider, vec![second.clone()], 2);
+            assert_eq!(switched.len(), 2);
+            assert_eq!(switched[0], second);
+            assert_eq!(switched[1].get("sections"), first.get("sections"));
+            assert_eq!(switched[1].get_str("status"), Some("cached"));
+            assert_ne!(switched[0].get_str("id"), switched[1].get_str("id"));
+            let mut bad = reading("a", 100);
+            bad.set("status", Json::from("error"));
+            let failed = history.reconcile(provider, vec![bad], 3);
+            assert_eq!(failed[0].get("sections"), first.get("sections"));
+            assert_eq!(failed[0].get_i64("fetchedAt"), Some(27));
+            assert_eq!(failed[1].get("sections"), second.get("sections"));
+            let offline = history.reconcile(provider, vec![], TRANSIENT_GRACE_MS + 10);
+            assert_eq!(offline.len(), 2);
+            let resumed = history.reconcile(provider, vec![reading("a", 19)], TRANSIENT_GRACE_MS + 11);
+            assert_eq!(resumed[0].get_i64("fetchedAt"), Some(19));
+            assert_eq!(resumed[1].get("sections"), second.get("sections"));
+        }
+    }
 
     #[test]
     fn visible_snapshot_filters_dismissed_disabled_and_ag_claude_gpt() {

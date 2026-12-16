@@ -323,38 +323,22 @@ pub(crate) fn assemble_t3_oauth_groups(
         if !gemini_entries.is_empty() {
             gemini_entries
                 .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (rem, picked) = gemini_entries[0];
-            let reset_val = picked.get("resetTime").cloned().unwrap_or(Json::Null);
-            let reset_ms = to_timestamp_ms_json(&reset_val);
-            // A 5-hour rolling window cannot reset >12h ahead; Free-tier accounts
-            // only expose a 7-day weekly reset on fetchAvailableModels.
-            let is_weekly_reset =
-                reset_ms.map_or(false, |ms| ms - now > MAX_FIVE_HOUR_RESET_AHEAD_MS);
-            let mut gemini_buckets = if is_weekly_reset {
-                vec![json_obj! {
-                    "bucketId" => "gemini-weekly",
-                    "displayName" => "Weekly Limit Remaining",
-                    "remainingFraction" => rem,
-                    "resetTime" => reset_val,
-                }]
-            } else {
-                vec![json_obj! {
-                    "bucketId" => "gemini-5h",
-                    "displayName" => "Five Hour Limit Remaining",
-                    "remainingFraction" => rem,
-                    "resetTime" => reset_val,
-                }]
-            };
-            if !is_weekly_reset {
-                if let Some(gq) = gemini_quota_weekly {
-                    if let Some(w_rem) = gq.get_f64("remainingFraction") {
-                        gemini_buckets.push(json_obj! {
-                            "bucketId" => "gemini-weekly",
-                            "displayName" => "Weekly Limit Remaining",
-                            "remainingFraction" => w_rem,
-                            "resetTime" => gq.get("resetTime").cloned().unwrap_or(Json::Null),
-                        });
-                    }
+            // Select the most restrictive model within each window independently.
+            let mut gemini_buckets = Vec::new();
+            for weekly in [false, true] {
+                let entry = gemini_entries.iter().find(|(_, info)| {
+                    let reset = info.get("resetTime").and_then(to_timestamp_ms_json);
+                    let long = reset.is_some_and(|t| t - now > MAX_FIVE_HOUR_RESET_AHEAD_MS);
+                    long == weekly && (weekly || reset.is_some() || gemini_entries.iter().all(|(_, v)| v.get("resetTime").is_none()))
+                });
+                let quota = if weekly { gemini_quota_weekly } else { None };
+                if let Some(info) = quota.or_else(|| entry.map(|(_, info)| *info)) {
+                    gemini_buckets.push(json_obj! {
+                        "bucketId" => if weekly { "gemini-weekly" } else { "gemini-5h" },
+                        "displayName" => if weekly { "Weekly Limit Remaining" } else { "Five Hour Limit Remaining" },
+                        "remainingFraction" => info.get_f64("remainingFraction"),
+                        "resetTime" => info.get("resetTime").cloned().unwrap_or(Json::Null),
+                    });
                 }
             }
             groups.push(json_obj! {
@@ -1541,6 +1525,57 @@ impl AntigravityProvider {
         parse_cli_login_email(&status)
     }
 
+    // A weekly-only OAuth response must not erase a verified CLI session window.
+    fn supplement_session(&self, card: &mut Json, email: &str, cli_active: bool, force: bool, now: i64) {
+        if card.get_bool("paidPlan") != Some(true) || card.get_str("source") != Some("t3_oauth") {
+            return;
+        }
+        let plan = card.get_str("plan").map(str::to_owned);
+        let Some(buckets) = card.get_mut("sections").and_then(Json::as_array_mut)
+            .and_then(|sections| sections.iter_mut().find(|s| s.get_str("id") == Some("gemini-models")))
+            .and_then(|section| section.get_mut("buckets")).and_then(Json::as_array_mut)
+        else { return };
+        if buckets.iter().any(|b| b.get_i64("windowSeconds") == Some(18000)) {
+            return;
+        }
+        if cli_active {
+            let _ = self.fetch_agy_cli_account(email, plan.as_deref(), force, now);
+        }
+        let path = self.cache_dir.join(format!("ag_cli_{}.json", short_hash(email, 10)));
+        let saved = read_json_safe(&path).and_then(|cache| {
+            let at = cache.get_i64("fetchedAt")?;
+            if at > now || now - at >= 5 * 3600 * 1000 {
+                return None;
+            }
+            let user = cache.get("user")?;
+            if !user.get("userStatus")?.get_str("email")?.eq_ignore_ascii_case(email) {
+                return None;
+            }
+            let old = Self::normalize(cache.get("summary")?, user, "agy_cli", &Json::object(), at)?;
+            let rows = old.get("sections")?.as_array()?.iter()
+                .find(|s| s.get_str("id") == Some("gemini-models"))?.get("buckets")?.as_array()?;
+            let mut row = rows.iter().find(|b| b.get_str("id") == Some("gemini-5h"))?.clone();
+            let reset = to_timestamp_ms_json(row.get("resetAt")?)?;
+            if reset <= now || reset > at + 5 * 3600 * 1000 + 60000 || row.get_f64("remainingPct").is_none() {
+                return None;
+            }
+            if !cli_active || now - at >= T3_OAUTH_CACHE_MS {
+                row.set("pendingSync", Json::from(true));
+                row.set("lastVerifiedAt", Json::from(at));
+            }
+            Some(row)
+        });
+        buckets.insert(0, saved.unwrap_or_else(|| json_obj! {
+            "id" => "gemini-5h",
+            "label" => "5h",
+            "remainingPct" => Json::Null,
+            "usedPct" => Json::Null,
+            "pendingSync" => true,
+            "windowSeconds" => 18000,
+            "detail" => "Open this account in Antigravity to sync its five-hour window.",
+        }));
+    }
+
     fn fetch_agy_cli_account(
         &self,
         email: &str,
@@ -1671,6 +1706,37 @@ impl AntigravityProvider {
         Self::rpc_call(port, token, RPC_SUMMARY_PATH, use_https)
     }
 
+    fn read_hub_user(port: u16, token: &str, https: bool) -> Option<Json> {
+        let response = Self::rpc_call(port, token, RPC_USER_STATUS_PATH, https);
+        if !response.ok {
+            return None;
+        }
+        let user = response.json()?;
+        non_empty_str(user.get("userStatus")?.get_str("email"))?;
+        Some(user)
+    }
+
+    // Never pair one login's quota with another login's identity.
+    fn verified_summary(port: u16, token: &str, https: bool, refresh: bool) -> Option<FetchHit> {
+        let before = Self::read_hub_user(port, token, https)?;
+        let response = Self::rpc_call_summary(port, token, https, refresh);
+        if !response.ok {
+            return None;
+        }
+        let summary = response.json()?;
+        let user = Self::read_hub_user(port, token, https)?;
+        if before.get("userStatus")?.get_str("email") != user.get("userStatus")?.get_str("email") {
+            return None;
+        }
+        Some(FetchHit {
+            summary,
+            user,
+            source: "local_rpc".to_string(),
+            fetched_at: None,
+            status_detail: None,
+        })
+    }
+
     fn query_hub(hub: &DaemonHub, force_refresh: bool) -> Option<FetchHit> {
         let mut attempts: Vec<(u16, bool)> = Vec::new();
         if let Some(p) = hub.http_port {
@@ -1681,30 +1747,19 @@ impl AntigravityProvider {
         }
 
         for (port, is_https) in attempts {
-            let (sum_res, user_res) = thread::scope(|s| {
-                let t1 = s.spawn(|| {
-                    Self::rpc_call_summary(port, &hub.csrf_token, is_https, force_refresh)
-                });
-                let t2 = s.spawn(|| {
-                    Self::rpc_call(port, &hub.csrf_token, RPC_USER_STATUS_PATH, is_https)
-                });
-                (t1.join().ok(), t2.join().ok())
-            });
-            if let Some(sum) = sum_res {
-                if sum.ok {
-                    if let Some(summary) = sum.json() {
-                        let user = user_res
-                            .and_then(|u| if u.ok { u.json() } else { None })
-                            .unwrap_or_else(Json::object);
-                        return Some(FetchHit {
-                            summary,
-                            user,
-                            source: "local_rpc".to_string(),
-                            fetched_at: None,
-                            status_detail: None,
-                        });
-                    }
+            if force_refresh {
+                if let Some(hit) = Self::verified_summary(port, &hub.csrf_token, is_https, true) {
+                    return Some(hit);
                 }
+            } else if let Some(user) = Self::read_hub_user(port, &hub.csrf_token, is_https) {
+                // Discovery only needs identity, even when usage is unavailable.
+                return Some(FetchHit {
+                    summary: Json::object(),
+                    user,
+                    source: "local_rpc".to_string(),
+                    fetched_at: None,
+                    status_detail: None,
+                });
             }
         }
         None
@@ -1874,37 +1929,11 @@ impl AntigravityProvider {
                                 if done_probe.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let (sum_res, user_res) = thread::scope(|s| {
-                                    let t1 = s.spawn(|| {
-                                        Self::rpc_call(port, &tok_probe, RPC_SUMMARY_PATH, is_https)
-                                    });
-                                    let t2 = s.spawn(|| {
-                                        Self::rpc_call(
-                                            port,
-                                            &tok_probe,
-                                            RPC_USER_STATUS_PATH,
-                                            is_https,
-                                        )
-                                    });
-                                    (t1.join().ok(), t2.join().ok())
-                                });
-                                if let Some(sum) = sum_res {
-                                    if sum.ok {
-                                        if let Some(summary) = sum.json() {
-                                            let user = user_res
-                                                .and_then(|u| u.json())
-                                                .unwrap_or_else(Json::object);
-                                            done_probe.store(true, Ordering::Relaxed);
-                                            let _ = tx_probe.send(FetchHit {
-                                                summary,
-                                                user,
-                                                source: "headless_rpc".to_string(),
-                                                fetched_at: None,
-                                                status_detail: None,
-                                            });
-                                            return;
-                                        }
-                                    }
+                                if let Some(mut hit) = Self::verified_summary(port, &tok_probe, is_https, false) {
+                                    hit.source = "headless_rpc".to_string();
+                                    done_probe.store(true, Ordering::Relaxed);
+                                    let _ = tx_probe.send(hit);
+                                    return;
                                 }
                             }
                         });
@@ -2636,6 +2665,7 @@ impl AntigravityProvider {
             let Some(mut final_card) = live_cards_by_key.get(key).cloned() else {
                 continue;
             };
+            self.supplement_session(&mut final_card, key, cli_email.as_ref() == Some(key), force, now);
             let card_id = make_account_card_id("antigravity", key, idx == 0);
             final_card.set("id", Json::from(card_id));
 

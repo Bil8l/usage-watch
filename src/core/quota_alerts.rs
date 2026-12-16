@@ -47,6 +47,7 @@ impl QuotaAlerts {
         let threshold_f = threshold as f64;
         let mut count: usize = 0;
         let mut lowest = f64::INFINITY;
+        let mut window = String::new();
 
         for provider in providers {
             if provider.get_str("status") != Some("live") || provider.get_bool("enabled") == Some(false) {
@@ -93,6 +94,12 @@ impl QuotaAlerts {
                         count += 1;
                         if pct < lowest {
                             lowest = pct;
+                            window = match bucket.get_i64("windowSeconds") {
+                                Some(604800) => "Weekly".into(),
+                                Some(86400) => "Daily".into(),
+                                Some(n) if n > 0 && n % 3600 == 0 => format!("{}h", n / 3600),
+                                _ => String::new(),
+                            };
                         }
                     }
                 }
@@ -104,22 +111,18 @@ impl QuotaAlerts {
         }
 
         let remaining = if lowest > 0.0 && lowest < 1.0 {
-            "Less than 1%".to_string()
+            "<1%".to_string()
         } else {
-            format!("{}%", lowest.ceil() as i64)
+            format!("{}%", (lowest * 10.0).round() / 10.0)
         };
 
-        if count == 1 {
-            Some(format!(
-                "{} left on one quota. Open Usage Watch for details.",
-                remaining
-            ))
+        Some(if count > 1 {
+            format!("{count} quotas · {remaining} lowest")
+        } else if window.is_empty() {
+            format!("{remaining} left")
         } else {
-            Some(format!(
-                "{} quotas are running low. {} left on the lowest.",
-                count, remaining
-            ))
-        }
+            format!("{remaining} left · {window}")
+        })
     }
 }
 
@@ -131,6 +134,7 @@ mod tests {
     fn reading(remaining_pct: Json, overrides: &[(&str, Json)], account_key: &str) -> Json {
         let mut bucket = json_obj! {
             "id" => "weekly",
+            "windowSeconds" => 604800,
             "remainingPct" => remaining_pct,
         };
         for (k, v) in overrides {
@@ -157,7 +161,7 @@ mod tests {
             .collect(&[reading(Json::from(20), &[], "a@example.org")], 20)
             .expect("should alert at threshold");
         assert!(msg1.contains("20% left"), "got: {}", msg1);
-        assert!(msg1.contains("one quota"), "got: {}", msg1);
+        assert_eq!(msg1, "20% left · Weekly");
 
         // Gaps and cached readings must not clear the deduplication state
         assert_eq!(alerts.collect(&[], 20), None);
@@ -173,7 +177,7 @@ mod tests {
         let msg2 = alerts
             .collect(&[reading(Json::from(0.1), &[], "a@example.org")], 20)
             .expect("should alert again after recovery");
-        assert!(msg2.contains("Less than 1%"), "got: {}", msg2);
+        assert!(msg2.contains("<1%"), "got: {}", msg2);
     }
 
     #[test]

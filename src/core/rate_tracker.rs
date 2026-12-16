@@ -624,7 +624,13 @@ impl RateTracker {
             if !prov.is_object() {
                 continue;
             }
-            let prov_id = prov.get_str("id").unwrap_or("").to_string();
+            if prov.get_str("status") == Some("cached") {
+                continue;
+            }
+            let prov_id = match (prov.get_str("providerType"), prov.get_str("accountKey")) {
+                (Some(provider), Some(key)) => crate::utils::make_account_card_id(provider, key, false),
+                _ => prov.get_str("id").unwrap_or("").to_string(),
+            };
             let should_record = prov.get_str("status") == Some("live");
 
             let Some(sections) = prov.get_mut("sections").and_then(Json::as_array_mut) else {

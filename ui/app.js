@@ -22,8 +22,11 @@ let state = {
   snapshot: null,
   activity: {},
   updater: null,
+  platform: (window.usageWatch && window.usageWatch.platform) || 'win32',
+  macDmgRequestedVersion: null,
   acpDiscovery: null,
   settingsOpen: false,
+  whatsNewOpen: false,
   activeSettingsTab: 'accounts',
   tabScroll: {},
   openTintPicker: null,
@@ -120,7 +123,7 @@ const els = {
   btnAccountRescan: document.getElementById('btn-account-rescan'),
   rescanStatus: document.getElementById('rescan-status'),
   availableAccounts: document.getElementById('available-accounts'),
-  availableAccountsCount: document.getElementById('available-accounts-count'),
+  accountPrompt: document.getElementById('account-prompt'),
   availableAccountsList: document.getElementById('available-accounts-list'),
   accountsMatrix: document.getElementById('accounts-matrix'),
   updateBanner: document.getElementById('update-banner'),
@@ -130,9 +133,30 @@ const els = {
   updateProgress: document.getElementById('update-progress'),
   updateProgressFill: document.getElementById('update-progress-fill'),
   appVersion: document.getElementById('app-version'),
+  btnReleaseNotes: document.getElementById('release-notes'),
   btnCheckUpdates: document.getElementById('btn-check-updates'),
   updaterSettingsMsg: document.getElementById('updater-settings-msg'),
   btnSettingsUpdate: document.getElementById('btn-settings-update'),
+  aboutMacDmgGuide: document.getElementById('about-mac-dmg-guide'),
+  btnAboutMacPrivacy: document.getElementById('btn-about-mac-privacy'),
+  btnAboutMacRedownload: document.getElementById('btn-about-mac-redownload'),
+  whatsNewView: document.getElementById('whats-new-view'),
+  whatsNewHeader: document.getElementById('whats-new-header'),
+  whatsNewBody: document.getElementById('whats-new-body'),
+  whatsNewContent: document.getElementById('whats-new-content'),
+  btnWhatsNewBack: document.getElementById('btn-whats-new-back'),
+  btnWhatsNewClose: document.getElementById('btn-whats-new-close'),
+  whatsNewVersion: document.getElementById('whats-new-version'),
+  whatsNewStatus: document.getElementById('whats-new-status'),
+  btnWhatsNewUpdate: document.getElementById('btn-whats-new-update'),
+  whatsNewProgress: document.getElementById('whats-new-progress'),
+  whatsNewProgressFill: document.getElementById('whats-new-progress-fill'),
+  whatsNewMacDmgGuide: document.getElementById('whats-new-mac-dmg-guide'),
+  btnWhatsNewMacPrivacy: document.getElementById('btn-whats-new-mac-privacy'),
+  btnWhatsNewMacRedownload: document.getElementById('btn-whats-new-mac-redownload'),
+  whatsNewList: document.getElementById('whats-new-list'),
+  btnWhatsNewGithub: document.getElementById('btn-whats-new-github'),
+  whatsNewLinkError: document.getElementById('whats-new-link-error'),
   btnAcpDiscover: document.getElementById('btn-acp-discover'),
   acpScanStatus: document.getElementById('acp-scan-status'),
   acpSummary: document.getElementById('acp-summary'),
@@ -456,28 +480,17 @@ function changeList(key, id, add, patch = {}) {
   return saveConfigAuto({ ...patch, ui: { [key]: [...ids] } });
 }
 
-function restoreList(id, items, restore) {
-  const details = document.getElementById(id);
-  details.hidden = !items.length;
-  const list = details.querySelector('div');
-  list.replaceChildren();
-  for (const item of items) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn-discover';
-    btn.textContent = 'Restore ' + (item.shortLabel || item.name || item.label);
-    btn.onclick = () => restore(item);
-    list.append(btn);
-  }
-}
-
 function visibilityButton(provider, key, label, className) {
   const id = provider + ':' + key;
   const hidden = state.config.ui.hiddenAccounts?.includes(id);
   const button = actionButton((hidden ? 'Show ' : 'Hide ') + label + ' on dashboard',
-    hidden ? 'refresh-cw' : 'eye-off', className, () => changeList('hiddenAccounts', id, !hidden));
+    hidden ? 'eye' : 'eye-off', className, () => {
+      if (!hidden) skippedSessions.add(id);
+      changeList('hiddenAccounts', id, !hidden);
+    });
   button.classList.toggle('is-hidden-account', Boolean(hidden));
-  button.dataset.hint = hidden ? 'Restore to dashboard' : 'Restore in Accounts';
+  button.dataset.tip = hidden ? 'Show on dashboard' : 'Hide from dashboard';
+  if (!hidden) button.dataset.hint = 'Restore in Accounts';
   return button;
 }
 
@@ -494,12 +507,14 @@ function actionButton(label, icon, className, action) {
 
 function addAccountActions(container, provider, account = null) {
   const name = account ? accountName(account) : provider.shortLabel || provider.label;
-  const swap = actionButton('Replace ' + name, 'repeat-2', 'va-replace',
+  const swap = actionButton('Replace ' + name, 'swap-horizontal', 'va-replace',
     () => openManagement('replace', provider, account));
-  const remove = actionButton('Remove ' + name, 'x', 'va-remove', () => {
+  const remove = actionButton('Remove ' + name, account ? 'trash' : 'x', 'va-remove', () => {
     if (account) openManagement('remove', provider, account);
     else hideProviderInstantly(provider.id);
   });
+  swap.dataset.tip = account ? 'Replace account' : 'Replace provider';
+  remove.dataset.tip = account ? 'Remove account' : 'Remove provider';
   remove.dataset.hint = account ? 'Only from Usage Watch' : 'Re-enable in Settings';
   container.append(swap, remove);
 }
@@ -609,6 +624,7 @@ async function submitManagement() {
       const order = state.config.ui.accountOrder[id] || getAccountsForProvider(id).map(a => a.accountKey);
       const result = await window.usageWatch.dismissAccount(id, account.accountKey);
       if (!result?.ok) throw new Error();
+      skippedSessions.add(id + ':' + account.accountKey);
       if (choice) {
         const next = order.filter(key => key !== choice.key).map(key => key === account.accountKey ? choice.key : key);
         if (!next.includes(choice.key)) next.push(choice.key);
@@ -657,16 +673,19 @@ function showRescanStatus(message, tone = '') {
   if (!message) {
     els.rescanStatus.textContent = '';
     els.rescanStatus.hidden = true;
+    document.getElementById('provider-hint').hidden = false;
     return;
   }
   els.rescanStatus.textContent = message;
   if (tone === 'ok') els.rescanStatus.classList.add('is-ok');
   else if (tone === 'error') els.rescanStatus.classList.add('is-error');
   els.rescanStatus.hidden = false;
+  document.getElementById('provider-hint').hidden = true;
   rescanStatusTimer = setTimeout(() => {
     rescanStatusTimer = null;
     if (els.rescanStatus) {
       els.rescanStatus.hidden = true;
+      document.getElementById('provider-hint').hidden = false;
       els.rescanStatus.textContent = '';
     }
   }, 4500);
@@ -719,6 +738,10 @@ function syncRescanButton() {
   if (label) label.textContent = state.rescanning ? 'Scanning…' : 'Rescan';
 }
 
+function providerIsShown(id) {
+  return state.config?.providers?.[id]?.enabled !== false && !state.config?.ui?.removedProviders?.includes(id);
+}
+
 function renderAvailableAccounts() {
   if (!els.availableAccounts || !els.availableAccountsList) return;
   const seen = new Set();
@@ -726,21 +749,14 @@ function renderAvailableAccounts() {
   for (const item of state.availableAccounts) {
     if (!item?.providerType || !item?.accountKey) continue;
     const key = `${item.providerType}:${item.accountKey}`;
-    if (seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
+    if (!providerIsShown(item.providerType) || seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
     seen.add(key);
     filtered.push(item);
   }
   state.availableAccounts = filtered;
 
   els.availableAccounts.hidden = filtered.length === 0;
-  if (els.availableAccountsCount) {
-    els.availableAccountsCount.textContent = filtered.length ? String(filtered.length) : '';
-  }
   els.availableAccountsList.textContent = '';
-  if (filtered.length === 0) {
-    els.availableAccounts.open = false;
-    return;
-  }
 
   for (const item of filtered) {
     const provDef = AUTO_PROVIDERS.find(p => p.id === item.providerType);
@@ -820,19 +836,24 @@ async function addAvailableAccount(item) {
   const key = `${item.providerType}:${item.accountKey}`;
   if (state.addingAccountKey) return;
   state.addingAccountKey = key;
+  let failed = false;
+  renderAccountPrompt();
   renderAvailableAccounts();
   try {
     const res = await window.usageWatch.addAccount(item.providerType, item.accountKey);
     if (!res?.ok) throw new Error('Could not restore account');
+    detectedSessions = detectedSessions.filter(a => sessionKey(a) !== key);
     state.availableAccounts = state.availableAccounts.filter(
       a => !(a.providerType === item.providerType && a.accountKey === item.accountKey)
     );
     showRescanStatus('');
     flashSaved();
   } catch {
+    failed = true;
     showRescanStatus('Could not add account', 'error');
   } finally {
     state.addingAccountKey = null;
+    renderAccountPrompt(failed);
     renderAvailableAccounts();
     if (state.settingsOpen && state.config) {
       lastSettingsKey = null;
@@ -842,11 +863,91 @@ async function addAvailableAccount(item) {
   }
 }
 
-async function runAccountRescan() {
+const skippedSessions = new Set();
+let detectedSessions = [];
+let previousSessions = null;
+let sessionRefreshPending = false;
+let lastDiscovery = 0;
+const sessionKey = item => item.providerType + ':' + item.accountKey;
+
+function renderAccountPrompt(failed = false) {
+  const box = els.accountPrompt;
+  const item = detectedSessions.find(a => providerIsShown(a.providerType) && !skippedSessions.has(sessionKey(a))
+    && !isAccountCurrentlyVisible(a.providerType, a.accountKey));
+  box.hidden = !item;
+  box.replaceChildren();
+  scheduleAutoFit();
+  if (!item) return;
+  const card = !els.providerList.hidden && [...els.providerList.children]
+    .find(el => el.dataset.providerId === item.providerType);
+  if (card) card.prepend(box);
+  else els.mainView.prepend(box);
+  const provider = AUTO_PROVIDERS.find(p => p.id === item.providerType);
+  const name = item.alias || item.label || item.email?.split('@')[0];
+  const message = document.createElement('span');
+  message.textContent = name || provider?.label || item.providerType;
+  message.dataset.tip = [provider?.label, name].filter(Boolean).join(' · ');
+  const add = document.createElement('button');
+  add.className = 'btn-discover btn-add-account';
+  add.textContent = state.addingAccountKey ? 'Adding…' : failed ? 'Retry' : 'Add';
+  add.setAttribute('aria-label', add.textContent + ' ' + message.dataset.tip);
+  add.disabled = !!state.addingAccountKey;
+  add.onclick = () => addAvailableAccount(item);
+  const close = actionButton('Not now', 'x', 'icon-btn', () => {
+    skippedSessions.add(sessionKey(item));
+    renderAccountPrompt();
+  });
+  box.append(providerMark(item.providerType), message, add, close);
+}
+
+// Discovery includes visible accounts. Hiding or deleting one is not a sign-in.
+function updateSessions(sessions) {
+  if (!Array.isArray(sessions)) return false;
+  const current = new Map(sessions.map(item => [sessionKey(item), item]));
+  const previous = previousSessions;
+  previousSessions = current;
+  if (!previous) return false;
+
+  let refresh = false;
+  const pending = new Set(detectedSessions.map(sessionKey));
+  detectedSessions = [];
+  for (const [key, old] of previous) {
+    if (!current.has(key)) {
+      skippedSessions.delete(key);
+      if (old.enabled) refresh = true;
+    }
+  }
+  for (const [key, item] of current) {
+    if (!item.enabled) continue;
+    const old = previous.get(key);
+    // A fallback scan of the same IDE login is not a new sign-in.
+    const sources = session => (session.sourceLabel || '').replace('Headless', 'IDE').split(' + ');
+    const signedIn = !old || sources(item).some(source => !sources(old).includes(source));
+    if (old && signedIn) skippedSessions.delete(key);
+    if (signedIn && !item.restricted) refresh = true;
+    if (item.restricted && (signedIn || pending.has(key)) && !skippedSessions.has(key)) {
+      detectedSessions.push(item);
+    }
+  }
+  return refresh;
+}
+
+function flushSessionRefresh() {
+  if (!sessionRefreshPending || state.loading || state.retrying) return;
+  sessionRefreshPending = false;
+  refreshQuotas();
+}
+
+function checkLocalSessions() {
+  if (state.config && Date.now() - lastDiscovery >= 10000) runAccountRescan(true);
+}
+
+async function runAccountRescan(quiet = false) {
   if (state.rescanning) return;
+  lastDiscovery = Date.now();
   state.rescanning = true;
   syncRescanButton();
-  showRescanStatus('');
+  if (!quiet) showRescanStatus('');
   try {
     const res = await window.usageWatch.rescanAccounts();
     const raw = Array.isArray(res?.accounts) ? res.accounts : [];
@@ -855,20 +956,24 @@ async function runAccountRescan() {
     for (const item of raw) {
       if (!item?.providerType || !item?.accountKey) continue;
       const key = `${item.providerType}:${item.accountKey}`;
-      if (seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
+      if (!providerIsShown(item.providerType) || seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
       seen.add(key);
       next.push(item);
     }
+    const changed = updateSessions(res?.sessions);
+    if (changed) sessionRefreshPending = true;
+    flushSessionRefresh();
+    renderAccountPrompt();
     state.availableAccounts = next;
     renderAvailableAccounts();
+    if (quiet) return;
     if (next.length > 0) {
-      if (els.availableAccounts) els.availableAccounts.open = true;
       showRescanStatus(next.length === 1 ? '1 account found' : `${next.length} accounts found`, 'ok');
     } else {
       showRescanStatus('No new accounts found');
     }
   } catch {
-    showRescanStatus('Rescan failed', 'error');
+    if (!quiet) showRescanStatus('Rescan failed', 'error');
   } finally {
     state.rescanning = false;
     syncRescanButton();
@@ -1054,7 +1159,7 @@ function renderAccountsMatrix(cfg) {
     empty.className = 'va-empty';
     const msg = document.createElement('p');
     msg.className = 'va-empty-text';
-    msg.textContent = 'Enable a provider above to manage its accounts and billing dates.';
+    msg.textContent = 'Select a provider above to show its accounts.';
     empty.appendChild(msg);
     els.accountsMatrix.appendChild(empty);
   }
@@ -1318,11 +1423,8 @@ function applyConfigToDom(cfg) {
   if (els.providerTintDrawer) els.providerTintDrawer.textContent = '';
 
   const removed = new Set(ui.removedProviders || []);
-  restoreList('removed-providers', AUTO_PROVIDERS.filter(p => removed.has(p.id)),
-    p => changeList('removedProviders', p.id, false, providerPatch(p.id, true)));
   for (const p of AUTO_PROVIDERS) {
-    if (removed.has(p.id)) continue;
-    const isEnabled = cfg.providers?.[p.id]?.enabled !== false;
+    const isEnabled = !removed.has(p.id) && cfg.providers?.[p.id]?.enabled !== false;
     const currentTint = cfg.providers?.[p.id]?.tint ?? p.defaultTint ?? '#60A5FA';
 
     const chip = document.createElement('button');
@@ -1338,6 +1440,7 @@ function applyConfigToDom(cfg) {
     const dotBtn = document.createElement('button');
     dotBtn.type = 'button';
     dotBtn.className = 'provider-chip-dot';
+    dotBtn.setAttribute('aria-controls', 'provider-tint-drawer');
     dotBtn.setAttribute('aria-expanded', String(state.openTintPicker === p.id));
     dotBtn.setAttribute('aria-label', 'Change color for ' + p.label);
     dotBtn.dataset.tip = `Change color for ${p.label}`;
@@ -1346,9 +1449,7 @@ function applyConfigToDom(cfg) {
       state.openTintPicker = state.openTintPicker === p.id ? null : p.id;
       applyConfigToDom(state.config);
     });
-    wrap.append(dotBtn, chip, actionButton('Remove ' + p.label + ' from providers', 'x', 'chip-remove',
-      () => changeList('removedProviders', p.id, true, providerPatch(p.id, false))));
-
+    wrap.append(dotBtn, chip);
     const lbl = document.createElement('span');
     lbl.className = 'provider-chip-label';
     lbl.textContent = getShortChipLabel(p);
@@ -1368,7 +1469,8 @@ function applyConfigToDom(cfg) {
           providers: state.snapshot.providers.filter((sp) => (sp.providerType || sp.id) !== p.id)
         };
       }
-      saveConfigAuto({ providers: { [p.id]: { enabled: nextEnabled } } });
+      if (removed.has(p.id)) changeList('removedProviders', p.id, false, providerPatch(p.id, true));
+      else saveConfigAuto(providerPatch(p.id, nextEnabled));
     });
 
     els.providerToggles.appendChild(wrap);
@@ -1380,6 +1482,7 @@ function applyConfigToDom(cfg) {
     }
   }
 
+  els.providerToggles.appendChild(els.btnAccountRescan);
   renderAvailableAccounts();
   renderAccountsMatrix(cfg);
   renderAcpSection();
@@ -1487,44 +1590,21 @@ function rememberNotice(patch) {
   window.usageWatch.updateConfig({ ui: patch });
 }
 
-const knownResets = new Map();
-
-// Preserve a known deadline when a signed-out account returns a partial reading.
+// A deadline is not a usage reading. Keep the measured amount until the next poll.
 function projectQuota(provider, now) {
   if (!provider.sections) return provider;
-  const sub = provider.subscription;
-  const expires = Date.parse(sub?.endsAt);
-  let expiry = expires;
-  if (Number.isFinite(expires) && sub.source === 'manual') {
-    const date = new Date(expires);
-    expiry = new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1).getTime();
-  }
-  const ended = ['expired','past_due','ended','canceled','cancelled'].includes(sub?.status) || expiry <= now;
-  if (expiry > now) nextReset = Math.min(nextReset, expiry);
   return {...provider, sections: provider.sections.map(section => ({
     ...section, buckets: section.buckets?.map(bucket => {
-      const key = provider.accountKey && JSON.stringify([provider.providerType || provider.id,
-        provider.accountKey, section.id || section.label, bucket.id || bucket.label]);
-      const partial = bucket.pendingSync || provider.isActiveAccount === false || provider.status === 'cached';
-      const deadline = new Date(bucket.resetAt || NaN).getTime();
-      if (key && (ended || bucket.unlimited || !partial)) knownResets.delete(key);
-      if (bucket.unlimited) return bucket;
-      if (ended) return bucket.resetAt && deadline <= now ? {...bucket, resetAt: null, rate: null} : bucket;
-      if (key && Number.isFinite(deadline) && typeof bucket.remainingPct === 'number') {
-        knownResets.set(key, deadline);
+      const deadline = new Date(bucket.resetAt ?? NaN).getTime();
+      if (deadline > now) nextReset = Math.min(nextReset, deadline);
+      if (deadline <= now && !bucket.unlimited) {
+        const last = bucket.remainingPct;
+        const label = typeof last === 'number' ? 'Last window ended with ' + formatPct(last) + ' remaining. ' : '';
+        return {...bucket, resetAt:null, rate:null, remainingPct:null, usedPct:null,
+          pendingSync:true, lastVerifiedAt:null, blockedBy:null, expiredWindow:true,
+          detail:label + 'Refresh or sign in to get the current reading.'};
       }
-      const end = Number.isFinite(deadline) ? deadline : partial && key ? knownResets.get(key) : NaN;
-      if (!Number.isFinite(end)) return bucket;
-      if (typeof bucket.remainingPct !== 'number' && !(key && knownResets.get(key) === end)) return bucket;
-      if (end > now) {
-        nextReset = Math.min(nextReset, end);
-        return bucket;
-      }
-      const gated = bucket.blockedBy && section.buckets.some(other => other !== bucket &&
-        /weekly/i.test(other.id || other.label) && other.remainingPct === 0 &&
-        (!other.resetAt || Date.parse(other.resetAt) > now));
-      return {...bucket, remainingPct: 100, usedPct: 0, resetAt: null, rate: null,
-        pendingSync: false, blockedBy: gated ? bucket.blockedBy : null, detail: null, estimatedReset: true};
+      return bucket;
     })
   }))};
 }
@@ -2022,13 +2102,17 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
 
   for (const b of sec.buckets || []) {
     const hasNumericPct = b.remainingPct !== null && b.remainingPct !== undefined;
+    const isPendingEmpty = b.pendingSync === true && !hasNumericPct;
+    const pendingTip = isPendingEmpty ? pendingQuotaTip(b) : null;
     const showBarTrack = hasNumericPct || b.pendingSync === true;
     const row = document.createElement('div');
     row.dataset.bucketId = b.id || b.label;
     row.className = `bucket-row${showBarTrack ? ' has-bar' : ''}`;
 
     const rate = perfectRateEnabled ? b.rate : null;
-    quotaTip(row, b, rate, displayMode);
+    if (!isPendingEmpty) {
+      quotaTip(row, b, rate, displayMode);
+    }
 
     const top = document.createElement('div');
     top.className = 'bucket-top';
@@ -2047,6 +2131,8 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
       row.dataset.estimated = 'true';
       reset.textContent = 'Est.';
       row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
+    } else if (b.expiredWindow) {
+      reset.textContent = 'Reset';
     } else if (b.pendingSync && b.lastVerifiedAt) {
       row.dataset.estimated = 'true';
       reset.textContent = 'Last seen';
@@ -2061,11 +2147,14 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
 
     const pctEl = document.createElement('span');
     const lvl = getLevelClass(b.remainingPct, b.blockedBy, b.unlimited);
-    pctEl.className = `bucket-pct ${lvl}`;
+    pctEl.className = `bucket-pct ${lvl}${isPendingEmpty ? ' is-pending' : ''}`;
     if (b.unlimited) {
       pctEl.textContent = 'Unlim';
-    } else if (b.pendingSync && !hasNumericPct) {
+    } else if (isPendingEmpty) {
       pctEl.textContent = 'N/A';
+      pctEl.dataset.tip = pendingTip.tip;
+      pctEl.dataset.hint = pendingTip.hint;
+      pctEl.dataset.tipDelay = '150';
     } else if (!hasNumericPct) {
       pctEl.textContent = b.detail ? 'OK' : '--';
     } else {
@@ -2080,6 +2169,17 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
       const track = document.createElement('div');
       track.className = 'meter-track';
       track.classList.toggle('is-pending', !hasNumericPct);
+      if (isPendingEmpty) {
+        track.tabIndex = 0;
+        track.setAttribute('role', 'img');
+        track.setAttribute(
+          'aria-label',
+          `${shortenHudBucketLabel(b.label) || 'Quota'}: N/A. ${pendingTip.tip}. ${pendingTip.hint}`
+        );
+        track.dataset.tip = pendingTip.tip;
+        track.dataset.hint = pendingTip.hint;
+        track.dataset.tipDelay = '150';
+      }
 
       const clip = document.createElement('div');
       clip.className = 'meter-clip';
@@ -2121,12 +2221,10 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
       row.appendChild(track);
     }
 
-    const missingWeekly = b.id === 'gemini-weekly' && b.pendingSync && !hasNumericPct;
-    const subText = missingWeekly ? 'No weekly data from Google. Sign in to Antigravity and refresh.'
-      : b.blockedBy || (b.pendingSync ? '' : (b.detail || ''));
+    const subText = b.blockedBy || (b.pendingSync ? '' : (b.detail || ''));
     if (subText) {
       const detail = document.createElement('div');
-      detail.className = `bucket-detail${b.blockedBy ? ' is-gated' : ''}${missingWeekly ? ' weekly-hint' : ''}`;
+      detail.className = `bucket-detail${b.blockedBy ? ' is-gated' : ''}`;
       detail.textContent = subText;
       row.appendChild(detail);
     }
@@ -2325,7 +2423,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     if (prov.status && prov.status !== 'live') {
       const status = document.createElement('span');
       status.className = `provider-status ${prov.status === 'error' ? 'is-error' : ''}`;
-      status.textContent = prov.status === 'rate_limited' ? 'Rate limit' : prov.status === 'cached' ? 'Cached' : 'Offline';
+      status.textContent = prov.status === 'cached' ? 'Saved' : prov.status === 'rate_limited' ? 'Rate limit' : 'Offline';
       if (prov.statusDetail) status.dataset.tip = prov.statusDetail;
       accRight.appendChild(status);
     }
@@ -2651,6 +2749,7 @@ async function refreshQuotas() {
   } finally {
     state.retrying = false;
     renderProviders();
+    flushSessionRefresh();
   }
 }
 
@@ -2678,6 +2777,7 @@ function renderProviders() {
     els.providerList.hidden = true;
     els.emptyState.hidden = false;
     els.providerList.replaceChildren();
+    if (!els.accountPrompt.hidden) renderAccountPrompt();
     renderClaimOverlay();
     updateOverflowBar();
     scheduleAutoFit();
@@ -2686,7 +2786,7 @@ function renderProviders() {
 
   if (!els.emptyState.hidden) els.emptyState.hidden = true;
   if (els.providerList.hidden) els.providerList.hidden = false;
-  const previous = new Map(Array.from(els.providerList.children, card => [card.dataset.providerId, card]));
+  const previous = new Map(Array.from(els.providerList.children, slot => [slot.dataset.providerId, slot.querySelector('.provider-card')]));
   const nextCards = [];
 
   // Group accounts by providerType into ONE unified section per provider
@@ -2907,11 +3007,7 @@ function renderProviders() {
       if (first.status && first.status !== 'live') {
         const status = document.createElement('span');
         status.className = `provider-status ${first.status === 'error' ? 'is-error' : ''}`;
-        status.textContent = first.status === 'rate_limited'
-          ? 'Rate limit'
-          : first.status === 'cached'
-            ? 'Cached'
-            : 'Offline';
+        status.textContent = first.status === 'cached' ? 'Saved' : first.status === 'rate_limited' ? 'Rate limit' : 'Offline';
         if (first.statusDetail) status.dataset.tip = first.statusDetail;
         headRight.appendChild(status);
       }
@@ -2990,23 +3086,34 @@ function renderProviders() {
     animateMeters(old, card);
   }
 
-  const moved = nextCards.some((el, i) => el.isConnected && els.providerList.children[i] !== el);
+  const moved = nextCards.some((el, i) => el.isConnected && els.providerList.children[i] !== el.parentElement);
   const oldPositions = new Map();
   if (moved && !state.settingsOpen && !reduceMotion.matches) {
     for (const el of previous.values()) oldPositions.set(el, el.getBoundingClientRect());
   }
   let changed = false;
   for (const [id, old] of previous) {
-    if (!groupMap.has(id)) { old.remove(); changed = true; }
+    if (!groupMap.has(id)) { old.parentElement.remove(); changed = true; }
   }
   nextCards.forEach((card, index) => {
     const at = els.providerList.children[index];
-    if (at === card) return;
-    if (at && at.dataset.providerId === card.dataset.providerId) at.replaceWith(card);
-    else els.providerList.insertBefore(card, at || null);
+    let slot = previous.get(card.dataset.providerId)?.parentElement;
+    if (!slot) {
+      slot = document.createElement('div');
+      slot.className = 'provider-slot';
+      slot.dataset.providerId = card.dataset.providerId;
+    }
+    if (slot === at && card.parentElement === slot) return;
+    if (card.parentElement !== slot) {
+      const old = slot.querySelector('.provider-card');
+      if (old) old.replaceWith(card);
+      else slot.append(card);
+    }
+    if (slot !== at) els.providerList.insertBefore(slot, at || null);
     changed = true;
   });
   while (els.providerList.childElementCount > nextCards.length) els.providerList.lastElementChild.remove();
+  if (!els.accountPrompt.hidden) renderAccountPrompt();
   if (changed && state.openClaimProvider) renderClaimOverlay();
   if (changed) {
     updateSpaceAwareLayout();
@@ -3028,9 +3135,409 @@ function formatBytesMb(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const WHATS_NEW_KINDS = {
+  feature: { icon: 'sparkles', badge: 'New', fallbackTitle: 'New feature' },
+  fix: { icon: 'wrench', badge: 'Fix', fallbackTitle: 'Fix' },
+  improvement: { icon: 'layers', badge: '', fallbackTitle: 'Overall improvements' }
+};
+
+const RELEASE_HISTORY = [
+  ['1.6.0', [
+    { kind:'fix', title:'Mac update recovery', detail:'Download a replacement from About if the automatic update fails.' },
+    { kind:'feature', title:'Returning accounts', detail:'New sign-ins appear automatically. Hidden or removed accounts ask before returning to the dashboard.' },
+    { kind:'fix', title:'Usage after switching', detail:'Saved readings stay with their account. Expired windows wait for fresh data.' },
+    { kind:'improvement', title:'Shorter alerts', detail:'Low quota alerts show the remaining percentage and quota window.' }
+  ]],
+  ['1.5.9', [
+    { kind:'feature', title:'Account discovery', detail:'Rescan local providers and restore removed accounts from Settings.' },
+    { kind:'fix', title:'Antigravity usage', detail:'Improved Gemini 4 refreshes and CLI activity tracking.' }
+  ]],
+  ['1.5.8', [
+    { kind:'improvement', title:'Updates in About', detail:'Find the installed version and update controls in one place.' },
+    { kind:'fix', title:'Quieter reminders', detail:'Dismissed notices stay out of the way.' }
+  ]],
+  ['1.5.7', [
+    { kind:'fix', title:'Mac installation checks', detail:'Usage Watch checks the replacement app before closing the installed copy.' },
+    { kind:'improvement', title:'Installer help', detail:'The Mac disk image includes an offline guide to Privacy & Security.' }
+  ]]
+];
+
+function cleanReleaseText(raw) {
+  return String(raw || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitReleaseEntry(rawLine) {
+  const stripped = String(rawLine || '').replace(/^\s*(?:[-*•]|\d+\.)\s+/, '').trim();
+  const boldMatch = stripped.match(/^\*\*([^*]+?)\*\*\s*(?:[:\-–—]\s*)?(.*)$/);
+  if (boldMatch) {
+    const title = cleanReleaseText(boldMatch[1]).replace(/[:\-–—\s]+$/, '');
+    const detail = cleanReleaseText(boldMatch[2]);
+    if (title && detail) return { title, detail };
+    if (title) return { title: '', detail: title };
+  }
+  const clean = cleanReleaseText(stripped);
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx >= 3 && colonIdx <= 44) {
+    const lead = clean.slice(0, colonIdx).trim();
+    const rest = clean.slice(colonIdx + 1).trim();
+    if (rest && !/[.!?]/.test(lead)) {
+      return { title: lead, detail: rest };
+    }
+  }
+  return { title: '', detail: clean };
+}
+
+function classifyReleaseEntry(title, detail, sectionKind) {
+  if (sectionKind) return sectionKind;
+  const text = `${title} ${detail}`.trim();
+  if (/^(?:overall\s+improvements?|improv(?:ed|es|ement)|polish(?:ed)?|refin(?:ed|e|ement)|clean(?:ed)?\s*up|tweak(?:ed)?|adjust(?:ed)?|minor\b|small\b|smoother\b|better\b|quiet(?:er)?\b|updated?\s+(?:spacing|layout|padding|copy|styles?))/i.test(text)
+    || /\b(?:small\s+(?:ui|removal|cleanup|tweak|change)|ui\s+(?:cleanup|polish|tweak|refinement)|minor\s+(?:tweak|cleanup|polish|refinement)|(?:removed?|moved?|hid(?:e|den)?)\s+(?:the\s+)?(?:(?:redundant|unused|extra|small|inline|cached)\b|(?:[\w-]+\s+){0,4}(?:label|badge|icon|tag|hint|tooltip|dropdown|notice)\b)|overall\s+improvement)\b/i.test(text)) {
+    return 'improvement';
+  }
+  if (/^(?:fix(?:ed|es)?|patch(?:ed|es)?|resolv(?:ed|es)?|repair(?:ed)?|prevent(?:ed|s)?|avoid(?:ed|s)?|correct(?:ed|s)?|handl(?:ed|es))\b/i.test(text)
+    || /\b(?:bug\s*fix|regression|crash|patch(?:ed|es)?|fixed\b|verif(?:y|ication)|macos\s+update)\b/i.test(text)) {
+    return 'fix';
+  }
+  return 'feature';
+}
+
+function summarizeImprovements(items) {
+  const texts = items
+    .map(item => (item.title && item.title.toLowerCase() !== 'overall improvements'
+      ? `${item.title}: ${item.detail}`
+      : item.detail))
+    .map(text => text.replace(/\.+$/, '').trim())
+    .filter(Boolean);
+  if (texts.length === 0) {
+    return 'Small UI cleanups, polish, and minor refinements across Usage Watch.';
+  }
+  if (texts.length === 1) {
+    return /[.!?]$/.test(texts[0]) ? texts[0] : `${texts[0]}.`;
+  }
+  const combined = texts.slice(0, 2).join('; ');
+  if (texts.length === 2 && combined.length <= 135) {
+    return /[.!?]$/.test(combined) ? combined : `${combined}.`;
+  }
+  return 'UI cleanups, layout refinements, and minor improvements across Usage Watch.';
+}
+
+function parseReleaseNotes(raw) {
+  const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+  let sectionKind = null;
+  let skipSection = false;
+  const bullets = [];
+  const paragraphs = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^[-*_]{3,}$/.test(trimmed)) continue;
+    if (/full changelog|github\.com\/[^\s]+\/compare\//i.test(trimmed)) continue;
+
+    const headingMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      const heading = cleanReleaseText(headingMatch[1]);
+      if (/^(?:updates?|installing\b|installation|downloads?|checksums?|verification|sha256|notes on mac)/i.test(heading)) {
+        skipSection = true;
+        continue;
+      }
+      skipSection = false;
+      if (/\b(?:fix\w*|patch\w*|bug\w*|reliability|security)\b/i.test(heading)) {
+        sectionKind = 'fix';
+      } else if (/\b(?:improv\w*|polish\w*|refin\w*|minor|clean\s*up\w*|overall|other)\b/i.test(heading)) {
+        sectionKind = 'improvement';
+      } else if (/\b(?:new|feature\w*|added|highlight\w*)\b/i.test(heading) && !/what['’]?s\s+new/i.test(heading)) {
+        sectionKind = 'feature';
+      } else {
+        sectionKind = null;
+      }
+      continue;
+    }
+
+    if (skipSection) continue;
+    if (/^(?:[-*•]|\d+\.)\s+/.test(trimmed)) {
+      const entry = splitReleaseEntry(trimmed);
+      if (entry.detail || entry.title) {
+        bullets.push({ ...entry, sectionKind });
+      }
+    } else if (bullets.length === 0) {
+      const clean = cleanReleaseText(trimmed);
+      if (clean && !/^use settings\b/i.test(clean)) {
+        paragraphs.push({ title: '', detail: clean, sectionKind });
+      }
+    }
+  }
+
+  const rawItems = bullets.length > 0 ? bullets : paragraphs;
+  const features = [];
+  const fixes = [];
+  const improvements = [];
+
+  for (const entry of rawItems) {
+    const kind = classifyReleaseEntry(entry.title, entry.detail, entry.sectionKind);
+    if (kind === 'feature') features.push({ kind, title: entry.title, detail: entry.detail });
+    else if (kind === 'fix') fixes.push({ kind, title: entry.title, detail: entry.detail });
+    else improvements.push({ kind: 'improvement', title: entry.title, detail: entry.detail });
+  }
+
+  const curated = [];
+  for (const item of [...features, ...fixes]) {
+    if (curated.length < 4) curated.push(item);
+    else improvements.push({ kind: 'improvement', title: item.title, detail: item.detail });
+  }
+
+  if (improvements.length > 0) {
+    curated.push({
+      kind: 'improvement',
+      title: 'Overall improvements',
+      detail: summarizeImprovements(improvements)
+    });
+  }
+
+  if (curated.length === 0) {
+    return [{
+      kind: 'feature',
+      title: 'New version available',
+      detail: 'A new release of Usage Watch is ready to install.'
+    }];
+  }
+
+  return curated;
+}
+
+const MAC_DMG_URL = 'https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg';
+const MAC_PRIVACY_URL = 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension';
+
+function isMacPlatform() {
+  return (state.platform || window.usageWatch?.platform) === 'darwin';
+}
+
+function isMacDmgUpdate(u) {
+  return Boolean(
+    isMacPlatform() &&
+    u &&
+    ((u.status === 'available' && !u.canAutoUpdate && ['dmg', 'macos-app-zip'].includes(u.assetKind)) ||
+      (u.status === 'error' && u.latestVersion && u.latestVersion !== u.currentVersion))
+  );
+}
+
+function updateActionLabel(u) {
+  if (u.canAutoUpdate) return isMacPlatform() ? 'Update' : 'Update & restart';
+  return isMacDmgUpdate(u) || u.assetKind === 'dmg' ? 'Download' : 'GitHub';
+}
+
+function isMacDmgGuideVisible(u) {
+  return Boolean(
+    isMacPlatform() && state.macDmgRequestedVersion &&
+    state.macDmgRequestedVersion === (u.latestVersion || 'latest') &&
+    !['updated', 'up-to-date'].includes(u.status)
+  );
+}
+
+async function openMacExternal(url, errorNode) {
+  try {
+    const ok = await window.usageWatch.openExternal(url);
+    if (errorNode) errorNode.hidden = ok !== false;
+    return ok !== false;
+  } catch {
+    if (errorNode) errorNode.hidden = false;
+    return false;
+  }
+}
+
+let lastWhatsNewKey = '';
+function renderWhatsNewPage() {
+  if (!els.whatsNewList || !els.whatsNewVersion || !els.whatsNewStatus) return;
+  const u = state.updater || {};
+  const macDmg = isMacDmgUpdate(u);
+  const showMacGuide = isMacDmgGuideVisible(u);
+  const guideWasHidden = els.whatsNewMacDmgGuide ? els.whatsNewMacDmgGuide.hidden : true;
+  const hasUpcoming = Boolean(
+    u.latestVersion && (['available', 'downloading', 'verifying', 'applying'].includes(u.status) || u.status === 'error')
+  );
+  const version = (hasUpcoming ? u.latestVersion : u.currentVersion) || '';
+  setText(els.whatsNewVersion, version ? `v${version}` : '');
+  els.whatsNewVersion.hidden = !version;
+  els.whatsNewVersion.classList.toggle('is-available', hasUpcoming);
+
+  els.whatsNewStatus.classList.remove('is-ok', 'is-error');
+  if (els.btnWhatsNewUpdate) {
+    els.btnWhatsNewUpdate.hidden = true;
+    els.btnWhatsNewUpdate.disabled = false;
+  }
+  if (els.whatsNewProgress) els.whatsNewProgress.hidden = true;
+  if (els.whatsNewMacDmgGuide) els.whatsNewMacDmgGuide.hidden = !showMacGuide;
+
+  if (u.status === 'available') {
+    setText(els.whatsNewStatus, showMacGuide ? 'Replace in Applications' : macDmg ? 'Update available' : 'Ready to install');
+    els.whatsNewStatus.classList.add('is-ok');
+    if (els.btnWhatsNewUpdate && !showMacGuide) {
+      els.btnWhatsNewUpdate.hidden = false;
+      els.btnWhatsNewUpdate.textContent = updateActionLabel(u);
+    }
+  } else if (u.status === 'downloading') {
+    const pct = u.progress?.percent || 0;
+    setText(els.whatsNewStatus, `Downloading · ${pct}%`);
+    if (els.whatsNewProgress && els.whatsNewProgressFill) {
+      els.whatsNewProgress.hidden = false;
+      els.whatsNewProgressFill.style.width = `${pct}%`;
+    }
+    if (els.btnWhatsNewUpdate) {
+      els.btnWhatsNewUpdate.hidden = false;
+      els.btnWhatsNewUpdate.textContent = 'Cancel';
+    }
+  } else if (u.status === 'verifying') {
+    setText(els.whatsNewStatus, `Verifying v${u.latestVersion}…`);
+    if (els.whatsNewProgress && els.whatsNewProgressFill) {
+      els.whatsNewProgress.hidden = false;
+      els.whatsNewProgressFill.style.width = '100%';
+    }
+  } else if (u.status === 'applying') {
+    setText(els.whatsNewStatus, `Restarting with v${u.latestVersion}…`);
+    if (els.whatsNewProgress && els.whatsNewProgressFill) {
+      els.whatsNewProgress.hidden = false;
+      els.whatsNewProgressFill.style.width = '100%';
+    }
+  } else if (u.status === 'error' && hasUpcoming) {
+    setText(els.whatsNewStatus, showMacGuide ? 'Replace in Applications' : macDmg ? 'Update failed' : u.error || 'Update failed.');
+    if (!showMacGuide) els.whatsNewStatus.classList.add('is-error');
+    if (els.btnWhatsNewUpdate) {
+      els.btnWhatsNewUpdate.hidden = false;
+      els.btnWhatsNewUpdate.hidden = showMacGuide;
+      els.btnWhatsNewUpdate.textContent = macDmg ? 'Download' : 'Retry';
+    }
+  } else if (u.status === 'updated' || u.status === 'up-to-date') {
+    setText(els.whatsNewStatus, 'Installed · up to date');
+    els.whatsNewStatus.classList.add('is-ok');
+  } else {
+    setText(els.whatsNewStatus, 'Installed release');
+  }
+
+  if (els.btnWhatsNewGithub) {
+    const label = els.btnWhatsNewGithub.querySelector('span');
+    if (label) setText(label, hasUpcoming && u.releaseUrl ? `View v${u.latestVersion} on GitHub` : 'All releases on GitHub');
+  }
+
+  const items = hasUpcoming ? parseReleaseNotes(u.releaseNotes) :
+    RELEASE_HISTORY.find(([v]) => v === version)?.[1] || [];
+  const key = JSON.stringify([hasUpcoming, version, items]);
+  if (key === lastWhatsNewKey) {
+    if (state.whatsNewOpen && guideWasHidden !== (els.whatsNewMacDmgGuide ? els.whatsNewMacDmgGuide.hidden : true)) {
+      fitSettings();
+    }
+    return;
+  }
+  lastWhatsNewKey = key;
+
+  renderReleaseItems(els.whatsNewList, items);
+  const history = document.getElementById('version-history');
+  history.replaceChildren();
+  for (const [v, notes] of RELEASE_HISTORY) {
+    if (v === version) continue;
+    const heading = document.createElement('h3');
+    heading.textContent = 'v' + v + (v === u.currentVersion ? ' · Installed' : '');
+    const list = document.createElement('ul');
+    list.className = 'whats-new-list';
+    renderReleaseItems(list, notes);
+    history.append(heading, list);
+  }
+  if (state.whatsNewOpen) fitSettings();
+}
+
+function renderReleaseItems(list, items) {
+  list.replaceChildren();
+  for (const item of items) {
+    const meta = WHATS_NEW_KINDS[item.kind] || WHATS_NEW_KINDS.improvement;
+    const li = document.createElement('li');
+    li.className = `whats-new-item is-${item.kind}`;
+    li.dataset.whatsNewKind = item.kind;
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = `whats-new-icon is-${item.kind}`;
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.appendChild(glyph(meta.icon, 14));
+    li.appendChild(iconWrap);
+
+    const copy = document.createElement('div');
+    copy.className = 'whats-new-copy';
+
+    const head = document.createElement('div');
+    head.className = 'whats-new-item-head';
+    const titleText = item.title || meta.fallbackTitle;
+    const titleEl = document.createElement('span');
+    titleEl.className = 'whats-new-item-title';
+    titleEl.textContent = titleText;
+    head.appendChild(titleEl);
+
+    if (meta.badge
+      && titleText.toLowerCase() !== meta.badge.toLowerCase()
+      && titleText.toLowerCase() !== meta.fallbackTitle.toLowerCase()) {
+      const kindEl = document.createElement('span');
+      kindEl.className = `whats-new-kind is-${item.kind}`;
+      kindEl.textContent = meta.badge;
+      head.appendChild(kindEl);
+    }
+    copy.appendChild(head);
+
+    if (item.detail) {
+      const detailEl = document.createElement('p');
+      detailEl.className = 'whats-new-item-detail';
+      detailEl.textContent = item.detail;
+      copy.appendChild(detailEl);
+    }
+
+    li.appendChild(copy);
+    list.appendChild(li);
+  }
+}
+
+function openWhatsNew() {
+  if (!els.whatsNewView) return;
+  if (!state.settingsOpen) setSettingsOpen(true, 'about');
+  state.whatsNewOpen = true;
+  if (els.settingsBody) state.tabScroll[state.activeSettingsTab] = els.settingsBody.scrollTop;
+  els.settingsView.hidden = true;
+  els.whatsNewView.hidden = false;
+  if (els.whatsNewLinkError) els.whatsNewLinkError.hidden = true;
+  if (els.whatsNewBody && els.whatsNewContent) {
+    const gutter = els.whatsNewBody.offsetWidth - els.whatsNewBody.clientWidth;
+    els.whatsNewContent.style.setProperty('--scrollbar-width', gutter + 'px');
+    els.whatsNewBody.scrollTop = 0;
+  }
+  renderWhatsNewPage();
+  fitSettings();
+  els.btnWhatsNewBack?.focus({ preventScroll: true });
+}
+
+function closeWhatsNew({ restoreFocus = true } = {}) {
+  if (!state.whatsNewOpen) return;
+  state.whatsNewOpen = false;
+  if (els.whatsNewView) els.whatsNewView.hidden = true;
+  if (state.settingsOpen) {
+    els.settingsView.hidden = false;
+    if (els.settingsBody) els.settingsBody.scrollTop = state.tabScroll[state.activeSettingsTab] || 0;
+    fitSettings();
+    if (restoreFocus) els.btnReleaseNotes?.focus({ preventScroll: true });
+  }
+}
+
 function renderUpdaterUi() {
   const u = state.updater;
   if (!u) return;
+
+  if (state.macDmgRequestedVersion && !isMacDmgGuideVisible(u)) {
+    state.macDmgRequestedVersion = null;
+  }
+  const macDmg = isMacDmgUpdate(u);
+  const showMacGuide = isMacDmgGuideVisible(u);
+  document.getElementById('mac-manual-update').hidden = !isMacPlatform() || showMacGuide ||
+    !(u.status === 'error' && !macDmg);
+  const aboutGuideWasHidden = els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true;
+  if (els.aboutMacDmgGuide) els.aboutMacDmgGuide.hidden = !showMacGuide;
 
   if (els.appVersion && u.currentVersion) {
     els.appVersion.textContent = `v${u.currentVersion}`;
@@ -3041,7 +3548,7 @@ function renderUpdaterUi() {
     els.btnCheckUpdates.disabled = busy;
     els.btnCheckUpdates.hidden = ['available', 'downloading', 'verifying', 'applying'].includes(u.status) ||
       (u.status === 'error' && Boolean(u.latestVersion));
-    els.btnCheckUpdates.textContent = u.status === 'checking' ? 'Checking...' : 'Check';
+    els.btnCheckUpdates.textContent = u.status === 'checking' ? 'Checking…' : 'Check for updates';
   }
 
   // Settings panel status & button
@@ -3053,14 +3560,19 @@ function renderUpdaterUi() {
     els.btnSettingsUpdate.disabled = false;
 
     if (u.status === 'checking') {
-      els.updaterSettingsMsg.textContent = 'Checking GitHub Releases...';
+      els.updaterSettingsMsg.textContent = 'Checking for updates…';
     } else if (u.status === 'updated' || u.status === 'up-to-date') {
       els.updaterSettingsMsg.textContent = 'Up to date';
       els.updaterSettingsMsg.classList.add('is-ok');
     } else if (u.status === 'available') {
-      els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
-      els.btnSettingsUpdate.hidden = false;
-      els.btnSettingsUpdate.textContent = u.canAutoUpdate ? 'Update & restart' : u.assetKind === 'dmg' ? 'Get DMG' : 'GitHub';
+      if (showMacGuide) {
+        els.updaterSettingsMsg.textContent = 'Replace in Applications';
+        els.updaterSettingsMsg.classList.add('is-ok');
+      } else {
+        els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
+        els.btnSettingsUpdate.hidden = false;
+        els.btnSettingsUpdate.textContent = updateActionLabel(u);
+      }
     } else if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updaterSettingsMsg.textContent = `Downloading · ${pct}%`;
@@ -3074,11 +3586,13 @@ function renderUpdaterUi() {
     } else if (u.status === 'applying') {
       els.updaterSettingsMsg.textContent = `Restarting with v${u.latestVersion}…`;
     } else if (u.status === 'error') {
-      els.updaterSettingsMsg.textContent = u.error || 'Update check failed.';
-      els.updaterSettingsMsg.classList.add('is-error');
+      els.updaterSettingsMsg.textContent = showMacGuide ? 'Replace in Applications' : macDmg ? 'Update failed' : u.error || 'Update check failed.';
+      els.updaterSettingsMsg.dataset.tip = u.error || '';
+      if (!showMacGuide) els.updaterSettingsMsg.classList.add('is-error');
       if (u.latestVersion) {
         els.btnSettingsUpdate.hidden = false;
-        els.btnSettingsUpdate.textContent = 'Retry';
+        els.btnSettingsUpdate.hidden = showMacGuide;
+        els.btnSettingsUpdate.textContent = macDmg ? 'Download' : 'Retry';
       }
     } else {
       els.updaterSettingsMsg.textContent = 'Software updates';
@@ -3088,22 +3602,20 @@ function renderUpdaterUi() {
   // Inline HUD update banner (shown on main view when actionable/in-progress)
   if (!els.updateBanner) return;
   const available = u.status === 'available';
-  const notes = document.getElementById('release-copy');
-  const summary = 'Update from the title bar, hide individual accounts and restore removed providers or agents. Offline resets are marked as estimates.';
-  const upcoming = (u.releaseNotes || '').split('\n')
-    .filter(line => !/full changelog|https?:/i.test(line))
-    .map(line => line.replace(/^#+\s*|\*\*/g, '').trim()).filter(Boolean).join('\n');
-  const version = available ? u.latestVersion : u.currentVersion;
-  setText(notes, 'v' + version + ' · ' + (available ? upcoming || 'A new version of Usage Watch is ready.' : summary));
+  renderWhatsNewPage();
   const dismissed = u.latestVersion && state.config?.ui?.dismissedUpdate === u.latestVersion
     && ['available', 'error'].includes(u.status);
   const pill = document.getElementById('release-pill');
   const update = document.getElementById('pill-update');
   pill.hidden = !available || dismissed || state.settingsOpen;
   if (!pill.hidden) {
-    const action = u.canAutoUpdate ? 'Update' : u.assetKind === 'dmg' ? 'Get DMG' : 'View';
+    const action = u.canAutoUpdate || macDmg ? 'Update' : u.assetKind === 'dmg' ? 'Download' : 'View';
     update.textContent = action + ' · v' + u.latestVersion;
-    update.dataset.tip = u.canAutoUpdate ? 'Update and restart Usage Watch' : 'View update options';
+    update.dataset.tip = u.canAutoUpdate
+      ? 'Update and restart Usage Watch'
+      : macDmg
+        ? 'Download Mac update'
+        : 'View update options';
   }
   const showBanner = !state.settingsOpen && !dismissed && (
     u.status === 'downloading' ||
@@ -3147,15 +3659,36 @@ function renderUpdaterUi() {
       els.btnUpdateAction.hidden = true;
       els.btnUpdateDismiss.hidden = true;
     } else if (u.status === 'error') {
-      els.updateBannerText.textContent = u.error || 'Update failed';
+      els.updateBannerText.textContent = macDmg ? 'Update failed' : u.error || 'Update failed';
       els.updateBannerText.dataset.tip = u.error || '';
-      els.btnUpdateAction.textContent = 'Retry';
+      els.btnUpdateAction.textContent = macDmg ? 'Download' : 'Retry';
     }
   }
 
   if (wasHidden !== els.updateBanner.hidden) {
     updateSpaceAwareLayout();
     scheduleAutoFit();
+  }
+  if (state.settingsOpen && aboutGuideWasHidden !== (els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true)) {
+    fitSettings();
+  }
+}
+
+async function downloadMacInstaller() {
+  if (!isMacPlatform()) return;
+  const u = state.updater || {};
+  const target = u.latestVersion || 'latest';
+  const pinned = /^\d+\.\d+\.\d+$/.test(target) && target !== u.currentVersion;
+  const url = pinned ? MAC_DMG_URL.replace('/latest/download/', '/download/v' + target + '/') : MAC_DMG_URL;
+  if (!state.settingsOpen) {
+    state.tabScroll.about = 0;
+    setSettingsOpen(true, 'about');
+  }
+  const errorNode = state.whatsNewOpen ? els.whatsNewLinkError : document.getElementById('link-error');
+  if (await openMacExternal(url, errorNode)) {
+    state.macDmgRequestedVersion = target;
+    renderUpdaterUi();
+    fitSettings();
   }
 }
 
@@ -3167,15 +3700,22 @@ async function handlePrimaryUpdateAction() {
     renderUpdaterUi();
     return;
   }
+  if (isMacDmgUpdate(u)) return downloadMacInstaller();
   if (u.status === 'error' && !u.canAutoUpdate) {
     await window.usageWatch.checkForUpdates();
     return;
   }
   if (u.status === 'available' || u.status === 'error') {
     if (u.canAutoUpdate) {
-      await window.usageWatch.applyUpdate();
-    } else if (u.assetKind === 'dmg' && u.assetName === 'UsageWatch-macOS.dmg') {
-      await window.usageWatch.openExternal('https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg');
+      if (isMacPlatform() && state.config.ui.dismissedUpdate === u.latestVersion) {
+        rememberNotice({dismissedUpdate:''});
+      }
+      try {
+        await window.usageWatch.applyUpdate();
+      } catch {
+        state.updater = {...u, status:'error', error:'Could not start the update.'};
+        renderUpdaterUi();
+      }
     } else if (u.releaseUrl) {
       await window.usageWatch.openExternal(u.releaseUrl);
     }
@@ -3397,6 +3937,17 @@ function updateSpaceAwareLayout() {
 function measureDesiredWindowHeight() {
   const topH = document.querySelector('.topbar').offsetHeight;
   if (state.settingsOpen) {
+    if (state.whatsNewOpen && els.whatsNewView && !els.whatsNewView.hidden) {
+      const headerH = els.whatsNewHeader ? els.whatsNewHeader.offsetHeight : 35;
+      const contentRectH = els.whatsNewContent ? els.whatsNewContent.getBoundingClientRect().height : 0;
+      const contentScrollH = els.whatsNewContent ? els.whatsNewContent.scrollHeight : 0;
+      const contentH = Math.ceil(Math.max(contentRectH, contentScrollH));
+      const cs = els.whatsNewBody ? getComputedStyle(els.whatsNewBody) : null;
+      const padH = cs ? (parseFloat(cs.paddingTop || '4') + parseFloat(cs.paddingBottom || '12')) : 16;
+      const desired = Math.min(600, topH + headerH + contentH + padH + 4);
+      updateOverflowBar();
+      return desired;
+    }
     const headerH = els.settingsHeader.offsetHeight || 37;
     const tabsH = els.settingsTabs ? els.settingsTabs.offsetHeight : 0;
     const gridRectH = els.settingsGrid ? els.settingsGrid.getBoundingClientRect().height : 0;
@@ -3420,6 +3971,7 @@ function measureDesiredWindowHeight() {
   } else {
     bodyH = Math.ceil(els.loadingState.getBoundingClientRect().height);
   }
+  if (els.accountPrompt.parentNode === els.mainView) bodyH += els.accountPrompt.offsetHeight;
   const desired = topH + bannerH + bodyH + padH + 4;
   updateOverflowBar();
   return desired;
@@ -3507,7 +4059,8 @@ async function runDiscover() {
 function fitSettings() {
   if (!els.subOverlay.hidden) return;
   if (checkoutReturnHeight !== null || !state.settingsOpen || state.config?.ui?.autoFit === false) return;
-  const height = Math.max(480, measureDesiredWindowHeight());
+  const minHeight = state.whatsNewOpen ? 260 : 480;
+  const height = Math.max(minHeight, measureDesiredWindowHeight());
   if (Math.abs(window.innerHeight - height) > 1) {
     window.usageWatch.fitHeight(height, { auto: true, instant: reduceMotion.matches });
   }
@@ -3522,16 +4075,19 @@ function setSettingsOpen(open, targetTab = null) {
     }
   }
   state.settingsOpen = Boolean(open);
+  if (!state.settingsOpen || targetTab) {
+    state.whatsNewOpen = false;
+    if (els.whatsNewView) els.whatsNewView.hidden = true;
+  }
   if (!state.settingsOpen) {
     lastSettingsKey = null;
     state.openTintPicker = null;
     state.tabScroll[state.activeSettingsTab] = els.settingsBody.scrollTop;
-    if (els.availableAccounts) els.availableAccounts.open = false;
     if (els.removedAgents) els.removedAgents.open = false;
     showRescanStatus('');
     showAcpScanStatus('');
   }
-  els.settingsView.hidden = !state.settingsOpen;
+  els.settingsView.hidden = !state.settingsOpen || state.whatsNewOpen;
   els.mainView.hidden = state.settingsOpen;
   els.btnSettings.classList.toggle('is-active', state.settingsOpen);
   const modKey = (window.usageWatch && window.usageWatch.platform === 'darwin') ? '⌘' : 'Ctrl+';
@@ -3589,6 +4145,8 @@ function wireTips() {
     hint.textContent = node.dataset.hint || shortcut || '';
     hint.hidden = !hint.textContent;
     tip.classList.toggle('has-shortcut', Boolean(shortcut));
+    tip.style.left = '0px';
+    tip.style.top = '0px';
     tip.hidden = false;
     node.setAttribute('aria-describedby', tip.id);
     const rect = node.getBoundingClientRect();
@@ -3607,7 +4165,12 @@ function wireTips() {
     if (!node?.dataset.tip || node.closest('.settings-header') || (node.matches('.provider-name,.provider-head-handle') &&
         node.scrollWidth <= node.clientWidth && !node.querySelector('.short-name'))) return;
     target = node;
-    timer = setTimeout(() => show(node), 650);
+    const customDelay = node.dataset.tipDelay !== undefined ? Number(node.dataset.tipDelay) : NaN;
+    const delay = event.type === 'focusin' && Number.isFinite(customDelay)
+      ? 0
+      : Number.isFinite(customDelay) ? customDelay : 650;
+    if (delay <= 0) show(node);
+    else timer = setTimeout(() => show(node), delay);
   }
 
   document.addEventListener('pointerover', enter);
@@ -3638,12 +4201,30 @@ function billingTip(node, sub, editable = true) {
   node.dataset.hint = [sub.estimated ? 'Estimated' : cycle, editable && 'Click to edit'].filter(Boolean).join(' · ');
 }
 
+function pendingQuotaTip(bucket) {
+  if (bucket.expiredWindow) return {tip:'Waiting for the current window', hint:bucket.detail};
+  if (bucket.id === 'gemini-weekly') {
+    return {
+      tip: 'No weekly data from Google',
+      hint: 'Sign in to Antigravity and refresh.'
+    };
+  }
+  return {
+    tip: `${shortenHudBucketLabel(bucket.label) || 'Quota'} data unavailable`,
+    hint: bucket.detail || 'Sign in and refresh.'
+  };
+}
+
 function quotaTip(row, bucket, rate, mode) {
   if (bucket.pendingSync) {
-    row.dataset.tip = bucket.lastVerifiedAt
-      ? 'Last synced ' + resetFormat.format(bucket.lastVerifiedAt) + ' · ' + clockFormat.format(bucket.lastVerifiedAt)
-      : 'Weekly quota unavailable';
-    row.dataset.hint = 'Open Antigravity with this account, then refresh.';
+    if (bucket.lastVerifiedAt) {
+      row.dataset.tip = 'Last synced ' + resetFormat.format(bucket.lastVerifiedAt) + ' · ' + clockFormat.format(bucket.lastVerifiedAt);
+      row.dataset.hint = 'Open Antigravity with this account, then refresh.';
+    } else {
+      const pending = pendingQuotaTip(bucket);
+      row.dataset.tip = pending.tip;
+      row.dataset.hint = pending.hint;
+    }
     return;
   }
   const reset = bucket.resetAt && formatClockTarget(bucket.resetAt);
@@ -3751,17 +4332,12 @@ function wireEvents() {
     });
   }
 
+
   if (els.btnAccountRescan) {
     els.btnAccountRescan.addEventListener('click', async (e) => {
       e.preventDefault();
       e.stopPropagation();
       await runAccountRescan();
-    });
-  }
-
-  if (els.availableAccounts) {
-    els.availableAccounts.addEventListener('toggle', () => {
-      if (state.settingsOpen) fitSettings();
     });
   }
 
@@ -3789,7 +4365,7 @@ function wireEvents() {
   els.btnUpdateAction.addEventListener('click', handlePrimaryUpdateAction);
   document.getElementById('pill-update').onclick = () => {
     if (state.updater?.status !== 'available') return;
-    if (state.updater.canAutoUpdate || state.updater.assetKind === 'dmg') return handlePrimaryUpdateAction();
+    if (state.updater.canAutoUpdate || isMacDmgUpdate(state.updater) || state.updater.assetKind === 'dmg') return handlePrimaryUpdateAction();
     state.tabScroll.about = 0;
     setSettingsOpen(true, 'about');
   };
@@ -3810,14 +4386,48 @@ function wireEvents() {
   }
 
   document.getElementById('restore-advice').onclick = () => rememberNotice({ dismissedAdvice: [] });
-  document.getElementById('release-notes').onclick = event => {
-    const notes = document.getElementById('release-copy');
-    notes.hidden = !notes.hidden;
-    event.currentTarget.setAttribute('aria-expanded', String(!notes.hidden));
-  };
+  if (els.btnReleaseNotes) {
+    els.btnReleaseNotes.addEventListener('click', () => openWhatsNew());
+  }
+  if (els.btnWhatsNewBack) {
+    els.btnWhatsNewBack.addEventListener('click', () => closeWhatsNew());
+  }
+  if (els.btnWhatsNewClose) {
+    els.btnWhatsNewClose.addEventListener('click', () => closeWhatsNew());
+  }
+  if (els.btnWhatsNewUpdate) {
+    els.btnWhatsNewUpdate.addEventListener('click', () => handlePrimaryUpdateAction());
+  }
+  for (const [btn, errNode] of [
+    [els.btnAboutMacPrivacy, document.getElementById('link-error')],
+    [els.btnWhatsNewMacPrivacy, els.whatsNewLinkError]
+  ]) {
+    if (btn) btn.addEventListener('click', () => openMacExternal(MAC_PRIVACY_URL, errNode));
+  }
+  for (const btn of [els.btnAboutMacRedownload, els.btnWhatsNewMacRedownload,
+    document.getElementById('mac-manual-update')]) {
+    btn?.addEventListener('click', downloadMacInstaller);
+  }
+  if (els.btnWhatsNewGithub) {
+    els.btnWhatsNewGithub.addEventListener('click', async () => {
+      const u = state.updater || {};
+      const hasUpcoming = Boolean(
+        u.latestVersion && (['available', 'downloading', 'verifying', 'applying'].includes(u.status) || u.status === 'error')
+      );
+      const url = (hasUpcoming && u.releaseUrl)
+        ? u.releaseUrl
+        : 'https://github.com/Bil8l/usage-watch/releases';
+      try {
+        const ok = await window.usageWatch.openExternal(url);
+        if (els.whatsNewLinkError) els.whatsNewLinkError.hidden = ok;
+      } catch {
+        if (els.whatsNewLinkError) els.whatsNewLinkError.hidden = false;
+      }
+    });
+  }
 
   els.btnScrollMore.addEventListener('click', () => {
-    const scroller = state.settingsOpen ? els.settingsBody : els.mainView;
+    const scroller = state.whatsNewOpen ? els.whatsNewBody : state.settingsOpen ? els.settingsBody : els.mainView;
     if (!scroller) return;
     scroller.scrollBy({ top: Math.max(80, scroller.clientHeight * 0.75), behavior: reduceMotion.matches ? 'instant' : 'smooth' });
   });
@@ -3855,6 +4465,8 @@ function wireEvents() {
   // without necessarily resizing the active tab's content.
   settingsObserver.observe(els.settingsHeader);
   settingsObserver.observe(els.settingsTabs);
+  if (els.whatsNewContent) settingsObserver.observe(els.whatsNewContent);
+  if (els.whatsNewHeader) settingsObserver.observe(els.whatsNewHeader);
 
   // Observe HUD provider list so live provider changes smoothly auto-fit.
   let contentFitTimer = null;
@@ -3939,6 +4551,7 @@ function wireEvents() {
     if (e.key === 'Escape') {
       if (state.openSubModalProvider) closeSubOverlay();
       else if (state.openClaimProvider) closeClaimOverlay();
+      else if (state.whatsNewOpen) closeWhatsNew();
       else if (state.settingsOpen) setSettingsOpen(false);
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
       e.preventDefault();
@@ -3954,6 +4567,7 @@ function wireEvents() {
 
   window.usageWatch.onQuotaUpdate((snap) => {
     state.snapshot = snap;
+    checkLocalSessions();
     state.refreshFailed = false;
     const newActivity = snap?.activity && JSON.stringify(snap.activity) !== JSON.stringify(state.activity);
     if (newActivity) state.activity = snap.activity;
@@ -3993,6 +4607,7 @@ function wireEvents() {
 
   window.usageWatch.onLoadingState((loading) => {
     state.loading = Boolean(loading);
+    flushSessionRefresh();
     if (!els.emptyState.hidden) renderEmptyState();
     els.btnRefresh.classList.toggle('is-loading', state.loading);
     els.btnRefresh.setAttribute('aria-busy', String(state.loading));
@@ -4102,6 +4717,9 @@ async function init() {
   state.snapshot = initial.snapshot || state.snapshot;
   state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
+  checkLocalSessions();
+  window.addEventListener('focus', checkLocalSessions);
+  setInterval(checkLocalSessions, 20000);
   wireProjectLinks(initial.supportUrl);
   wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;

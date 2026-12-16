@@ -214,14 +214,24 @@ pub fn run_hidden_cmd(
 
 pub fn open_external_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
-        return false;
+    #[cfg(target_os = "macos")]
+    if crate::platform::process::is_allowed_macos_privacy_security_url(trimmed) {
+        return Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            || Command::new("/usr/bin/open")
+                .arg(crate::platform::process::MACOS_PRIVACY_SECURITY_FALLBACK_URL)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("https://") && !lower.starts_with("http://") {
-        return false;
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !crate::platform::process::is_allowed_unix_external_url(trimmed, false) {
         return false;
     }
 
@@ -237,6 +247,25 @@ pub fn open_external_url(url: &str) -> bool {
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn unix_open_external_url_blocks_disallowed_schemes() {
+    for blocked in [
+        "",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        crate::platform::process::MACOS_PRIVACY_SECURITY_FALLBACK_URL,
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?extra",
+        "https://example.com/has space",
+    ] {
+        assert!(!open_external_url(blocked));
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(!open_external_url(
+        crate::platform::process::MACOS_PRIVACY_SECURITY_URL
+    ));
 }
 
 #[cfg(not(target_os = "macos"))]

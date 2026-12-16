@@ -103,7 +103,10 @@ jobs:
           mount="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist/UsageWatch-macOS.dmg
           trap 'hdiutil detach "$mount"' EXIT
-          cmp scripts/macos-install.html "$mount/If blocked - Open Anyway.html"
+          test "$(readlink "$mount/Applications")" = /Applications
+          cmp "$binary" "$mount/UsageWatch.app/Contents/MacOS/UsageWatch"
+          cmp "$app/Contents/Info.plist" "$mount/UsageWatch.app/Contents/Info.plist"
+          cmp scripts/macos-install.html "$mount/Open Privacy & Security.html"
           unzip -tq dist/UsageWatch-macOS-app.zip
           "$binary" --probe --json > "$RUNNER_TEMP/probe.json"
           head -c 300 "$RUNNER_TEMP/probe.json"

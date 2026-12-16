@@ -113,6 +113,10 @@ impl CopilotProvider {
     }
 
     pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        self.session(now).map(|(_, item)| item).into_iter().collect()
+    }
+
+    fn session(&self, now: i64) -> Option<(String, DiscoveredLocalAccount)> {
         let mut found: Option<(String, Option<String>, &'static str)> = None;
 
         if let Some(ref tok) = self.explicit_token {
@@ -178,78 +182,26 @@ impl CopilotProvider {
         }
 
         let Some((token, user, source)) = found else {
-            return Vec::new();
+            return None;
         };
         if is_jwt_expired(&token, now) {
-            return Vec::new();
+            return None;
         }
+        let account_key = user.as_ref().map(|login| login.to_ascii_lowercase())
+            .unwrap_or_else(|| crate::utils::short_hash(&token, 32));
         let label = user.unwrap_or_else(|| "GitHub Copilot".to_string());
-        vec![DiscoveredLocalAccount {
+        Some((token, DiscoveredLocalAccount {
             provider_type: "copilot".to_string(),
-            account_key: "default".to_string(),
+            account_key,
             email: None,
             label,
             source_label: source.to_string(),
-        }]
+        }))
     }
 
-    pub fn resolve_token(&self) -> Option<String> {
-        if let Some(ref tok) = self.explicit_token {
-            return Some(tok.clone());
-        }
-
-        for var in ["GITHUB_COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
-            if let Ok(v) = std::env::var(var) {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-
-        // 1. Check github-copilot hosts.json / apps.json
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(ref custom_home) = self.home_dir {
-            dirs.push(user_local_data_root(Some(custom_home)).join("github-copilot"));
-            dirs.push(user_config_root(Some(custom_home)).join("github-copilot"));
-            dirs.push(custom_home.join(".config").join("github-copilot"));
-        } else {
-            let home = home_dir();
-            dirs.push(user_local_data_root(None).join("github-copilot"));
-            dirs.push(user_config_root(None).join("github-copilot"));
-            dirs.push(home.join(".config").join("github-copilot"));
-        }
-
-        for dir in dirs {
-            for file in ["hosts.json", "apps.json"] {
-                let Some(parsed) = read_json_safe(&dir.join(file)) else {
-                    continue;
-                };
-                let Some(entries) = parsed.as_object() else {
-                    continue;
-                };
-                for (_, entry) in entries {
-                    if let Some(tok) = entry
-                        .get_str("oauth_token")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(tok.to_string());
-                    }
-                }
-            }
-        }
-
-        // 2. Fallback: gh CLI auth token (must start with "gh")
-        let out = run_hidden_cmd(Path::new("gh"), &["auth", "token"], None, &[], 2000, false);
-        if out.ok {
-            let gh_tok = out.stdout.trim();
-            if gh_tok.starts_with("gh") {
-                return Some(gh_tok.to_string());
-            }
-        }
-
-        None
+    #[cfg(test)]
+    fn resolve_token(&self) -> Option<String> {
+        self.session(now_ms()).map(|(token, _)| token)
     }
 
     pub fn normalize(data: &Json, meta: &Json, now: i64) -> Option<Json> {
@@ -415,6 +367,21 @@ impl CopilotProvider {
     }
 
     pub fn fetch(&self, force: bool) -> Option<Json> {
+        let (token, account) = self.session(now_ms())?;
+        let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), None);
+        let key = crate::utils::short_hash(&account.account_key, 32);
+        scoped.cache_path = self.cache_dir.join(format!("copilot_usage_{key}.json"));
+        scoped.backoff_path = self.cache_dir.join(format!("copilot_backoff_{key}.json"));
+        let mut card = scoped.fetch_session(force, &token)?;
+        card.set("accountKey", Json::from(account.account_key));
+        card.set("accountLabel", Json::from(account.label));
+        card.set("accountEmail", Json::from(account.email));
+        card.set("accountSource", Json::from(account.source_label));
+        card.set("isActiveAccount", Json::from(true));
+        Some(card)
+    }
+
+    fn fetch_session(&self, force: bool, token: &str) -> Option<Json> {
         let now = now_ms();
 
         let backoff = read_backoff(&self.backoff_path);
@@ -443,7 +410,6 @@ impl CopilotProvider {
             }
         }
 
-        let token = self.resolve_token()?;
         let auth_header = if token.starts_with("gh") {
             format!("token {}", token)
         } else {

@@ -30,8 +30,8 @@ See how much AI usage you have left and when your limits reset. **Usage Watch** 
 ### macOS (11+ · Apple Silicon & Intel Universal)
 1. Open `UsageWatch-macOS.dmg` and drag **Usage Watch** to **Applications**.
 2. Open UsageWatch from Applications. If Apple says it cannot verify UsageWatch, click **Done**. Continue only if you trust the download and have verified its source.
-3. If the disk image includes **If blocked - Open Anyway.html**, double-click it and select **Open Privacy & Security**. You can also open **System Settings → Privacy & Security** directly. Scroll to **Security**, choose **Open Anyway** for UsageWatch, and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
-3. Click the menu bar icon anytime to toggle the widget, or right-click for options. Use `⌘R` to refresh and `⌘P` to pin on top.
+3. If the disk image includes **Open Privacy & Security.html**, double-click it and select **Open Privacy & Security**. You can also open **System Settings → Privacy & Security** directly. Scroll to **Security**, choose **Open Anyway** for UsageWatch, and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
+4. Click the menu bar icon anytime to toggle the widget, or right-click for options. Use `⌘R` to refresh and `⌘P` to pin on top.
 
 ### Linux
 
@@ -120,4 +120,4 @@ Usage Watch is free. If it helps you, you can leave Bil8l a one-time tip.
 
 In GitHub Actions repository secrets, set `MACOS_CERTIFICATE_BASE64` to the base64-encoded Developer ID Application .p12 export including the private key, and `MACOS_CERTIFICATE_PASSWORD` to its export password. Set `APPLE_ID` to the Apple Account email, `APPLE_TEAM_ID` to the matching team ID, and `APPLE_APP_PASSWORD` to an app-specific password. Never commit these values.
 
-Releases include the Mac installer DMG and the in-app updater ZIP. Open the installed copy from Applications. By default, builds use ad hoc signing. macOS may require fresh approval or reject an update. If verification fails, use the DMG. To sign and notarize both packages, run the release workflow with `sign_macos` enabled and the secrets above.
+Default releases include the Mac disk image only. In v1.5.7, choose **Get DMG** in Preferences. Quit Usage Watch, replace the app in Applications and reopen it there. The automatic updater ZIP is included only for signed and notarized releases. To sign and notarize both packages, run the release workflow with `sign_macos` enabled and the secrets above.

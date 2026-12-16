@@ -402,7 +402,7 @@ fn run_poll(
             let wh = win_handle.clone();
             state.post_ui(move || {
                 wh.with_window(|w| {
-                    w.borrow().show_balloon("Usage Watch · Low quota", &content);
+                    w.borrow().show_balloon("Low quota", &content);
                 });
             });
         }
@@ -486,7 +486,7 @@ fn run_subset_refresh(
                 let wh = win_handle.clone();
                 state.post_ui(move || {
                     wh.with_window(|w| {
-                        w.borrow().show_balloon("Usage Watch · Low quota", &content);
+                        w.borrow().show_balloon("Low quota", &content);
                     });
                 });
             }

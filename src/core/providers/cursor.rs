@@ -175,6 +175,10 @@ impl CursorProvider {
     }
 
     pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        self.session(now).map(|(_, item)| item).into_iter().collect()
+    }
+
+    fn session(&self, now: i64) -> Option<(String, DiscoveredLocalAccount)> {
         let mut token_and_email: Option<(String, Option<String>, &'static str)> = None;
 
         if let Some(ref tok) = self.explicit_token {
@@ -207,46 +211,26 @@ impl CursorProvider {
         }
 
         let Some((token, mut email, source)) = token_and_email else {
-            return Vec::new();
+            return None;
         };
         if is_jwt_expired(&token, now) {
-            return Vec::new();
+            return None;
         }
-        if email.is_none() {
-            email = decode_jwt_payload(&token)
-                .and_then(|j| non_empty_str(j.get_str("email")).map(String::from));
-        }
+        let claims = decode_jwt_payload(&token);
+        let subject = claims.as_ref().and_then(|j| non_empty_str(j.get_str("sub")));
+        email = claims.as_ref().and_then(|j| non_empty_str(j.get_str("email")))
+            .map(String::from).or(email);
+        let account_key = subject.or(email.as_deref())
+            .map(|id| crate::utils::short_hash(&id.to_ascii_lowercase(), 32))
+            .unwrap_or_else(|| crate::utils::short_hash(&token, 32));
         let label = format_account_handle(email.as_deref(), None, "Cursor");
-        vec![DiscoveredLocalAccount {
+        Some((token, DiscoveredLocalAccount {
             provider_type: "cursor".to_string(),
-            account_key: "default".to_string(),
+            account_key,
             email,
             label,
             source_label: source.to_string(),
-        }]
-    }
-
-    pub fn resolve_token(&self) -> Option<String> {
-        if let Some(ref tok) = self.explicit_token {
-            return Some(tok.clone());
-        }
-        for var in ["CURSOR_TOKEN", "CURSOR_SESSION_TOKEN"] {
-            if let Ok(v) = std::env::var(var) {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-        for db_path in self.get_db_candidates() {
-            if !db_path.exists() {
-                continue;
-            }
-            if let Some(tok) = extract_token_from_sqlite(&db_path) {
-                return Some(tok);
-            }
-        }
-        None
+        }))
     }
 
     pub fn normalize(data: &Json, meta: &Json, now: i64) -> Option<Json> {
@@ -345,6 +329,20 @@ impl CursorProvider {
     }
 
     pub fn fetch(&self, force: bool) -> Option<Json> {
+        let (token, account) = self.session(now_ms())?;
+        let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), None);
+        let key = crate::utils::short_hash(&account.account_key, 32);
+        scoped.cache_path = self.cache_dir.join(format!("cursor_usage_{key}.json"));
+        let mut card = scoped.fetch_session(force, &token)?;
+        card.set("accountKey", Json::from(account.account_key));
+        card.set("accountLabel", Json::from(account.label));
+        card.set("accountEmail", Json::from(account.email));
+        card.set("accountSource", Json::from(account.source_label));
+        card.set("isActiveAccount", Json::from(true));
+        Some(card)
+    }
+
+    fn fetch_session(&self, force: bool, token: &str) -> Option<Json> {
         let now = now_ms();
 
         if !force {
@@ -363,7 +361,6 @@ impl CursorProvider {
             }
         }
 
-        let token = self.resolve_token()?;
         let auth_header = format!("Bearer {}", token);
         let cookie_header = format!("WorkosCursorSessionToken={}", token);
         let headers = [

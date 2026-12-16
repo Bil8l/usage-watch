@@ -126,6 +126,8 @@ check_dir="$(mktemp -d)"
 /usr/bin/ditto -xk dist/UsageWatch-macOS-app.zip "$check_dir"
 updated="$check_dir/UsageWatch.app"
 codesign --verify --deep --strict "$updated"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$updated/Contents/Info.plist")" == "$VERSION" ]]
+cmp "$BIN" "$updated/Contents/MacOS/UsageWatch"
 if [[ "${SIGN_MACOS:-false}" == true ]]; then
   xcrun stapler validate "$updated"
   spctl --assess --type execute --verbose "$updated"
@@ -136,7 +138,7 @@ rm -rf "$check_dir"
 DMG_STAGE="$(mktemp -d)"
 cp -R "$APP_DIR" "$DMG_STAGE/UsageWatch.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-cp scripts/macos-install.html "$DMG_STAGE/If blocked - Open Anyway.html"
+cp scripts/macos-install.html "$DMG_STAGE/Open Privacy & Security.html"
 rm -f dist/UsageWatch-macOS.dmg
 hdiutil create \
   -volname "Usage Watch" \

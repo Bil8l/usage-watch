@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       sign_macos:
-        description: 'Sign and notarize the Mac app and installer with Apple Developer ID'
+        description: 'Use Apple Developer ID and publish the notarized in-app updater ZIP'
         type: boolean
         default: false
       tag:
@@ -60,7 +60,12 @@ jobs:
           if git show-ref --verify --quiet "refs/tags/$TAG"; then
             [[ "$(git rev-list -n1 "$TAG")" == "$GITHUB_SHA" ]] || exit 1
           fi
-          bash scripts/verify-release.sh release-assets
+          # Older clients select any macOS ZIP automatically. Only offer a
+          # replacement bundle after the notarization checks have passed.
+          if [[ "${{ inputs.sign_macos || false }}" != true ]]; then
+            mv release-assets/UsageWatch-macOS-app.zip "$RUNNER_TEMP/"
+          fi
+          SIGN_MACOS="${{ inputs.sign_macos || false }}" bash scripts/verify-release.sh release-assets
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           ls -lh release-assets/
       - name: Publish GitHub Release
@@ -69,9 +74,14 @@ jobs:
         run: |
           TAG="$RELEASE_TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
-              --target "$GITHUB_SHA" --title "Usage Watch ${TAG}" \
-              --generate-notes
+            echo "A release already exists. Refusing to mix previous Mac assets with this build." >&2
+            exit 1
           fi
+          notes=()
+          if [[ -f "releases/$TAG.md" ]]; then
+            notes=(--notes-file "releases/$TAG.md")
+          else
+            notes=(--generate-notes)
+          fi
+          gh release create "$TAG" release-assets/* \
+            --target "$GITHUB_SHA" --title "Usage Watch ${TAG}" "${notes[@]}"
