@@ -117,7 +117,7 @@
     await capture('widget');
     const mac = window.usageWatch.platform === 'darwin';
     document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: mac, ctrlKey: !mac }));
-    await waitForHeight(480);
+    await waitForHeight(Math.max(480, measureDesiredWindowHeight()));
     check(innerHeight >= 375, 'reopen settings');
     document.getElementById('btn-settings-close').click();
     await waitForHeight(compact);
