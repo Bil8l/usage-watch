@@ -57,4 +57,8 @@ cargo test --locked
 cargo run --locked
 ```
 
-[MIT license](LICENSE) · [Support development](https://ko-fi.com/X8X41GBE8P)
+## Support Usage Watch
+
+[![Support Usage Watch on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/X8X41GBE8P)
+
+[MIT license](LICENSE)
