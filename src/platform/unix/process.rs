@@ -214,13 +214,6 @@ pub fn run_hidden_cmd(
 
 pub fn open_external_url(url: &str) -> bool {
     let trimmed = url.trim();
-    #[cfg(target_os = "macos")]
-    if trimmed == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension" {
-        return Command::new("/usr/bin/open").arg(trimmed).status().is_ok_and(|s| s.success())
-            || Command::new("/usr/bin/open")
-                .arg("x-apple.systempreferences:com.apple.preference.security?General")
-                .status().is_ok_and(|s| s.success());
-    }
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return false;
     }

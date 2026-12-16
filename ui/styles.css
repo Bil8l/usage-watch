@@ -542,6 +542,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .settings-tabs .glyph { display:none }
 .about-title { display:flex; align-items:center; justify-content:space-between; padding:0 3px; font-size:14px }
 .about-title .version-badge { color:var(--muted); font-weight:500; font-size:11px }
+.about-updates { flex-wrap:wrap; background:var(--surface); border:1px solid var(--edge); border-radius:8px }
+.about-updates .glyph { color:var(--accent) }
 .help-links { display:grid; gap:5px }
 .help-links button, #btn-support { width:100%; min-height:36px; border-radius:8px; font-size:12px; font-weight:570; gap:9px }
 .help-links button { display:grid; grid-template-columns:16px 1fr 14px; align-items:center; text-align:left; padding:0 10px; background:var(--surface); border:1px solid var(--edge); color:var(--text) }

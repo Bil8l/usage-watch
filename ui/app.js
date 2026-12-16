@@ -2624,7 +2624,7 @@ function renderUpdaterUi() {
     if (u.status === 'checking') {
       els.updaterSettingsMsg.textContent = 'Checking GitHub Releases...';
     } else if (u.status === 'updated' || u.status === 'up-to-date') {
-      els.updaterSettingsMsg.textContent = `Up to date (v${u.currentVersion})`;
+      els.updaterSettingsMsg.textContent = 'Up to date';
       els.updaterSettingsMsg.classList.add('is-ok');
     } else if (u.status === 'available') {
       els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
@@ -3596,10 +3596,6 @@ async function init() {
   wireEvents();
   const initial = await window.usageWatch.getState();
   if (plat === 'darwin') {
-    const security = document.getElementById('mac-security');
-    security.hidden = false;
-    security.querySelector('button').addEventListener('click', () =>
-      window.usageWatch.openExternal('x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension'));
     if (initial.temporaryMacCopy) {
       document.getElementById('mac-install-note').hidden = false;
       els.checkLogin.disabled = true;
@@ -3611,7 +3607,6 @@ async function init() {
   state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
   wireProjectLinks(initial.supportUrl);
-  document.getElementById('about-version').textContent = initial.updater?.currentVersion ? 'v' + initial.updater.currentVersion : '';
   wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;
   applyConfigToDom(state.config);

@@ -254,26 +254,23 @@
                   <label class="pref-list-label" for="check-login"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#power"/></svg><span id="label-login">Start with Windows</span></label>
                   <input type="checkbox" id="check-login" class="toggle-switch" role="switch" />
                 </div>
-                <div id="mac-security" class="pref-list-row" hidden>
-                  <button type="button" class="btn-small btn-secondary">Open Privacy &amp; Security ↗</button>
-                </div>
-                <div class="pref-list-row">
-                  <div class="pref-update-left">
-                    <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#download"/></svg>Updates <span class="version-badge tabular" id="app-version"></span></span>
-                    <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
-                  </div>
-                  <div class="updater-inline-btns" id="updater-settings-row">
-                    <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
-                    <button type="button" class="btn-discover" id="btn-check-updates">Check</button>
-                  </div>
-                </div>
               </div>
             </div>
           </section>
           <section class="settings-tab-pane" id="tab-pane-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
             <div class="settings-sec">
               <div class="about-project">
-                <div class="about-title"><strong>Usage Watch</strong><span class="version-badge" id="about-version"></span></div>
+                <div class="about-title"><strong>Usage Watch</strong><span class="version-badge tabular" id="app-version"></span></div>
+                <div class="pref-list-row about-updates">
+                  <div class="pref-update-left">
+                    <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#download"/></svg>Updates</span>
+                    <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
+                  </div>
+                  <div class="updater-inline-btns" id="updater-settings-row">
+                    <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
+                    <button type="button" class="btn-discover" id="btn-check-updates" aria-label="Check for updates">Check</button>
+                  </div>
+                </div>
                 <div class="help-links">
                   <button type="button" id="btn-guide"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#book"/></svg><span>Setup guide</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
                   <button type="button" id="btn-issues"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#message"/></svg><span>Report an issue</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
