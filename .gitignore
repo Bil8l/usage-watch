@@ -11,3 +11,5 @@ Thumbs.db
 .impeccable/
 skills-lock.json
 .env
+Launch-UsageWatch.vbs
+__pycache__/

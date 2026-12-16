@@ -1,9 +1,7 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
-*.vbs text eol=crlf
 *.rc text eol=crlf
 
 # Keep GitHub Languages focused on the actual application stack
-Launch-UsageWatch.vbs linguist-detectable=false
 scripts/* linguist-detectable=false
 assets/* linguist-detectable=false
