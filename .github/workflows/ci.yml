@@ -58,26 +58,9 @@ jobs:
             dist/UsageWatch.exe
             dist/UsageWatch.exe.sha256
 
-  test-macos-intel:
-    name: Native UI (macOS Intel)
-    runs-on: macos-15-intel
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: python3 scripts/test-ui.py
-      - run: python3 scripts/test-restart.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ui-macos-intel
-          path: target/ui-snapshots/*.png
-          if-no-files-found: error
-
   build-macos:
     name: macOS (Universal arm64 + x86_64)
-    # Use the other Apple Silicon runner pool on a retry.
-    runs-on: ${{ github.run_attempt == '1' && 'macos-15' || 'macos-26' }}
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,7 +72,7 @@ jobs:
         run: python3 scripts/test-ui.py
       - uses: actions/upload-artifact@v4
         with:
-          name: ui-macos-apple-silicon
+          name: ui-macos-intel
           path: target/ui-snapshots/*.png
           if-no-files-found: error
       - name: Verify updater shutdown and native relaunch
@@ -111,6 +94,7 @@ jobs:
         run: |
           app=dist/UsageWatch.app
           binary="$app/Contents/MacOS/UsageWatch"
+          lipo -info "$binary"
           lipo "$binary" -verify_arch x86_64 arm64
           plutil -lint "$app/Contents/Info.plist"
           test -s "$app/Contents/Resources/AppIcon.icns"
