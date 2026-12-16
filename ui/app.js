@@ -3481,6 +3481,10 @@ function wireEvents() {
   // Observe content rather than the resizing viewport to avoid a feedback loop.
   const settingsObserver = new ResizeObserver(fitSettings);
   settingsObserver.observe(els.settingsGrid);
+  // Crossing the compact breakpoint changes the header, tabs and body padding
+  // without necessarily resizing the active tab's content.
+  settingsObserver.observe(els.settingsHeader);
+  settingsObserver.observe(els.settingsTabs);
 
   // Observe HUD provider list so live provider changes smoothly auto-fit.
   let contentFitTimer = null;
