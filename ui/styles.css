@@ -352,7 +352,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .va-actions, .acp-row-right, .updater-inline-btns { flex: none; gap: 4px }
 .va-nick-input { background: transparent; padding: 0; border: none; border-radius: 2px; font-weight: 570; text-overflow: ellipsis; field-sizing: content; max-width: 100% }
 .va-nick-input::placeholder { color: var(--secondary) }
-.va-email { display: block }
+.va-email { display: block; transition: filter 130ms }
+.acct-email-blur[data-tip]:not([data-tip=""]):not(:hover,.is-revealed) { filter: blur(4px) }
 .acct-email-blur { cursor: pointer }
 .va-single-label { display: block; color: var(--muted) }
 .acp-summary { padding: 10px 12px; line-height: 1.55 }

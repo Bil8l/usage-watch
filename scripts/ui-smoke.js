@@ -107,7 +107,14 @@
         check(!availBox.hidden && availBox.querySelector('.btn-add-account')?.offsetWidth > 0, 'available accounts revealed after scan');
         check(document.getElementById('rescan-status').textContent.includes('1 account found'), 'rescan inline status');
         check(availBox.querySelectorAll('.avail-row').length === 1, 'available account row');
-        check(availBox.querySelector('.acct-email-blur'), 'available account privacy masking');
+        const email = availBox.querySelector('.acct-email-blur');
+        check(email && getComputedStyle(email).filter.startsWith('blur('), 'available email blurred by default');
+        email.click();
+        await sleep(200);
+        check(getComputedStyle(email).filter === 'none' && email.textContent.includes('@'), 'email revealed on click');
+        email.click();
+        await sleep(200);
+        check(getComputedStyle(email).filter.startsWith('blur('), 'email blurred again');
         // Second rescan must never duplicate rows.
         rescanBtn.click();
         for (let t = 0; state.rescanning && t < 50; t++) await sleep(25);

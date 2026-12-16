@@ -80,20 +80,6 @@ function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
-function maskEmail(email) {
-  const s = String(email || '');
-  const at = s.indexOf('@');
-  if (at <= 0) return s;
-  const local = s.slice(0, at);
-  const domain = s.slice(at + 1);
-  const dot = domain.lastIndexOf('.');
-  const maskedLocal = local.length <= 1 ? '*' : local[0] + '•••';
-  const maskedDomain = dot > 0
-    ? domain[0] + '•••' + domain.slice(dot)
-    : (domain.length <= 1 ? '*' : domain[0] + '•••');
-  return maskedLocal + '@' + maskedDomain;
-}
-
 const els = {
   shell: document.getElementById('app-shell'),
   topbarDrag: document.querySelector('.topbar-drag'),
@@ -812,13 +798,10 @@ function renderAvailableAccounts() {
     if (item.email) {
       const emailSpan = document.createElement('span');
       emailSpan.className = 'acct-email-blur va-email';
-      const masked = maskEmail(item.email);
-      emailSpan.textContent = masked;
-      emailSpan.dataset.tip = 'Click to reveal';
+      emailSpan.textContent = item.email;
+      emailSpan.dataset.tip = 'Hover or click to reveal';
       emailSpan.addEventListener('click', () => {
-        const revealed = emailSpan.classList.toggle('is-revealed');
-        emailSpan.textContent = revealed ? item.email : masked;
-        emailSpan.dataset.tip = revealed ? 'Click to hide' : 'Click to reveal';
+        emailSpan.classList.toggle('is-revealed');
       });
       ident.appendChild(emailSpan);
     } else if (item.sourceLabel && item.sourceLabel.toLowerCase() !== primaryText.toLowerCase()) {
@@ -1102,18 +1085,12 @@ function renderAccountsMatrix(cfg) {
         if (emailText) {
           const emailSpan = document.createElement('span');
           emailSpan.className = 'acct-email-blur va-email';
+          emailSpan.textContent = emailText;
+          emailSpan.dataset.tip = acct.email ? 'Hover or click to reveal' : '';
           if (acct.email) {
-            const masked = maskEmail(acct.email);
-            emailSpan.textContent = masked;
-            emailSpan.dataset.tip = 'Click to reveal';
             emailSpan.addEventListener('click', () => {
-              const revealed = emailSpan.classList.toggle('is-revealed');
-              emailSpan.textContent = revealed ? acct.email : masked;
-              emailSpan.dataset.tip = revealed ? 'Click to hide' : 'Click to reveal';
+              emailSpan.classList.toggle('is-revealed');
             });
-          } else {
-            emailSpan.textContent = emailText;
-            emailSpan.dataset.tip = '';
           }
           ident.appendChild(emailSpan);
         }
@@ -3417,6 +3394,10 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.2', [
+    { kind:'fix', title:'Account emails', detail:'Emails are blurred again. Hover to reveal or click to keep them visible.' },
+    { kind:'fix', title:'Windows updates', detail:'Future updates run cleanup without opening a command window.' }
+  ]],
   ['1.6.1', [
     { kind:'feature', title:'Mac updates', detail:'Sparkle checks for new versions and can download and install updates on your Mac.' },
     { kind:'improvement', title:'Update controls', detail:'Check for updates from About or the Mac menu bar.' }

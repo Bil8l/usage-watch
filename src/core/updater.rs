@@ -45,8 +45,6 @@ const APPIMAGE_MOUNT_ENV_VARS: &[&str] = &["APPIMAGE", "APPDIR", "ARGV0", "OWD"]
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Semver {
@@ -674,7 +672,7 @@ fn spawn_update_helper(helper_exe: &Path, handoff_path: &Path, work_dir: &Path) 
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn().map_err(|_| {
@@ -1405,7 +1403,7 @@ fn launch_and_monitor(
 
     #[cfg(windows)]
     {
-        cmd.creation_flags(DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
     let mut child = cmd
@@ -1449,12 +1447,13 @@ fn schedule_self_cleanup(helper_exe: Option<&Path>, work_dir: &Path) {
                     "ping -n 2 127.0.0.1 >nul & del /f /q \"{}\" >nul 2>&1 & rmdir \"{}\" >nul 2>&1",
                     exe_s, dir_s
                 );
+                // DETACHED_PROCESS would override CREATE_NO_WINDOW and let ping open a console.
                 let mut cmd = Command::new("cmd.exe");
                 cmd.raw_arg(format!("/d /s /c \"{}\"", script))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+                    .creation_flags(CREATE_NO_WINDOW);
                 let _ = cmd.spawn();
             }
         }
@@ -1687,6 +1686,23 @@ pub fn run_apply_update_helper(handoff_path: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_removes_helper_after_exit() {
+        let dir = std::env::temp_dir().join(format!("uw cleanup {}", now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("update helper.exe");
+        fs::write(&helper, b"placeholder").unwrap();
+        schedule_self_cleanup(Some(&helper), &dir);
+        for _ in 0..100 {
+            if !dir.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("Update helper directory still exists");
+    }
 
     #[test]
     fn parses_repo_slugs_and_compares_semver() {
