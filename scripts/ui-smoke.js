@@ -272,7 +272,8 @@
     };
     state.config.ui.accountLayout = { antigravity: 'stack' };
     renderProviders();
-    await sleep(60);
+    // Native resize events dismiss tooltips. Hover only after auto-fit settles.
+    await waitForHeight(measureDesiredWindowHeight());
     check(!els.providerList.textContent.includes('Cached'), 'cached badge removed');
     check(els.providerList.querySelector('[data-provider-id="cursor"] .provider-status')?.textContent === 'Offline', 'error status retained');
     check(!els.providerList.textContent.includes('No weekly data from Google'), 'weekly warning not inline');
@@ -280,7 +281,8 @@
     check(livePendingBar && livePendingBar.tabIndex === 0, 'rendered pending weekly bar');
     const tipEl = document.getElementById('control-tip');
     livePendingBar.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
-    await sleep(220);
+    for (let i = 0; tipEl.hidden && i < 40; i++) await sleep(25);
+    await sleep(150);
     const tipRect = tipEl.getBoundingClientRect();
     check(
       !tipEl.hidden &&
