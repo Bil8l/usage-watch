@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://usagewatch.de">
-    <img src="assets/usage-watch.webp" width="760" alt="Sample prompts in Codex and Claude update the active account’s usage alongside Antigravity, GitHub Copilot, and Cursor.">
+    <img src="assets/usage-watch.webp" width="412" alt="Usage Watch refreshing quotas and reset times for Antigravity, two ChatGPT / Codex accounts, Claude, GitHub Copilot, and Cursor.">
   </a>
 </p>
 
