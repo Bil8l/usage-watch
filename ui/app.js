@@ -80,6 +80,20 @@ function setText(node, value) {
   if (node.textContent !== value) node.textContent = value;
 }
 
+function maskEmail(email) {
+  const s = String(email || '');
+  const at = s.indexOf('@');
+  if (at <= 0) return s;
+  const local = s.slice(0, at);
+  const domain = s.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  const maskedLocal = local.length <= 1 ? '*' : local[0] + '•••';
+  const maskedDomain = dot > 0
+    ? domain[0] + '•••' + domain.slice(dot)
+    : (domain.length <= 1 ? '*' : domain[0] + '•••');
+  return maskedLocal + '@' + maskedDomain;
+}
+
 const els = {
   shell: document.getElementById('app-shell'),
   topbarDrag: document.querySelector('.topbar-drag'),
@@ -798,10 +812,13 @@ function renderAvailableAccounts() {
     if (item.email) {
       const emailSpan = document.createElement('span');
       emailSpan.className = 'acct-email-blur va-email';
-      emailSpan.textContent = item.email;
-      emailSpan.dataset.tip = 'Hover or click to reveal';
+      const masked = maskEmail(item.email);
+      emailSpan.textContent = masked;
+      emailSpan.dataset.tip = 'Click to reveal';
       emailSpan.addEventListener('click', () => {
-        emailSpan.classList.toggle('is-revealed');
+        const revealed = emailSpan.classList.toggle('is-revealed');
+        emailSpan.textContent = revealed ? item.email : masked;
+        emailSpan.dataset.tip = revealed ? 'Click to hide' : 'Click to reveal';
       });
       ident.appendChild(emailSpan);
     } else if (item.sourceLabel && item.sourceLabel.toLowerCase() !== primaryText.toLowerCase()) {
@@ -935,11 +952,12 @@ function updateSessions(sessions) {
 function flushSessionRefresh() {
   if (!sessionRefreshPending || state.loading || state.retrying) return;
   sessionRefreshPending = false;
-  refreshQuotas();
+  refreshQuotas(false);
 }
 
-function checkLocalSessions() {
-  if (state.config && Date.now() - lastDiscovery >= 10000) runAccountRescan(true);
+function checkLocalSessions(minIntervalMs = 30000) {
+  if (document.hidden || !state.config) return;
+  if (Date.now() - lastDiscovery >= minIntervalMs) runAccountRescan(true);
 }
 
 async function runAccountRescan(quiet = false) {
@@ -1084,12 +1102,18 @@ function renderAccountsMatrix(cfg) {
         if (emailText) {
           const emailSpan = document.createElement('span');
           emailSpan.className = 'acct-email-blur va-email';
-          emailSpan.textContent = emailText;
-          emailSpan.dataset.tip = acct.email ? 'Hover or click to reveal' : '';
           if (acct.email) {
+            const masked = maskEmail(acct.email);
+            emailSpan.textContent = masked;
+            emailSpan.dataset.tip = 'Click to reveal';
             emailSpan.addEventListener('click', () => {
-              emailSpan.classList.toggle('is-revealed');
+              const revealed = emailSpan.classList.toggle('is-revealed');
+              emailSpan.textContent = revealed ? acct.email : masked;
+              emailSpan.dataset.tip = revealed ? 'Click to hide' : 'Click to reveal';
             });
+          } else {
+            emailSpan.textContent = emailText;
+            emailSpan.dataset.tip = '';
           }
           ident.appendChild(emailSpan);
         }
@@ -1392,7 +1416,7 @@ function applyConfigToDom(cfg) {
     btn.setAttribute('aria-pressed', String(current === val));
   });
 
-  const opPct = Math.round((ui.opacity || 0.96) * 100);
+  const opPct = Math.round((ui.opacity ?? 1) * 100);
   if (els.inputOpacity) els.inputOpacity.value = String(opPct);
   if (els.opacityVal) els.opacityVal.textContent = `${opPct}%`;
   syncOpacityTrack(opPct);
@@ -1496,14 +1520,21 @@ function applyConfigToDom(cfg) {
 }
 
 let lastSync;
-function updateSyncTimestamp() {
+function updateSyncTimestamp(now = Date.now()) {
   const stamp = state.snapshot?.updatedAt;
   if (stamp !== lastSync) {
     lastSync = stamp;
     els.syncMeta.dataset.tip = stamp ? 'Updated at ' + new Date(stamp).toLocaleTimeString() : '';
   }
-  const age = Math.max(0, Math.floor((Date.now() - stamp) / 1000));
-  setText(els.syncMeta, !stamp ? '' : age < 5 ? 'just now' : age < 60 ? age + 's ago' : Math.floor(age / 60) + 'm ago');
+  if (!stamp) {
+    setText(els.syncMeta, '');
+    return null;
+  }
+  const ageMs = Math.max(0, now - stamp);
+  const ageSec = Math.floor(ageMs / 1000);
+  setText(els.syncMeta, ageSec < 60 ? 'just now' : Math.floor(ageSec / 60) + 'm ago');
+  const rem = 60000 - (ageMs % 60000);
+  return rem > 0 ? rem + 50 : 60050;
 }
 
 function computeLivePacePct(resetIso, windowSec, displayMode, now = Date.now()) {
@@ -1573,11 +1604,28 @@ function countVisibleReading(now) {
 }
 
 let nextReset = Infinity;
-// Count focused time locally. Only change the existing feedback link on entry.
-let focusedSeconds = 0;
+// Count focused time locally using focus/blur timestamps (zero background timers).
+let focusedMs = 0;
+let focusStartedAt = (!document.hidden && document.hasFocus()) ? Date.now() : null;
+
+function syncFocusClock() {
+  const active = !document.hidden && document.hasFocus();
+  if (active) {
+    if (focusStartedAt === null) focusStartedAt = Date.now();
+  } else if (focusStartedAt !== null) {
+    focusedMs += Math.max(0, Date.now() - focusStartedAt);
+    focusStartedAt = null;
+  }
+}
+
+function getFocusedSeconds() {
+  const live = focusStartedAt !== null ? Math.max(0, Date.now() - focusStartedAt) : 0;
+  return Math.floor((focusedMs + live) / 1000);
+}
+
 function updateFeedbackInvitation() {
   const label = document.querySelector('#btn-issues span');
-  if (focusedSeconds >= 1200 && !state.config.ui.feedbackInvited) {
+  if (getFocusedSeconds() >= 1200 && !state.config.ui.feedbackInvited) {
     label.textContent = 'Tell us what you think';
     rememberNotice({ feedbackInvited: true });
   } else {
@@ -1609,44 +1657,115 @@ function projectQuota(provider, now) {
   }))};
 }
 
+let countdownTimer = null;
+let inTick = false;
+let lastSubDay = calendarDay();
+const liveNodes = { resets: [], subs: [], tickets: [], paces: [] };
+
+function refreshLiveNodeCache() {
+  liveNodes.resets = Array.from(els.providerList.querySelectorAll('[data-reset-at]'));
+  liveNodes.subs = Array.from(els.providerList.querySelectorAll('[data-sub-ends-at]'));
+  liveNodes.tickets = Array.from(els.providerList.querySelectorAll('[data-ticket-expires-at]'));
+  liveNodes.paces = Array.from(els.providerList.querySelectorAll('[data-pace-reset]'));
+  lastSubDay = calendarDay();
+}
+
+function stopCountdownTimer() {
+  if (countdownTimer !== null) {
+    clearTimeout(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+function scheduleCountdownTick(delayMs) {
+  stopCountdownTimer();
+  if (document.hidden || !Number.isFinite(delayMs)) return;
+  countdownTimer = setTimeout(() => {
+    countdownTimer = null;
+    tickCountdowns();
+  }, Math.max(250, Math.ceil(delayMs)));
+}
+
 function tickCountdowns() {
-  if (document.hidden) return;
-  updateSyncTimestamp();
-  if (state.settingsOpen) return;
-  const now = Date.now();
-  if (now >= nextReset) renderProviders();
-  if (analyticsEnabled) countVisibleReading(now);
-  document.querySelectorAll('[data-reset-at]').forEach((node) => {
-    const iso = node.dataset.resetAt;
-    if (iso) setText(node, formatCountdown(iso, now));
-  });
-  document.querySelectorAll('[data-sub-ends-at]').forEach((node) => {
-    const iso = node.dataset.subEndsAt;
-    if (iso) setText(node, billingCountdown(iso, now));
-  });
-  document.querySelectorAll('[data-ticket-expires-at]').forEach((node) => {
-    const iso = node.dataset.ticketExpiresAt;
-    if (!iso) return;
-    const info = formatTicketExpiry(iso, now);
-    if (!info) return;
-    const expEl = node.querySelector('.reset-ticket-exp');
-    if (expEl) setText(expEl, info.text);
-    node.classList.toggle('is-expiring', info.expiringSoon);
-    node.classList.toggle('is-expiring-urgent', info.urgent);
-  });
-  document.querySelectorAll('[data-pace-reset]').forEach((node) => {
-    const iso = node.dataset.paceReset;
-    const winSec = Number(node.dataset.paceWindow);
-    const mode = node.dataset.paceMode || 'remaining';
-    const pct = computeLivePacePct(iso, winSec, mode, now);
-    if (pct === null || pct <= 0.5 || pct >= 99.5) {
-      if (!node.hidden) node.hidden = true;
-    } else {
-      if (node.hidden) node.hidden = false;
-      const left = pct.toFixed(2) + '%';
-      if (parseFloat(node.style.left) !== parseFloat(left)) node.style.left = left;
+  stopCountdownTimer();
+  if (document.hidden || inTick) return;
+  inTick = true;
+  try {
+    const now = Date.now();
+    let nextDelay = Infinity;
+    const syncDelay = updateSyncTimestamp(now);
+    if (syncDelay !== null) nextDelay = Math.min(nextDelay, syncDelay);
+
+    if (state.settingsOpen) {
+      if (Number.isFinite(nextDelay)) scheduleCountdownTick(nextDelay);
+      return;
     }
-  });
+
+    if (now >= nextReset) renderProviders();
+    if (Number.isFinite(nextReset)) {
+      nextDelay = Math.min(nextDelay, Math.max(250, nextReset - now + 50));
+    }
+    if (analyticsEnabled) countVisibleReading(now);
+
+    for (const node of liveNodes.resets) {
+      const iso = node.dataset.resetAt;
+      if (!iso) continue;
+      setText(node, formatCountdown(iso, now));
+      const targetMs = Number(node.dataset.resetMs);
+      if (Number.isFinite(targetMs)) {
+        const diffMs = targetMs - now;
+        if (diffMs > 0 && diffMs <= 60000) {
+          nextDelay = Math.min(nextDelay, 1000);
+        } else if (diffMs > 60000) {
+          const rem = diffMs % 60000;
+          nextDelay = Math.min(nextDelay, rem > 0 ? rem + 50 : 60050);
+        }
+      }
+    }
+
+    const today = calendarDay(now);
+    if (today !== lastSubDay) {
+      lastSubDay = today;
+      for (const node of liveNodes.subs) {
+        const iso = node.dataset.subEndsAt;
+        if (iso) setText(node, billingCountdown(iso, now));
+      }
+    }
+
+    for (const node of liveNodes.tickets) {
+      const iso = node.dataset.ticketExpiresAt;
+      if (!iso) continue;
+      const info = formatTicketExpiry(iso, now);
+      if (!info) continue;
+      const expEl = node.querySelector('.reset-ticket-exp');
+      if (expEl) setText(expEl, info.text);
+      node.classList.toggle('is-expiring', info.expiringSoon);
+      node.classList.toggle('is-expiring-urgent', info.urgent);
+      nextDelay = Math.min(nextDelay, 60000);
+    }
+
+    for (const node of liveNodes.paces) {
+      const iso = node.dataset.paceReset;
+      const winSec = Number(node.dataset.paceWindow);
+      const mode = node.dataset.paceMode || 'remaining';
+      const pct = computeLivePacePct(iso, winSec, mode, now);
+      if (pct === null || pct <= 0.5 || pct >= 99.5) {
+        if (!node.hidden) node.hidden = true;
+      } else {
+        if (node.hidden) node.hidden = false;
+        const rounded = String(Math.round(pct));
+        if (node.dataset.paceRounded !== rounded) {
+          node.dataset.paceRounded = rounded;
+          node.style.left = rounded + '%';
+        }
+        nextDelay = Math.min(nextDelay, 60000);
+      }
+    }
+
+    if (Number.isFinite(nextDelay)) scheduleCountdownTick(nextDelay);
+  } finally {
+    inTick = false;
+  }
 }
 
 function openSubOverlay(providerId, accountKey = null, allowOverSettings = false) {
@@ -2138,6 +2257,8 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
       reset.textContent = 'Last seen';
     } else if (b.resetAt) {
       reset.dataset.resetAt = b.resetAt;
+      const resetMs = Date.parse(b.resetAt);
+      if (Number.isFinite(resetMs)) reset.dataset.resetMs = String(resetMs);
       reset.textContent = formatCountdown(b.resetAt, now);
     } else if (rate && rate.compactEta) {
       reset.classList.add('is-est');
@@ -2213,7 +2334,9 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
         if (pacePct === null || pacePct <= 0.5 || pacePct >= 99.5) {
           pace.hidden = true;
         } else {
-          pace.style.left = `${pacePct.toFixed(2)}%`;
+          const rounded = String(Math.round(pacePct));
+          pace.dataset.paceRounded = rounded;
+          pace.style.left = rounded + '%';
         }
         track.appendChild(pace);
       }
@@ -2249,6 +2372,8 @@ function summarizeSectionLowest(sec, displayMode) {
 
 function isAccountWorking(prov, provAct) {
   if (!provAct || !provAct.working) return false;
+  if ((prov.providerType || prov.id) === 'antigravity' &&
+      (prov.status !== 'live' || !prov.accountKey || !Array.isArray(provAct.activeAccountKeys))) return false;
   if (Array.isArray(provAct.activeAccountKeys) && prov.accountKey) {
     return provAct.activeAccountKeys.includes(String(prov.accountKey).toLowerCase());
   }
@@ -2302,6 +2427,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   entity.dataset.providerType = pType;
   entity.dataset.providerName = prov.name;
   entity.dataset.isActiveAccount = String(prov.isActiveAccount !== false);
+  entity.dataset.readingStatus = prov.status || '';
 
   // For multi-account groups, each equal tile gets a top-left drag grip handle + identity row.
   // Drag onto left/right edge for side-by-side grid, or top/bottom edge for vertical stack!
@@ -2538,33 +2664,21 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
 function setSecondaryOpen(open) {
   const toggles = [...els.providerList.querySelectorAll('.secondary-toggle')];
   const bodies = toggles.map(btn => btn.nextElementSibling);
-  const from = bodies.map(body => body.getBoundingClientRect().height);
   toggles.forEach((btn, i) => {
     btn.classList.toggle('is-expanded', open);
     btn.setAttribute('aria-expanded', String(open));
     const meta = btn.querySelector('.secondary-toggle-meta');
     meta.hidden = open || !meta.textContent;
     const body = bodies[i];
-    body.getAnimations().forEach(animation => animation.cancel());
     body.classList.toggle('is-open', open);
     body.inert = !open;
   });
   state.config.ui.showSecondarySections = open;
   if (!bodies.length || state.settingsOpen) return;
-
-  // Measure the final layout once, including unequal grid columns and stacked accounts.
-  // Start resizing the native window and revealing the content on the same frame.
-  const to = bodies.map(body => body.getBoundingClientRect().height);
   requestFitHeight(true);
-  if (reduceMotion.matches || document.documentElement.classList.contains('keyboard')) return;
-  bodies.forEach((body, i) => {
-    body.animate([{ height: from[i] + 'px', opacity: from[i] ? 1 : 0 },
-      { height: to[i] + 'px', opacity: open ? 1 : 0 }],
-      { duration: 150, easing: 'cubic-bezier(.22,.76,.2,1)' });
-  });
 }
 
-const cardKeys = new WeakMap();
+const cardMeta = new WeakMap();
 
 // Only compare fields rendered by the HUD. Timestamps and derived rate estimates
 // change on every poll even when the displayed account is identical.
@@ -2575,9 +2689,154 @@ function accountView(p) {
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map(s => [s.id, s.label, s.buckets?.map(b => [
       b.id, b.label, b.remainingPct, b.usedPct, b.blockedBy, b.detail, b.unlimited, b.pendingSync, b.pendingSync && b.lastVerifiedAt,
-      b.resetAt, b.estimatedReset, b.rate && [b.rate.summary, b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
-        b.rate.windowSeconds, b.rate.divisions, b.rate.idealUsedPct]
+      b.resetAt, b.estimatedReset, b.expiredWindow, b.rate && [b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
+        b.rate.windowSeconds, b.rate.divisions, b.rate.shortNote]
     ])])];
+}
+
+function accountStructure(p, perfectRateEnabled) {
+  const sub = p.subscription;
+  return [p.id, p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
+    p.isActiveAccount, p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
+      sub.willRenew, sub.actionUrl, sub.detail],
+    p.sections?.map((s, si) => [s.id || si, s.label, s.buckets?.map(b => {
+      const hasNumericPct = b.remainingPct !== null && b.remainingPct !== undefined;
+      const isPendingEmpty = b.pendingSync === true && !hasNumericPct;
+      const showBarTrack = hasNumericPct || b.pendingSync === true;
+      const rate = perfectRateEnabled ? b.rate : null;
+      const hasPace = Boolean(rate && rate.mode === 'timed' && !b.blockedBy && b.resetAt && rate.windowSeconds);
+      const hasDetail = Boolean(b.blockedBy || (b.pendingSync ? '' : (b.detail || '')));
+      return [b.id || b.label, b.label, hasNumericPct, isPendingEmpty, showBarTrack,
+        Boolean(b.unlimited), Boolean(b.blockedBy), rate?.divisions || 0, hasPace, hasDetail];
+    })])];
+}
+
+function patchCardInPlace(card, grp, displayMode, perfectRateEnabled, now) {
+  const entities = card.querySelectorAll('.account-entity');
+  if (entities.length !== grp.accounts.length) return false;
+  const showSecondary = Boolean(state.config?.ui?.showSecondarySections);
+
+  for (let ai = 0; ai < grp.accounts.length; ai++) {
+    const prov = grp.accounts[ai];
+    const entity = entities[ai];
+    if (entity.dataset.accountCardId !== prov.id) return false;
+    const sections = prov.sections || [];
+    const secEls = entity.querySelectorAll('.section-block');
+    if (secEls.length !== sections.length) return false;
+
+    for (let si = 0; si < sections.length; si++) {
+      const sec = sections[si];
+      const secEl = secEls[si];
+      if (sections.length > 1 && si > 0) {
+        const metaSpan = secEl.querySelector('.secondary-toggle-meta');
+        if (metaSpan) {
+          const summaryPct = summarizeSectionLowest(sec, displayMode);
+          setText(metaSpan, summaryPct || '');
+          metaSpan.hidden = !summaryPct || showSecondary;
+        }
+      }
+      const buckets = sec.buckets || [];
+      const rows = secEl.querySelectorAll('.bucket-row');
+      if (rows.length !== buckets.length) return false;
+
+      for (let bi = 0; bi < buckets.length; bi++) {
+        const b = buckets[bi];
+        const row = rows[bi];
+        const hasNumericPct = b.remainingPct !== null && b.remainingPct !== undefined;
+        const isPendingEmpty = b.pendingSync === true && !hasNumericPct;
+        const rate = perfectRateEnabled ? b.rate : null;
+
+        if (!isPendingEmpty) {
+          quotaTip(row, b, rate, displayMode);
+        } else {
+          delete row.dataset.tip;
+          delete row.dataset.hint;
+        }
+
+        const reset = row.querySelector('.bucket-reset');
+        if (!reset) return false;
+        delete row.dataset.estimated;
+        delete reset.dataset.resetAt;
+        delete reset.dataset.resetMs;
+        reset.classList.remove('is-est');
+        if (b.estimatedReset) {
+          row.dataset.estimated = 'true';
+          setText(reset, 'Est.');
+          row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
+        } else if (b.expiredWindow) {
+          setText(reset, 'Reset');
+        } else if (b.pendingSync && b.lastVerifiedAt) {
+          row.dataset.estimated = 'true';
+          setText(reset, 'Last seen');
+        } else if (b.resetAt) {
+          reset.dataset.resetAt = b.resetAt;
+          const resetMs = Date.parse(b.resetAt);
+          if (Number.isFinite(resetMs)) reset.dataset.resetMs = String(resetMs);
+          setText(reset, formatCountdown(b.resetAt, now));
+        } else if (rate && rate.compactEta) {
+          reset.classList.add('is-est');
+          setText(reset, rate.compactEta);
+        } else {
+          setText(reset, '');
+        }
+
+        const pctEl = row.querySelector('.bucket-pct');
+        if (!pctEl) return false;
+        const lvl = getLevelClass(b.remainingPct, b.blockedBy, b.unlimited);
+        pctEl.className = `bucket-pct ${lvl}${isPendingEmpty ? ' is-pending' : ''}`;
+        if (b.unlimited) {
+          setText(pctEl, 'Unlim');
+        } else if (isPendingEmpty) {
+          const pendingTip = pendingQuotaTip(b);
+          setText(pctEl, 'N/A');
+          pctEl.dataset.tip = pendingTip.tip;
+          pctEl.dataset.hint = pendingTip.hint;
+          pctEl.dataset.tipDelay = '150';
+        } else if (!hasNumericPct) {
+          setText(pctEl, b.detail ? 'OK' : '--');
+        } else {
+          const shownVal = displayMode === 'used' ? b.usedPct : b.remainingPct;
+          setText(pctEl, formatPct(shownVal));
+        }
+
+        if (hasNumericPct) {
+          const fill = row.querySelector('.meter-fill');
+          if (!fill) return false;
+          fill.className = `meter-fill ${lvl}${b.blockedBy ? ' is-gated' : ''}`;
+          const barVal = displayMode === 'used' ? b.usedPct : b.remainingPct;
+          const nextWidth = `${Math.max(0, Math.min(100, barVal))}%`;
+          if (fill.style.width !== nextWidth) fill.style.width = nextWidth;
+        }
+
+        const pace = row.querySelector('.meter-pace');
+        if (pace && rate && rate.mode === 'timed' && !b.blockedBy && b.resetAt && rate.windowSeconds) {
+          pace.className = `meter-pace${rate.paceStatus === 'fast' ? ' is-fast' : rate.paceStatus === 'exhausted' ? ' is-exhausted' : ''}`;
+          pace.dataset.paceReset = b.resetAt;
+          pace.dataset.paceWindow = String(rate.windowSeconds);
+          pace.dataset.paceMode = displayMode;
+          const pacePct = computeLivePacePct(b.resetAt, rate.windowSeconds, displayMode, now);
+          if (pacePct === null || pacePct <= 0.5 || pacePct >= 99.5) {
+            if (!pace.hidden) pace.hidden = true;
+          } else {
+            if (pace.hidden) pace.hidden = false;
+            const rounded = String(Math.round(pacePct));
+            if (pace.dataset.paceRounded !== rounded) {
+              pace.dataset.paceRounded = rounded;
+              pace.style.left = rounded + '%';
+            }
+          }
+        }
+
+        const subText = b.blockedBy || (b.pendingSync ? '' : (b.detail || ''));
+        const detail = row.querySelector('.bucket-detail');
+        if (detail) {
+          detail.className = `bucket-detail${b.blockedBy ? ' is-gated' : ''}`;
+          setText(detail, subText);
+        }
+      }
+    }
+  }
+  return true;
 }
 
 function meterKey(fill) {
@@ -2735,13 +2994,13 @@ function renderEmptyState() {
   els.btnEmptyRetry.textContent = busy ? 'Checking…' : state.refreshFailed ? 'Try again' : 'Refresh';
 }
 
-async function refreshQuotas() {
+async function refreshQuotas(manual = true) {
   if (state.retrying || state.loading) return;
   state.retrying = true;
   state.refreshFailed = false;
   renderEmptyState();
   try {
-    const snapshot = await window.usageWatch.refresh(true);
+    const snapshot = await window.usageWatch.refresh(true, manual);
     if (!Array.isArray(snapshot?.providers)) throw new Error('Missing quota snapshot');
     state.snapshot = snapshot;
   } catch {
@@ -2777,6 +3036,7 @@ function renderProviders() {
     els.providerList.hidden = true;
     els.emptyState.hidden = false;
     els.providerList.replaceChildren();
+    refreshLiveNodeCache();
     if (!els.accountPrompt.hidden) renderAccountPrompt();
     renderClaimOverlay();
     updateOverflowBar();
@@ -2819,6 +3079,7 @@ function renderProviders() {
 
   const now = Date.now();
   nextReset = Infinity;
+  let patchedAny = false;
   for (const grp of groups) {
     grp.accounts = grp.accounts.map(p => projectQuota(p, now));
     // Apply user's persisted drag-and-drop account order within this provider
@@ -2844,9 +3105,22 @@ function renderProviders() {
     const hasTint = Boolean(provTint);
     const old = previous.get(grp.providerType);
     const adviceHidden = state.config?.ui?.dismissedAdvice?.includes(grp.providerType) || false;
-    const key = JSON.stringify([grp.accounts.map(accountView), acctLayoutMode, provTint, displayMode, adviceHidden,
-      perfectRateEnabled, subscriptionDueEnabled, groups.length > 1, providerMarks[grp.providerType] ? null : grp.iconSvg]);
-    if (old && (cardKeys.get(old) === key || old.querySelector('.hud-inline-nick:focus'))) {
+    const advice = !adviceHidden && computeSwitchAdvice(grp.accounts);
+    const provLabel = state.config?.ui?.providerLabels?.[grp.providerType] || '';
+    const sharedMeta = [acctLayoutMode, provTint, provLabel, displayMode, adviceHidden,
+      advice ? [advice.urgent, advice.text] : null,
+      perfectRateEnabled, subscriptionDueEnabled, groups.length > 1,
+      providerMarks[grp.providerType] ? null : grp.iconSvg];
+    const dataKey = JSON.stringify([grp.accounts.map(accountView), sharedMeta]);
+    const structureKey = JSON.stringify([grp.accounts.map(p => accountStructure(p, perfectRateEnabled)), sharedMeta]);
+    const prevMeta = old && cardMeta.get(old);
+    if (old && (prevMeta?.dataKey === dataKey || old.querySelector('.hud-inline-nick:focus'))) {
+      nextCards.push(old);
+      continue;
+    }
+    if (old && prevMeta?.structureKey === structureKey && patchCardInPlace(old, grp, displayMode, perfectRateEnabled, now)) {
+      prevMeta.dataKey = dataKey;
+      patchedAny = true;
       nextCards.push(old);
       continue;
     }
@@ -3042,7 +3316,6 @@ function renderProviders() {
     head.appendChild(headRight);
     card.appendChild(head);
 
-    const advice = !adviceHidden && computeSwitchAdvice(grp.accounts);
     if (advice) {
       const banner = document.createElement('div');
       banner.className = `switch-advice-banner${advice.urgent ? '' : ' is-ok'}`;
@@ -3081,7 +3354,7 @@ function renderProviders() {
         card.removeEventListener('animationend', entered);
       });
     }
-    cardKeys.set(card, key);
+    cardMeta.set(card, { structureKey, dataKey });
     nextCards.push(card);
     animateMeters(old, card);
   }
@@ -3113,6 +3386,7 @@ function renderProviders() {
     changed = true;
   });
   while (els.providerList.childElementCount > nextCards.length) els.providerList.lastElementChild.remove();
+  if (changed || patchedAny) refreshLiveNodeCache();
   if (!els.accountPrompt.hidden) renderAccountPrompt();
   if (changed && state.openClaimProvider) renderClaimOverlay();
   if (changed) {
@@ -3127,6 +3401,7 @@ function renderProviders() {
     }
     scheduleAutoFit();
   }
+  if (!document.hidden && !inTick && (changed || patchedAny)) tickCountdowns();
 }
 
 function formatBytesMb(bytes) {
@@ -3512,7 +3787,7 @@ function openWhatsNew() {
     els.whatsNewContent.style.setProperty('--scrollbar-width', gutter + 'px');
     els.whatsNewBody.scrollTop = 0;
   }
-  renderWhatsNewPage();
+  if (state.whatsNewOpen) renderWhatsNewPage();
   fitSettings();
   els.btnWhatsNewBack?.focus({ preventScroll: true });
 }
@@ -3521,6 +3796,10 @@ function closeWhatsNew({ restoreFocus = true } = {}) {
   if (!state.whatsNewOpen) return;
   state.whatsNewOpen = false;
   if (els.whatsNewView) els.whatsNewView.hidden = true;
+  if (els.whatsNewList) els.whatsNewList.replaceChildren();
+  const history = document.getElementById('version-history');
+  if (history) history.replaceChildren();
+  lastWhatsNewKey = '';
   if (state.settingsOpen) {
     els.settingsView.hidden = false;
     if (els.settingsBody) els.settingsBody.scrollTop = state.tabScroll[state.activeSettingsTab] || 0;
@@ -3541,7 +3820,11 @@ function renderUpdaterUi() {
   document.getElementById('mac-manual-update').hidden = u.sparkleLab || !isMacPlatform() || showMacGuide ||
     !(u.status === 'error' && !macDmg);
   const aboutGuideWasHidden = els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true;
-  if (els.aboutMacDmgGuide) els.aboutMacDmgGuide.hidden = !showMacGuide;
+  if (els.aboutMacDmgGuide) {
+    const macRecovery = isMacPlatform() && !u.sparkleLab && u.status === 'error';
+    els.aboutMacDmgGuide.hidden = !showMacGuide && !macRecovery;
+    els.btnAboutMacRedownload.hidden = !showMacGuide;
+  }
 
   if (els.appVersion && u.currentVersion) {
     els.appVersion.textContent = `v${u.currentVersion}`;
@@ -3606,7 +3889,7 @@ function renderUpdaterUi() {
   // Inline HUD update banner (shown on main view when actionable/in-progress)
   if (!els.updateBanner) return;
   const available = u.status === 'available';
-  renderWhatsNewPage();
+  if (state.whatsNewOpen) renderWhatsNewPage();
   const dismissed = u.latestVersion && state.config?.ui?.dismissedUpdate === u.latestVersion
     && ['available', 'error'].includes(u.status);
   const pill = document.getElementById('release-pill');
@@ -3735,7 +4018,9 @@ function applyActivityToDom() {
     const isActiveAcc = entity.dataset.isActiveAccount !== 'false';
     const acctKey = entity.dataset.accountKey || '';
     const act = activity[pType];
-    const isWorking = isAccountWorking({ accountKey: acctKey, isActiveAccount: isActiveAcc }, act);
+    const isWorking = isAccountWorking({
+      providerType: pType, status: entity.dataset.readingStatus, accountKey: acctKey, isActiveAccount: isActiveAcc
+    }, act);
     entity.classList.toggle('is-working', isWorking);
 
     const dot = entity.querySelector('.account-head .working-dot');
@@ -4104,6 +4389,7 @@ function setSettingsOpen(open, targetTab = null) {
     els.settingsGrid.style.setProperty('--scrollbar-width', gutter + 'px');
     applyConfigToDom(state.config);
     setActiveSettingsTab(targetTab || state.activeSettingsTab || 'accounts');
+    if (changingView) checkLocalSessions(30000);
   }
   if (!state.settingsOpen) tickCountdowns();
   if (document.documentElement.classList.contains('keyboard')) {
@@ -4134,9 +4420,13 @@ function wireTips() {
   tip.append(heading, hint);
   let timer;
   let target;
+  const observer = new MutationObserver(() => {
+    if (target && !target.isConnected) hide();
+  });
 
   function hide() {
     clearTimeout(timer);
+    observer.disconnect();
     tip.hidden = true;
     if (target?.getAttribute('aria-describedby') === tip.id) target.removeAttribute('aria-describedby');
     target = null;
@@ -4153,6 +4443,7 @@ function wireTips() {
     tip.style.top = '0px';
     tip.hidden = false;
     node.setAttribute('aria-describedby', tip.id);
+    observer.observe(els.shell, { childList: true, subtree: true });
     const rect = node.getBoundingClientRect();
     const width = tip.offsetWidth;
     const height = tip.offsetHeight;
@@ -4189,9 +4480,6 @@ function wireTips() {
   }
   window.addEventListener('blur', hide);
   window.addEventListener('resize', hide);
-  new MutationObserver(() => {
-    if (target && !target.isConnected) hide();
-  }).observe(els.shell, { childList: true, subtree: true });
 }
 
 function billingTip(node, sub, editable = true) {
@@ -4282,15 +4570,86 @@ function wireEvents() {
     for (const animation of document.getAnimations()) animation.cancel();
     scheduleAutoFit();
   });
+  let lastActivityJson = '';
+  const pendingHidden = {
+    quota: false,
+    activity: false,
+    config: false,
+    updater: false,
+    acp: false,
+    loading: false,
+    configEnabledFit: false,
+    configSecondaryChanged: false
+  };
+
+  function applyLoadingToDom() {
+    flushSessionRefresh();
+    if (!els.emptyState.hidden) renderEmptyState();
+    els.btnRefresh.classList.toggle('is-loading', state.loading);
+    els.btnRefresh.setAttribute('aria-busy', String(state.loading));
+  }
+
+  function flushPendingWhenVisible() {
+    if (document.hidden) return;
+    if (pendingHidden.config && state.config) {
+      const enabledFit = pendingHidden.configEnabledFit;
+      const secondaryChanged = pendingHidden.configSecondaryChanged;
+      pendingHidden.config = false;
+      pendingHidden.configEnabledFit = false;
+      pendingHidden.configSecondaryChanged = false;
+      if (secondaryChanged) setSecondaryOpen(Boolean(state.config.ui.showSecondarySections));
+      applyConfigToDom(state.config);
+      renderUpdaterUi();
+      renderProviders();
+      if (enabledFit) { lastFittedHeight = null; fitSettings(); scheduleAutoFit(); }
+      pendingHidden.quota = false;
+      pendingHidden.updater = false;
+    }
+    if (pendingHidden.quota) {
+      pendingHidden.quota = false;
+      renderProviders();
+      if (state.availableAccounts.length > 0) renderAvailableAccounts();
+      if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
+        applyConfigToDom(state.config);
+      }
+    }
+    if (pendingHidden.activity) {
+      pendingHidden.activity = false;
+      applyActivityToDom();
+    }
+    if (pendingHidden.updater) {
+      pendingHidden.updater = false;
+      renderUpdaterUi();
+    }
+    if (pendingHidden.acp) {
+      pendingHidden.acp = false;
+      renderAcpSection();
+    }
+    if (pendingHidden.loading) {
+      pendingHidden.loading = false;
+      applyLoadingToDom();
+    }
+  }
+
+  document.documentElement.classList.toggle('is-hidden', document.hidden);
+  window.addEventListener('focus', syncFocusClock);
+  window.addEventListener('blur', syncFocusClock);
   document.addEventListener('visibilitychange', () => {
+    document.documentElement.classList.toggle('is-hidden', document.hidden);
+    syncFocusClock();
+    if (document.hidden) {
+      stopCountdownTimer();
+      return;
+    }
+    flushPendingWhenVisible();
     tickCountdowns();
-    if (!document.hidden && initialFitPending) scheduleAutoFit();
+    if (initialFitPending) scheduleAutoFit();
   });
   document.addEventListener('keydown', () => document.documentElement.classList.add('keyboard'), true);
   document.addEventListener('pointerdown', () => document.documentElement.classList.remove('keyboard'), true);
   els.btnPin.addEventListener('click', () => window.usageWatch.togglePin());
 
-  els.btnRefresh.addEventListener('click', refreshQuotas);
+  els.btnRefresh.addEventListener('click', () => refreshQuotas());
 
   els.btnSettings.addEventListener('click', () => {
     setSettingsOpen(!state.settingsOpen);
@@ -4571,11 +4930,23 @@ function wireEvents() {
 
   window.usageWatch.onQuotaUpdate((snap) => {
     state.snapshot = snap;
-    checkLocalSessions();
     state.refreshFailed = false;
-    const newActivity = snap?.activity && JSON.stringify(snap.activity) !== JSON.stringify(state.activity);
-    if (newActivity) state.activity = snap.activity;
+    let newActivity = false;
+    if (snap?.activity) {
+      const nextJson = JSON.stringify(snap.activity);
+      if (nextJson !== lastActivityJson) {
+        lastActivityJson = nextJson;
+        state.activity = snap.activity;
+        newActivity = true;
+      }
+    }
+    if (document.hidden) {
+      pendingHidden.quota = true;
+      if (newActivity) pendingHidden.activity = true;
+      return;
+    }
     renderProviders();
+    if (!state.updater?.sparkleLab) checkLocalSessions(45000);
     if (newActivity) applyActivityToDom();
     if (state.availableAccounts.length > 0) renderAvailableAccounts();
     if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
@@ -4584,12 +4955,24 @@ function wireEvents() {
   });
 
   window.usageWatch.onActivityUpdate((activity) => {
-    state.activity = activity || {};
+    const next = activity || {};
+    const nextJson = JSON.stringify(next);
+    if (nextJson === lastActivityJson) return;
+    lastActivityJson = nextJson;
+    state.activity = next;
+    if (document.hidden) {
+      pendingHidden.activity = true;
+      return;
+    }
     applyActivityToDom();
   });
 
   window.usageWatch.onUpdaterState((updaterState) => {
     state.updater = updaterState;
+    if (document.hidden) {
+      pendingHidden.updater = true;
+      return;
+    }
     renderUpdaterUi();
   });
 
@@ -4597,6 +4980,12 @@ function wireEvents() {
     const enabledFit = !state.config?.ui?.autoFit && cfg.ui.autoFit;
     const secondaryChanged = state.config?.ui?.showSecondarySections !== cfg.ui.showSecondarySections;
     state.config = cfg;
+    if (document.hidden) {
+      pendingHidden.config = true;
+      pendingHidden.configEnabledFit = pendingHidden.configEnabledFit || Boolean(enabledFit);
+      pendingHidden.configSecondaryChanged = pendingHidden.configSecondaryChanged || Boolean(secondaryChanged);
+      return;
+    }
     if (secondaryChanged) setSecondaryOpen(Boolean(cfg.ui.showSecondarySections));
     applyConfigToDom(cfg);
     renderUpdaterUi();
@@ -4606,28 +4995,34 @@ function wireEvents() {
 
   window.usageWatch.onAcpUpdate((disc) => {
     state.acpDiscovery = disc;
+    if (document.hidden) {
+      pendingHidden.acp = true;
+      return;
+    }
     renderAcpSection();
   });
 
   window.usageWatch.onLoadingState((loading) => {
     state.loading = Boolean(loading);
-    flushSessionRefresh();
-    if (!els.emptyState.hidden) renderEmptyState();
-    els.btnRefresh.classList.toggle('is-loading', state.loading);
-    els.btnRefresh.setAttribute('aria-busy', String(state.loading));
+    if (document.hidden) {
+      pendingHidden.loading = true;
+      return;
+    }
+    applyLoadingToDom();
   });
 }
 
 function wireProjectLinks(supportUrl) {
   const byId = id => document.getElementById(id);
   const dialog = byId('help');
-  const frame = dialog.querySelector('iframe');
+  const checkoutViewport = dialog.querySelector('.checkout-viewport');
   const checkout = 'https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true';
   byId('support-row').hidden = !supportUrl;
   byId('close-help').onclick = () => dialog.close();
   dialog.onclose = () => {
-    if (dialog.open || checkoutReturnHeight === null) return;
-    frame.removeAttribute('src');
+    if (dialog.open) return;
+    checkoutViewport?.replaceChildren();
+    if (checkoutReturnHeight === null) return;
     const height = checkoutReturnHeight;
     checkoutReturnHeight = null;
     if (state.settingsOpen) window.usageWatch.fitHeight(height, { instant: true });
@@ -4641,7 +5036,15 @@ function wireProjectLinks(supportUrl) {
         }
         checkoutReturnHeight = innerHeight;
         window.usageWatch.fitHeight(Math.max(innerHeight, 600), { instant: true });
-        frame.src = checkout;
+        if (checkoutViewport) {
+          const frame = document.createElement('iframe');
+          frame.title = 'Ko-fi checkout';
+          frame.referrerPolicy = 'no-referrer';
+          frame.allow = 'payment';
+          frame.sandbox = 'allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox';
+          frame.src = checkout;
+          checkoutViewport.replaceChildren(frame);
+        }
       }
       for (const node of dialog.querySelectorAll('section,form')) node.hidden = node.id !== panel;
       byId('help-title').textContent = e.currentTarget.textContent;
@@ -4726,9 +5129,10 @@ async function init() {
     els.btnRefresh.disabled = true;
     setSettingsOpen(true, 'about');
   }
-  checkLocalSessions();
-  window.addEventListener('focus', checkLocalSessions);
-  setInterval(checkLocalSessions, 20000);
+  if (!state.updater?.sparkleLab) {
+    checkLocalSessions(0);
+    window.addEventListener('focus', () => checkLocalSessions(15000));
+  }
   wireProjectLinks(initial.supportUrl);
   wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;
@@ -4738,10 +5142,7 @@ async function init() {
   scheduleAutoFit();
   // WKWebView can defer animation frames while the native window first appears.
   document.fonts.ready.then(() => { if (!fitInitialAccounts()) requestFitHeight(true); });
-  setInterval(() => {
-    if (!document.hidden && document.hasFocus() && focusedSeconds < 1200) focusedSeconds++;
-    tickCountdowns();
-  }, 1000);
+  tickCountdowns();
 }
 
 init();

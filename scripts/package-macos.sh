@@ -159,7 +159,7 @@ rm -rf "$check_dir"
 DMG_STAGE="$(mktemp -d)"
 cp -R "$APP_DIR" "$DMG_STAGE/UsageWatch.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-cp scripts/macos-install.html "$DMG_STAGE/Open Privacy & Security.html"
+
 rm -f dist/UsageWatch-macOS.dmg
 hdiutil create \
   -volname "Usage Watch" \

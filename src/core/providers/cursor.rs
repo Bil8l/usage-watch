@@ -7,25 +7,36 @@
 //! - Never fabricates a fake "100% / 500 fast requests" response when unauthenticated
 //!   or unreachable.
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{
-    add_utc_months_clamped, now_ms, to_iso_string_json, to_iso_string_ms, to_timestamp_ms_json,
+    add_utc_months_clamped, format_duration_ms, now_ms, to_iso_string_json, to_iso_string_ms,
+    to_timestamp_ms_json,
 };
 use crate::utils::{
-    clamp_pct, decode_jwt_payload, format_account_handle, format_int_commas, is_jwt_expired,
-    read_json_safe, write_json_safe,
+    clamp_pct, clear_backoff, decode_jwt_payload, format_account_handle, format_int_commas,
+    is_jwt_expired, parse_retry_after, read_backoff, read_json_safe, record_backoff,
+    write_json_safe,
 };
 use crate::platform::http::json_request;
 use crate::platform::paths::{user_config_root, user_local_data_root};
 use crate::platform::sqlite::SqliteDb;
 
 const SHORT_CACHE_MS: i64 = 60 * 1000;
+const AUTH_ERROR_BACKOFF_SEC: f64 = 10.0 * 60.0;
+const MAX_FALLBACK_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const CURSOR_SETTINGS_URL: &str = "https://www.cursor.com/settings";
+
+static CURSOR_DB_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<String>, Option<String>)>>> =
+    OnceLock::new();
 
 const BINARY_TOKEN_MARKERS: [&[u8]; 4] = [
     b"cursorAuth/accessToken",
@@ -98,41 +109,102 @@ pub fn scan_token_from_bytes(bytes: &[u8]) -> Option<String> {
     best.map(|(_, tok)| tok)
 }
 
-pub fn extract_token_from_sqlite(db_path: &Path) -> Option<String> {
-    if let Some(db) = SqliteDb::open_readonly(db_path) {
-        let sql = "SELECT value FROM ItemTable WHERE key IN ('cursorAuth/accessToken', 'cursorAuth/token', 'workos_access_token', 'WorkosCursorSessionToken') LIMIT 1";
-        if let Ok(rows) = db.query_rows(sql, &[]) {
-            if let Some(row) = rows.first() {
-                if let Some(val) = SqliteDb::row_get(row, "value").and_then(|v| v.as_str()) {
-                    let trimmed = val.trim();
-                    if trimmed.len() > 10 {
-                        return Some(trimmed.to_string());
-                    }
+fn scan_token_from_file_bounded(db_path: &Path) -> Option<String> {
+    let mut file = File::open(db_path).ok()?;
+    let mut scanned = 0usize;
+    let mut carry = Vec::<u8>::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    while scanned < MAX_FALLBACK_SCAN_BYTES {
+        let to_read = (MAX_FALLBACK_SCAN_BYTES - scanned).min(chunk.len());
+        let n = file.read(&mut chunk[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        scanned += n;
+        let mut buf = Vec::with_capacity(carry.len() + n);
+        buf.extend_from_slice(&carry);
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(tok) = scan_token_from_bytes(&buf) {
+            return Some(tok);
+        }
+        let keep = buf.len().min(512);
+        carry.clear();
+        carry.extend_from_slice(&buf[buf.len() - keep..]);
+    }
+    None
+}
+
+/// Reads both the Cursor access token and cached email in a SINGLE read-only SQLite open,
+/// cached in memory by `(mtime, size)`. Only falls back to a bounded streaming byte scan when
+/// SQLite actually fails to open/query — NEVER when SQLite succeeds with 0 rows (signed-out user).
+pub fn extract_token_and_email_from_sqlite(db_path: &Path) -> (Option<String>, Option<String>) {
+    let sig = fs::metadata(db_path).ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (mtime, m.len())
+    });
+
+    if let Some((mtime, len)) = sig {
+        let cache = CURSOR_DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cm, cl, tok, email)) = guard.get(db_path) {
+                if *cm == mtime && *cl == len {
+                    return (tok.clone(), email.clone());
                 }
             }
         }
     }
 
-    if let Ok(bytes) = fs::read(db_path) {
-        if let Some(tok) = scan_token_from_bytes(&bytes) {
-            return Some(tok);
+    let mut token: Option<String> = None;
+    let mut email: Option<String> = None;
+    let mut sqlite_queried_ok = false;
+
+    if let Some(db) = SqliteDb::open_readonly(db_path) {
+        let sql = "SELECT key, value FROM ItemTable WHERE key IN ('cursorAuth/accessToken', 'cursorAuth/token', 'workos_access_token', 'WorkosCursorSessionToken', 'cursorAuth/cachedEmail')";
+        if let Ok(rows) = db.query_rows(sql, &[]) {
+            sqlite_queried_ok = true;
+            for row in rows {
+                let k = SqliteDb::row_get(&row, "key").and_then(|v| v.as_str()).unwrap_or("");
+                let v = SqliteDb::row_get(&row, "value").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if k == "cursorAuth/cachedEmail" {
+                    if v.contains('@') && !v.is_empty() {
+                        email = Some(v.to_string());
+                    }
+                } else if token.is_none() && v.len() > 10 {
+                    token = Some(v.to_string());
+                }
+            }
         }
     }
 
-    None
+    // ONLY fall back to bounded streaming binary scan when SQLite open/query failed!
+    if !sqlite_queried_ok && token.is_none() {
+        token = scan_token_from_file_bounded(db_path);
+    }
+
+    if let Some((mtime, len)) = sig {
+        let cache = CURSOR_DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 16 {
+                guard.clear();
+            }
+            guard.insert(db_path.to_path_buf(), (mtime, len, token.clone(), email.clone()));
+        }
+    }
+
+    (token, email)
+}
+
+pub fn extract_token_from_sqlite(db_path: &Path) -> Option<String> {
+    extract_token_and_email_from_sqlite(db_path).0
 }
 
 pub fn extract_cached_email_from_sqlite(db_path: &Path) -> Option<String> {
-    let db = SqliteDb::open_readonly(db_path)?;
-    let sql = "SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail' LIMIT 1";
-    let rows = db.query_rows(sql, &[]).ok()?;
-    let row = rows.first()?;
-    let val = SqliteDb::row_get(row, "value")?.as_str()?.trim();
-    if val.contains('@') && !val.is_empty() {
-        Some(val.to_string())
-    } else {
-        None
-    }
+    extract_token_and_email_from_sqlite(db_path).1
 }
 
 pub struct CursorProvider {
@@ -141,6 +213,7 @@ pub struct CursorProvider {
     pub home_dir: Option<PathBuf>,
     pub explicit_token: Option<String>,
     pub cache_path: PathBuf,
+    pub backoff_path: PathBuf,
 }
 
 impl CursorProvider {
@@ -153,12 +226,14 @@ impl CursorProvider {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         let cache_path = cache_dir.join("cursor_usage.json");
+        let backoff_path = cache_dir.join("cursor_backoff.json");
         Self {
             id: "cursor",
             cache_dir,
             home_dir,
             explicit_token: cleaned,
             cache_path,
+            backoff_path,
         }
     }
 
@@ -202,8 +277,8 @@ impl CursorProvider {
                 if !db_path.exists() {
                     continue;
                 }
-                if let Some(tok) = extract_token_from_sqlite(&db_path) {
-                    let email = extract_cached_email_from_sqlite(&db_path);
+                let (tok_opt, email) = extract_token_and_email_from_sqlite(&db_path);
+                if let Some(tok) = tok_opt {
                     token_and_email = Some((tok, email, "Cursor IDE"));
                     break;
                 }
@@ -333,6 +408,7 @@ impl CursorProvider {
         let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), None);
         let key = crate::utils::short_hash(&account.account_key, 32);
         scoped.cache_path = self.cache_dir.join(format!("cursor_usage_{key}.json"));
+        scoped.backoff_path = self.cache_dir.join(format!("cursor_backoff_{key}.json"));
         let mut card = scoped.fetch_session(force, &token)?;
         card.set("accountKey", Json::from(account.account_key));
         card.set("accountLabel", Json::from(account.label));
@@ -344,6 +420,23 @@ impl CursorProvider {
 
     fn fetch_session(&self, force: bool, token: &str) -> Option<Json> {
         let now = now_ms();
+
+        let backoff = read_backoff(&self.backoff_path);
+        if !force && backoff.until > now {
+            if let Some(cached) = read_json_safe(&self.cache_path) {
+                if let Some(data) = cached.get("data") {
+                    let fetched_at = cached.get_i64("fetchedAt").filter(|&t| t > 0).unwrap_or(now);
+                    let meta = json_obj! {
+                        "fetchedAt" => fetched_at,
+                        "status" => "rate_limited",
+                        "statusDetail" => format!("Backoff · retry in {}", format_duration_ms(backoff.until - now)),
+                        "source" => "cache",
+                    };
+                    return Self::normalize(data, &meta, now);
+                }
+            }
+            return None;
+        }
 
         if !force {
             if let Some(cached) = read_json_safe(&self.cache_path) {
@@ -379,8 +472,16 @@ impl CursorProvider {
             true,
         );
 
+        if res.status == 429 {
+            let retry_sec = parse_retry_after(res.header("retry-after"));
+            let _ = record_backoff(&self.backoff_path, retry_sec, now);
+        } else if res.status == 401 || res.status == 403 {
+            let _ = record_backoff(&self.backoff_path, AUTH_ERROR_BACKOFF_SEC, now);
+        }
+
         if res.ok {
             if let Some(json) = res.json() {
+                clear_backoff(&self.backoff_path);
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "data" => json.clone(),

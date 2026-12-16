@@ -1,9 +1,31 @@
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::parse_ymd_strict;
 use crate::utils::{home_dir, read_json_safe, write_json_safe};
+
+type ConfigStatKey = Option<(u128, u64)>;
+
+fn config_cache() -> &'static RwLock<HashMap<PathBuf, (ConfigStatKey, Json)>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (ConfigStatKey, Json)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn stat_config_file(path: &Path) -> ConfigStatKey {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
 
 pub const DEFAULT_PROVIDER_TINTS: &[(&str, &str)] = &[
     ("antigravity", "#60A5FA"),
@@ -53,7 +75,7 @@ pub fn default_config() -> Json {
             "subscriptionDue" => true,
             "autoCheckUpdates" => true,
             "alertThreshold" => 0i64,
-            "opacity" => 0.96f64,
+            "opacity" => 1.0f64,
             "pollSeconds" => 45i64,
             "launchAtLogin" => true,
             "providerOrder" => Json::array(),
@@ -207,7 +229,7 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
     let opacity = src_ui
         .get("opacity")
         .and_then(json_to_nonzero_f64)
-        .unwrap_or(0.96)
+        .unwrap_or(1.0)
         .clamp(0.2, 1.0);
     let poll_seconds = src_ui
         .get("pollSeconds")
@@ -396,8 +418,27 @@ pub fn load_config(path: Option<&Path>) -> Json {
             default_path.as_path()
         }
     };
-    let raw = read_json_safe(target);
-    merge_config(raw.as_ref())
+    let stat_key = stat_config_file(target);
+    if let Ok(guard) = config_cache().read() {
+        if let Some((cached_stat, cached_json)) = guard.get(target) {
+            if *cached_stat == stat_key {
+                return cached_json.clone();
+            }
+        }
+    }
+    let raw = if stat_key.is_some() {
+        read_json_safe(target)
+    } else {
+        None
+    };
+    let merged = merge_config(raw.as_ref());
+    if let Ok(mut guard) = config_cache().write() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(target.to_path_buf(), (stat_key, merged.clone()));
+    }
+    merged
 }
 
 pub fn save_config(cfg: &Json, path: Option<&Path>) -> Json {
@@ -411,6 +452,13 @@ pub fn save_config(cfg: &Json, path: Option<&Path>) -> Json {
     };
     let merged = merge_config(Some(cfg));
     write_json_safe(target, &merged);
+    let stat_key = stat_config_file(target);
+    if let Ok(mut guard) = config_cache().write() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(target.to_path_buf(), (stat_key, merged.clone()));
+    }
     merged
 }
 
@@ -580,7 +628,7 @@ pub fn ui_theme(cfg: &Json) -> &'static str {
 pub fn ui_opacity(cfg: &Json) -> f64 {
     cfg.get("ui")
         .and_then(|u| u.get_f64("opacity"))
-        .unwrap_or(0.96)
+        .unwrap_or(1.0)
         .clamp(0.2, 1.0)
 }
 

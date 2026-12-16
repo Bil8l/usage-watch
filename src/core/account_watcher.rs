@@ -15,34 +15,45 @@ use crate::platform::paths::user_config_root;
 use crate::platform::watcher::{watch_dir, DirWatcher};
 use crate::utils::home_dir;
 
-const DEBOUNCE_MS: u64 = 450;
+const DEBOUNCE_MS: u64 = 750;
 
 #[derive(Clone, Copy)]
 enum FileFilter {
-    Any,
     Exact(&'static str),
-    Either(&'static str, &'static str),
     PrefixSuffix(&'static str, &'static str),
+    AuthLike,
 }
 
 impl FileFilter {
     fn matches(self, name: &str) -> bool {
         match self {
-            FileFilter::Any => true,
             FileFilter::Exact(target) => name.eq_ignore_ascii_case(target),
-            FileFilter::Either(a, b) => {
-                name.eq_ignore_ascii_case(a) || name.eq_ignore_ascii_case(b)
-            }
             FileFilter::PrefixSuffix(prefix, suffix) => {
                 let lower = name.to_ascii_lowercase();
                 lower.starts_with(prefix) && lower.ends_with(suffix)
+            }
+            FileFilter::AuthLike => {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".log")
+                    || lower.ends_with(".tmp")
+                    || lower.ends_with(".sqlite")
+                    || lower.ends_with(".db")
+                    || lower.ends_with("-wal")
+                    || lower.ends_with("-shm")
+                {
+                    return false;
+                }
+                lower.contains("auth")
+                    || lower.contains("token")
+                    || lower.contains("credential")
+                    || lower == "settings.json"
             }
         }
     }
 }
 
 struct DebounceState {
-    pending_reason: Option<&'static str>,
+    pending_reasons: Vec<&'static str>,
     deadline: Option<Instant>,
     stopped: bool,
 }
@@ -56,7 +67,7 @@ impl Debouncer {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(DebounceState {
-                pending_reason: None,
+                pending_reasons: Vec::new(),
                 deadline: None,
                 stopped: false,
             }),
@@ -69,7 +80,9 @@ impl Debouncer {
             if guard.stopped {
                 return;
             }
-            guard.pending_reason = Some(reason);
+            if !guard.pending_reasons.contains(&reason) {
+                guard.pending_reasons.push(reason);
+            }
             guard.deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
             self.cvar.notify_one();
         }
@@ -78,7 +91,7 @@ impl Debouncer {
     fn stop(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.stopped = true;
-            guard.pending_reason = None;
+            guard.pending_reasons.clear();
             guard.deadline = None;
             self.cvar.notify_all();
         }
@@ -110,13 +123,15 @@ fn spawn_debounce_thread(
                     Some(deadline) => {
                         let now = Instant::now();
                         if now >= deadline {
-                            let reason = guard.pending_reason.take();
+                            let reasons: Vec<&'static str> =
+                                std::mem::take(&mut guard.pending_reasons);
                             guard.deadline = None;
                             drop(guard);
-                            if let Some(r) = reason {
+                            if !reasons.is_empty() {
+                                let joined = reasons.join(",");
                                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                     || {
-                                        on_change(r);
+                                        on_change(&joined);
                                     },
                                 ));
                             }
@@ -187,7 +202,7 @@ impl AccountWatcher {
             ),
             (
                 app_data.join("Antigravity"),
-                FileFilter::Either("credential-user-scope", "window_state.json"),
+                FileFilter::Exact("credential-user-scope"),
                 "antigravity:scope",
             ),
             // Antigravity CLI OAuth token switch
@@ -196,7 +211,7 @@ impl AccountWatcher {
                 FileFilter::Exact("antigravity-oauth-token"),
                 "antigravity:cli",
             ),
-            // T3 Code settings / provider instances switch
+            // T3 Code settings / provider auth/token switch (ignore logs, caches, sqlite)
             (
                 self.home_dir.join(".t3").join("userdata"),
                 FileFilter::Exact("settings.json"),
@@ -208,7 +223,7 @@ impl AccountWatcher {
                     .join("userdata")
                     .join("providers")
                     .join("antigravity"),
-                FileFilter::Any,
+                FileFilter::AuthLike,
                 "t3:antigravity",
             ),
             (
@@ -217,7 +232,7 @@ impl AccountWatcher {
                     .join("userdata")
                     .join("providers")
                     .join("codex"),
-                FileFilter::Any,
+                FileFilter::AuthLike,
                 "t3:codex",
             ),
         ];
@@ -271,9 +286,12 @@ mod tests {
         assert!(!FileFilter::Exact("auth.json").matches("other.json"));
         assert!(FileFilter::PrefixSuffix("hub_", ".json").matches("hub_1234.json"));
         assert!(!FileFilter::PrefixSuffix("hub_", ".json").matches("other.json"));
-        assert!(FileFilter::Either("credential-user-scope", "window_state.json")
-            .matches("window_state.json"));
-        assert!(FileFilter::Any.matches("anything"));
+        assert!(FileFilter::Exact("credential-user-scope").matches("credential-user-scope"));
+        assert!(!FileFilter::Exact("credential-user-scope").matches("window_state.json"));
+        assert!(FileFilter::AuthLike.matches("antigravity-oauth-token"));
+        assert!(FileFilter::AuthLike.matches("auth.json"));
+        assert!(!FileFilter::AuthLike.matches("debug.log"));
+        assert!(!FileFilter::AuthLike.matches("statev2.sqlite-wal"));
     }
 
     #[test]

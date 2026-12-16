@@ -13,7 +13,7 @@ use crate::platform::crypto::{
     aes_256_gcm_decrypt, base64_decode, base64_encode, os_secret_available, os_secret_protect,
     os_secret_unprotect,
 };
-use crate::utils::{home_dir, read_json_safe, write_json_safe};
+use crate::utils::{home_dir, read_json_safe, write_json_compact_fast};
 
 pub use crate::utils::{
     decode_jwt_payload, format_account_handle, make_account_card_id, short_hash,
@@ -21,6 +21,45 @@ pub use crate::utils::{
 
 const REGISTRY_VERSION: i64 = 1;
 const MAX_ACCOUNTS_PER_PROVIDER: usize = 8;
+const TIMESTAMP_FLUSH_INTERVAL_MS: i64 = 15 * 60 * 1000;
+
+fn json_equal_ignoring_keys(a: &Json, b: &Json, ignored: &[&str]) -> bool {
+    match (a, b) {
+        (Json::Obj(ao), Json::Obj(bo)) => {
+            let mut a_count = 0usize;
+            for (k, av) in ao {
+                if ignored.contains(&k.as_str()) {
+                    continue;
+                }
+                a_count += 1;
+                let Some(bv) = b.get(k) else {
+                    return false;
+                };
+                if k == "lastSnapshot" {
+                    if !json_equal_ignoring_keys(av, bv, &["fetchedAt", "updatedAt"]) {
+                        return false;
+                    }
+                } else if av != bv {
+                    return false;
+                }
+            }
+            let b_count = bo
+                .iter()
+                .filter(|(k, _)| !ignored.contains(&k.as_str()))
+                .count();
+            a_count == b_count
+        }
+        _ => a == b,
+    }
+}
+
+fn entry_materially_equal(prev: &Json, next: &Json) -> bool {
+    json_equal_ignoring_keys(
+        prev,
+        next,
+        &["lastSeenAt", "lastLiveAt", "isActiveNow", "encryptedToken"],
+    )
+}
 
 #[cfg(windows)]
 static ELECTRON_OSCRYPT_KEY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
@@ -132,6 +171,9 @@ pub struct AccountRegistry {
     storage: Option<Box<dyn TokenStorage>>,
     data: Option<Json>,
     persist: bool,
+    dirty: bool,
+    timestamp_dirty: bool,
+    last_saved_ms: i64,
     dirty_upserts: Vec<(String, String, Json, i64)>,
 }
 
@@ -143,6 +185,9 @@ impl AccountRegistry {
             storage,
             data: None,
             persist: true,
+            dirty: false,
+            timestamp_dirty: false,
+            last_saved_ms: 0,
             dirty_upserts: Vec::new(),
         }
     }
@@ -153,6 +198,9 @@ impl AccountRegistry {
             storage,
             data: None,
             persist: true,
+            dirty: false,
+            timestamp_dirty: false,
+            last_saved_ms: 0,
             dirty_upserts: Vec::new(),
         }
     }
@@ -176,6 +224,9 @@ impl AccountRegistry {
             storage: None,
             data: Some(doc),
             persist: false,
+            dirty: false,
+            timestamp_dirty: false,
+            last_saved_ms: 0,
             dirty_upserts: Vec::new(),
         }
     }
@@ -303,7 +354,35 @@ impl AccountRegistry {
             "version" => REGISTRY_VERSION,
             "accounts" => serialized_accounts,
         };
-        write_json_safe(&self.file_path, &payload)
+        let ok = write_json_compact_fast(&self.file_path, &payload);
+        if ok {
+            self.dirty = false;
+            self.timestamp_dirty = false;
+            self.last_saved_ms = crate::time::now_ms();
+        }
+        ok
+    }
+
+    pub fn save_if_dirty(&mut self, now: i64) -> bool {
+        if !self.persist {
+            return true;
+        }
+        if self.dirty {
+            return self.save();
+        }
+        if self.timestamp_dirty
+            && (self.last_saved_ms == 0 || (now - self.last_saved_ms) >= TIMESTAMP_FLUSH_INTERVAL_MS)
+        {
+            return self.save();
+        }
+        true
+    }
+
+    pub fn flush_if_pending(&mut self) -> bool {
+        if !self.persist || (!self.dirty && !self.timestamp_dirty) {
+            return true;
+        }
+        self.save()
     }
 
     pub fn get(&mut self, provider_type: &str, account_key: &str) -> Option<Json> {
@@ -385,6 +464,29 @@ impl AccountRegistry {
         patch: Json,
         now: i64,
     ) -> Option<Json> {
+        self.upsert_inner(provider_type, account_key, patch, now, true)
+    }
+
+    /// Updates the in-memory registry without immediately flushing to disk.
+    /// Call `save_if_dirty(now)` once after a batch of upserts.
+    pub fn upsert_deferred(
+        &mut self,
+        provider_type: &str,
+        account_key: &str,
+        patch: Json,
+        now: i64,
+    ) -> Option<Json> {
+        self.upsert_inner(provider_type, account_key, patch, now, false)
+    }
+
+    fn upsert_inner(
+        &mut self,
+        provider_type: &str,
+        account_key: &str,
+        patch: Json,
+        now: i64,
+        save_now: bool,
+    ) -> Option<Json> {
         if provider_type.is_empty() || account_key.is_empty() {
             return None;
         }
@@ -406,7 +508,7 @@ impl AccountRegistry {
         }
 
         let prev_token = prev.as_ref().and_then(|p| p.get("token")).cloned();
-        let mut next = prev.unwrap_or_else(|| {
+        let mut next = prev.clone().unwrap_or_else(|| {
             json_obj! {
                 "providerType" => provider_type,
                 "accountKey" => account_key,
@@ -447,16 +549,30 @@ impl AccountRegistry {
         }
         next.remove("isActiveNow");
 
-        if patch_has_token && patch_token != prev_token && self.storage.is_some() {
+        let token_rotated = patch_has_token && patch_token != prev_token && self.storage.is_some();
+        if token_rotated {
             next.remove("encryptedToken");
         }
+
+        let materially_changed = match prev.as_ref() {
+            None => true,
+            Some(p) => token_rotated || !entry_materially_equal(p, &next),
+        };
 
         if let Some(accounts) = self.data.as_mut().and_then(|d| d.get_mut("accounts")) {
             accounts.set(key, next.clone());
         }
 
-        self.prune_provider(provider_type);
-        self.save();
+        let pruned = self.prune_provider(provider_type);
+        if materially_changed || pruned {
+            self.dirty = true;
+        } else {
+            self.timestamp_dirty = true;
+        }
+
+        if save_now && self.dirty {
+            self.save();
+        }
 
         // Return the saved record (including newly computed encryptedToken if any).
         let key2 = Self::make_store_key(provider_type, account_key);
@@ -592,10 +708,10 @@ impl AccountRegistry {
         true
     }
 
-    fn prune_provider(&mut self, provider_type: &str) {
+    fn prune_provider(&mut self, provider_type: &str) -> bool {
         let list = self.list_by_provider(provider_type, false);
         if list.len() <= MAX_ACCOUNTS_PER_PROVIDER {
-            return;
+            return false;
         }
         let to_drop: Vec<String> = list
             .iter()
@@ -603,11 +719,13 @@ impl AccountRegistry {
             .filter_map(|item| item.get_str("accountKey"))
             .map(|ak| Self::make_store_key(provider_type, ak))
             .collect();
+        let dropped = !to_drop.is_empty();
         if let Some(accounts) = self.data.as_mut().and_then(|d| d.get_mut("accounts")) {
             for k in to_drop {
                 accounts.remove(&k);
             }
         }
+        dropped
     }
 }
 

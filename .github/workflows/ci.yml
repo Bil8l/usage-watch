@@ -30,8 +30,6 @@ concurrency:
 
 env:
   UW_SUPPORT_URL: https://ko-fi.com/X8X41GBE8P
-  UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
-  UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
 
 jobs:
   build-windows:
@@ -47,6 +45,10 @@ jobs:
       - name: Verify updater shutdown and native relaunch
         run: python scripts/test-restart.py
       - name: Build release binary
+        env:
+          UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
+          UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
+          UW_REQUIRE_ABOUT_CONTROLS: '1'
         run: cargo build --locked --release
       - name: Stage Windows binary
         shell: pwsh
@@ -80,8 +82,16 @@ jobs:
       - name: Prepare pinned Sparkle framework
         run: bash scripts/prepare-sparkle.sh
       - name: Build Apple Silicon (arm64)
+        env:
+          UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
+          UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
+          UW_REQUIRE_ABOUT_CONTROLS: '1'
         run: cargo build --locked --release --target aarch64-apple-darwin
       - name: Build Intel (x86_64)
+        env:
+          UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
+          UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
+          UW_REQUIRE_ABOUT_CONTROLS: '1'
         run: cargo build --locked --release --target x86_64-apple-darwin
       - name: Package Universal .app, .zip, and .dmg
         env:
@@ -108,7 +118,7 @@ jobs:
           test "$(readlink "$mount/Applications")" = /Applications
           cmp "$binary" "$mount/UsageWatch.app/Contents/MacOS/UsageWatch"
           cmp "$app/Contents/Info.plist" "$mount/UsageWatch.app/Contents/Info.plist"
-          cmp scripts/macos-install.html "$mount/Open Privacy & Security.html"
+          test ! -e "$mount/Open Privacy & Security.html"
           unzip -tq dist/UsageWatch-macOS-app.zip
           "$binary" --probe --json > "$RUNNER_TEMP/probe.json"
           head -c 300 "$RUNNER_TEMP/probe.json"
@@ -162,6 +172,10 @@ jobs:
       - name: Exercise native window, icons, settings and quota layout
         run: python3 scripts/test-ui.py
       - name: Build release binary
+        env:
+          UW_POSTHOG_TOKEN: ${{ vars.UW_POSTHOG_TOKEN }}
+          UW_POSTHOG_REGION: ${{ vars.UW_POSTHOG_REGION }}
+          UW_REQUIRE_ABOUT_CONTROLS: '1'
         run: cargo build --locked --release
       - name: Verify updater shutdown and native relaunch
         run: dbus-run-session -- xvfb-run -a python3 scripts/test-restart.py

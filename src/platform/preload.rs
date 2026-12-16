@@ -90,7 +90,7 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
       getState: () => invoke('app:get-state'),
       setAnalytics: enabled => invoke('analytics:consent', enabled),
       recordDisplay: day => invoke('analytics:display', day),
-      refresh: (force = true) => invoke('quota:refresh', { force }),
+      refresh: (force = true, manual = false) => invoke('quota:refresh', { force, manual }),
       discoverAcp: (force = true) => invoke('acp:discover', { force }),
       probeAcpAgent: (agentId) => invoke('acp:probe-agent', agentId),
       claimReset: (providerId, creditId, accountKey = null) =>

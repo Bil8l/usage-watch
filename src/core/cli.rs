@@ -8,7 +8,7 @@ pub fn run_cli_probe(args: &[String]) -> i32 {
     let engine = QuotaEngine::new(true);
     let snap = engine.poll(PollOpts {
         force,
-        refresh_antigravity: force,
+        allow_cli_fallbacks: force,
     });
 
     if json_out {

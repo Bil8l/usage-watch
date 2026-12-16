@@ -56,6 +56,7 @@ const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 
+const GWL_EXSTYLE: i32 = -20;
 const GWLP_USERDATA: i32 = -21;
 const IDC_ARROW: usize = 32512;
 
@@ -99,8 +100,9 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: u32 = 2;
 
-const TIMER_RESIZE_ANIM: usize = 1;
 const TIMER_SAVE_BOUNDS: usize = 2;
+const TIMER_IDLE_TEARDOWN: usize = 3;
+const IDLE_TEARDOWN_MS: u32 = 60_000;
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const PROCESS_PER_MONITOR_DPI_AWARE: i32 = 2;
@@ -620,26 +622,18 @@ enum VerticalAnchor {
     Bottom,
 }
 
-#[derive(Clone, Copy)]
-struct ResizeAnim {
-    start_instant: Instant,
-    duration_ms: u64,
-    start_y: i32,
-    start_h: i32,
-    target: DipRect,
-}
-
 pub struct AppWindow {
     hwnd: isize,
     epoch: Instant,
+    devtools: bool,
     is_light: Cell<bool>,
     is_quitting: Cell<bool>,
     last_visible: Cell<bool>,
     vertical_anchor: Cell<Option<VerticalAnchor>>,
     programmatic_resize_until_ms: Cell<u64>,
-    resize_anim: Cell<Option<ResizeAnim>>,
     webview: RefCell<Option<Rc<RefCell<WebViewHost>>>>,
     tray: RefCell<Option<TrayIcon>>,
+    on_webview_event: Rc<dyn Fn(WebViewEvent)>,
     on_tray_command: Rc<dyn Fn(TrayCommand)>,
     on_balloon_click: Rc<dyn Fn()>,
     on_bounds_changed: Rc<dyn Fn(DipRect)>,
@@ -721,8 +715,14 @@ impl AppWindow {
         let mon = monitor_for_dip_rect(clamped);
         let phys = dip_to_phys(clamped, &mon);
 
+        let clamped_opacity = opacity.clamp(0.2, 1.0);
+        let needs_layered = clamped_opacity < 0.999;
+
         let style = WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut ex_style = WS_EX_LAYERED | WS_EX_APPWINDOW;
+        let mut ex_style = WS_EX_APPWINDOW;
+        if needs_layered {
+            ex_style |= WS_EX_LAYERED;
+        }
         if pinned {
             ex_style |= WS_EX_TOPMOST;
         }
@@ -747,10 +747,12 @@ impl AppWindow {
             return Err("CreateWindowExW failed for main window".to_string());
         }
 
-        // Apply opacity, Windows 11 rounded corners, DWM drop shadow, and dark/light titlebar attribute.
-        let alpha = (opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+        // Apply opacity (only when translucent), Windows 11 rounded corners, DWM drop shadow, and dark/light attribute.
         unsafe {
-            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            if needs_layered {
+                let alpha = (clamped_opacity * 255.0).round() as u8;
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            }
             let corner_pref = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -785,18 +787,20 @@ impl AppWindow {
 
         let tray = TrayIcon::new(hwnd, WM_APP_TRAY);
         let bg_hex = if is_light { LIGHT_BG_HEX } else { DARK_BG_HEX };
+        let on_webview_event: Rc<dyn Fn(WebViewEvent)> = Rc::from(callbacks.on_webview_event);
 
         let win = Rc::new(RefCell::new(AppWindow {
             hwnd,
             epoch: Instant::now(),
+            devtools,
             is_light: Cell::new(is_light),
             is_quitting: Cell::new(false),
             last_visible: Cell::new(false),
             vertical_anchor: Cell::new(None),
             programmatic_resize_until_ms: Cell::new(0),
-            resize_anim: Cell::new(None),
             webview: RefCell::new(None),
             tray: RefCell::new(Some(tray)),
+            on_webview_event: Rc::clone(&on_webview_event),
             on_tray_command: Rc::from(callbacks.on_tray_command),
             on_balloon_click: Rc::from(callbacks.on_balloon_click),
             on_bounds_changed: Rc::from(callbacks.on_bounds_changed),
@@ -811,7 +815,8 @@ impl AppWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, weak_box as isize);
         }
 
-        let webview = WebViewHost::create(hwnd, bg_hex, devtools, callbacks.on_webview_event)
+        let wv_cb = Rc::clone(&on_webview_event);
+        let webview = WebViewHost::create(hwnd, bg_hex, devtools, Box::new(move |ev| wv_cb(ev)))
             .map_err(|_| crate::win32::webview::RUNTIME_HELP.to_string())?;
         *win.borrow().webview.borrow_mut() = Some(webview);
 
@@ -836,9 +841,8 @@ impl AppWindow {
         phys_to_dip(rect, &mon)
     }
 
-    fn apply_bounds_dip(&self, bounds: DipRect) {
-        let mon = monitor_for_dip_rect(bounds);
-        let phys = dip_to_phys(bounds, &mon);
+    fn apply_bounds_dip_on_mon(&self, bounds: DipRect, mon: &MonitorDip) {
+        let phys = dip_to_phys(bounds, mon);
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -852,6 +856,66 @@ impl AppWindow {
         }
     }
 
+    fn apply_bounds_dip(&self, bounds: DipRect) {
+        let mon = monitor_for_dip_rect(bounds);
+        self.apply_bounds_dip_on_mon(bounds, &mon);
+    }
+
+    fn ensure_webview(&self, visible: bool) -> Option<Rc<RefCell<WebViewHost>>> {
+        if let Some(existing) = self.webview.borrow().clone() {
+            return Some(existing);
+        }
+        if self.is_quitting.get() {
+            return None;
+        }
+        let bg_hex = if self.is_light.get() {
+            LIGHT_BG_HEX
+        } else {
+            DARK_BG_HEX
+        };
+        let cb = Rc::clone(&self.on_webview_event);
+        match WebViewHost::create(
+            self.hwnd,
+            bg_hex,
+            self.devtools,
+            Box::new(move |ev| cb(ev)),
+        ) {
+            Ok(wv) => {
+                if visible {
+                    wv.borrow().set_visible(true);
+                }
+                *self.webview.borrow_mut() = Some(Rc::clone(&wv));
+                Some(wv)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn schedule_idle_teardown(&self) {
+        if self.is_quitting.get() || self.webview.borrow().is_none() {
+            return;
+        }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_IDLE_TEARDOWN, IDLE_TEARDOWN_MS, null());
+        }
+    }
+
+    fn cancel_idle_teardown(&self) {
+        unsafe {
+            KillTimer(self.hwnd, TIMER_IDLE_TEARDOWN);
+        }
+    }
+
+    fn handle_idle_teardown_timer(&self) {
+        self.cancel_idle_teardown();
+        if self.is_visible() || self.is_quitting.get() {
+            return;
+        }
+        if let Some(wv) = self.webview.borrow_mut().take() {
+            wv.borrow_mut().close();
+        }
+    }
+
     fn notify_visibility(&self, visible: bool) {
         let prev = self.last_visible.replace(visible);
         if prev != visible {
@@ -861,6 +925,12 @@ impl AppWindow {
     }
 
     pub fn show_and_focus(&self) {
+        self.cancel_idle_teardown();
+        // Resume or lazily recreate WebView2 BEFORE ShowWindow so any synchronous
+        // WM_SHOWWINDOW -> on_visibility_changed(true) snapshot flush isn't dropped.
+        if let Some(wv) = self.ensure_webview(true) {
+            wv.borrow().resume();
+        }
         unsafe {
             if IsIconic(self.hwnd) != 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
@@ -874,9 +944,6 @@ impl AppWindow {
             }
             SetForegroundWindow(self.hwnd);
         }
-        if let Some(wv) = self.webview.borrow().clone() {
-            wv.borrow().set_visible(true);
-        }
         self.notify_visibility(true);
     }
 
@@ -885,8 +952,9 @@ impl AppWindow {
             ShowWindow(self.hwnd, SW_HIDE);
         }
         if let Some(wv) = self.webview.borrow().clone() {
-            wv.borrow().set_visible(false);
+            wv.borrow().suspend();
         }
+        self.schedule_idle_teardown();
         self.notify_visibility(false);
     }
 
@@ -909,9 +977,30 @@ impl AppWindow {
     }
 
     pub fn set_opacity(&self, opacity: f64) {
-        let alpha = (opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
+        let clamped = opacity.clamp(0.2, 1.0);
         unsafe {
-            SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+            if clamped >= 0.999 {
+                if (ex & WS_EX_LAYERED) != 0 {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as isize);
+                    SetWindowPos(
+                        self.hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    InvalidateRect(self.hwnd, null(), 1);
+                }
+            } else {
+                if (ex & WS_EX_LAYERED) == 0 {
+                    SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as isize);
+                }
+                let alpha = (clamped * 255.0).round() as u8;
+                SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
+            }
         }
     }
 
@@ -934,7 +1023,6 @@ impl AppWindow {
     }
 
     pub fn snap_to_corner(&self, corner: &str) {
-        self.cancel_resize_anim();
         let cur = self.current_bounds_dip();
         let mon = monitor_for_dip_rect(cur);
         let wa = mon.work_dip;
@@ -968,20 +1056,12 @@ impl AppWindow {
             height: h,
         });
         self.programmatic_resize_until_ms.set(self.now_ms() + 250);
-        self.apply_bounds_dip(next);
+        self.apply_bounds_dip_on_mon(next, &mon);
         let cb = Rc::clone(&self.on_bounds_changed);
         cb(next);
     }
 
-    fn cancel_resize_anim(&self) {
-        if self.resize_anim.take().is_some() {
-            unsafe {
-                KillTimer(self.hwnd, TIMER_RESIZE_ANIM);
-            }
-        }
-    }
-
-    pub fn fit_to_height(&self, desired: i32, auto: bool, instant: bool, auto_fit_enabled: bool) {
+    pub fn fit_to_height(&self, desired: i32, auto: bool, _instant: bool, auto_fit_enabled: bool) {
         if auto && !auto_fit_enabled {
             return;
         }
@@ -991,12 +1071,6 @@ impl AppWindow {
         let max_h = (wa.height - MARGIN * 2).max(MIN_HEIGHT);
         let next_h = desired.clamp(MIN_HEIGHT, max_h);
 
-        if let Some(anim) = self.resize_anim.get() {
-            if anim.target.height == next_h && anim.target.width == cur.width && !instant {
-                return;
-            }
-        }
-        self.cancel_resize_anim();
         if (next_h - cur.height).abs() < 2 {
             return;
         }
@@ -1018,69 +1092,21 @@ impl AppWindow {
             VerticalAnchor::Top => cur.y,
         };
 
-        let target = clamp_bounds_to_display(DipRect {
-            x: cur.x,
-            y: next_y,
-            width: cur.width,
-            height: next_h,
-        });
-        let duration_ms: u64 = if (next_h - cur.height).abs() > 160 {
-            180
-        } else {
-            135
+        let clamped_w = cur.width.clamp(MIN_WIDTH, (wa.width - MARGIN).max(MIN_WIDTH));
+        let clamped_h = next_h.clamp(MIN_HEIGHT, (wa.height - MARGIN).max(MIN_HEIGHT));
+        let clamped_x = cur.x.clamp(wa.x, (wa.x + wa.width - clamped_w).max(wa.x));
+        let clamped_y = next_y.clamp(wa.y, (wa.y + wa.height - clamped_h).max(wa.y));
+        let target = DipRect {
+            x: clamped_x,
+            y: clamped_y,
+            width: clamped_w,
+            height: clamped_h,
         };
-        let delta_y = target.y - cur.y;
-        let delta_h = target.height - cur.height;
 
-        self.programmatic_resize_until_ms
-            .set(self.now_ms() + duration_ms + 220);
-
-        if instant || !self.is_visible() || (delta_h.abs() <= 10 && delta_y.abs() <= 10) {
-            self.apply_bounds_dip(target);
-            let cb = Rc::clone(&self.on_bounds_changed);
-            cb(target);
-            return;
-        }
-
-        self.resize_anim.set(Some(ResizeAnim {
-            start_instant: Instant::now(),
-            duration_ms,
-            start_y: cur.y,
-            start_h: cur.height,
-            target,
-        }));
-        unsafe {
-            SetTimer(self.hwnd, TIMER_RESIZE_ANIM, 16, null());
-        }
-    }
-
-    fn step_resize_anim(&self) {
-        let Some(anim) = self.resize_anim.get() else {
-            unsafe {
-                KillTimer(self.hwnd, TIMER_RESIZE_ANIM);
-            }
-            return;
-        };
-        let elapsed = anim.start_instant.elapsed().as_millis() as f64;
-        let t = (elapsed / (anim.duration_ms as f64)).min(1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let delta_y = (anim.target.y - anim.start_y) as f64;
-        let delta_h = (anim.target.height - anim.start_h) as f64;
-        let step_bounds = DipRect {
-            x: anim.target.x,
-            y: anim.start_y + (delta_y * ease).round() as i32,
-            width: anim.target.width,
-            height: anim.start_h + (delta_h * ease).round() as i32,
-        };
-        self.programmatic_resize_until_ms.set(self.now_ms() + 180);
-        self.apply_bounds_dip(step_bounds);
-
-        if t >= 1.0 {
-            self.cancel_resize_anim();
-            self.programmatic_resize_until_ms.set(self.now_ms() + 180);
-            let cb = Rc::clone(&self.on_bounds_changed);
-            cb(anim.target);
-        }
+        self.programmatic_resize_until_ms.set(self.now_ms() + 250);
+        self.apply_bounds_dip_on_mon(target, &mon);
+        let cb = Rc::clone(&self.on_bounds_changed);
+        cb(target);
     }
 
     fn schedule_save_bounds(&self) {
@@ -1121,7 +1147,7 @@ impl AppWindow {
         }));
         if clamped != cur {
             self.programmatic_resize_until_ms.set(self.now_ms() + 250);
-            self.apply_bounds_dip(clamped);
+            self.apply_bounds_dip_on_mon(clamped, &mon);
         }
         let cb = Rc::clone(&self.on_bounds_changed);
         cb(clamped);
@@ -1139,7 +1165,6 @@ impl AppWindow {
     }
 
     pub fn start_drag(&self) {
-        self.cancel_resize_anim();
         unsafe {
             ReleaseCapture();
             SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -1158,7 +1183,6 @@ impl AppWindow {
             "se" => HTBOTTOMRIGHT,
             _ => return,
         };
-        self.cancel_resize_anim();
         unsafe {
             ReleaseCapture();
             SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, ht, 0);
@@ -1183,9 +1207,22 @@ impl AppWindow {
         }
     }
 
+    pub fn recreate_webview(&self) {
+        let old = self.webview.borrow_mut().take();
+        if let Some(host) = old {
+            host.borrow_mut().close();
+        }
+        if self.is_visible() && !self.is_quitting.get() && self.ensure_webview(true).is_none() {
+            (self.on_webview_event)(WebViewEvent::StartupFailed);
+        }
+    }
+
     pub fn reload_webview(&self) {
-        if let Some(wv) = self.webview.borrow().clone() {
+        let current = self.webview.borrow().clone();
+        if let Some(wv) = current {
             wv.borrow().reload();
+        } else if self.is_visible() {
+            let _ = self.ensure_webview(true);
         }
     }
 
@@ -1193,7 +1230,7 @@ impl AppWindow {
         if self.is_quitting.replace(true) {
             return;
         }
-        self.cancel_resize_anim();
+        self.cancel_idle_teardown();
         unsafe {
             KillTimer(self.hwnd, TIMER_SAVE_BOUNDS);
         }
@@ -1311,14 +1348,30 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 let w = (lparam & 0xFFFF) as i16 as i32;
                 let h = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 if wparam == SIZE_MINIMIZED {
+                    let wv = win_rc.borrow().webview.borrow().clone();
+                    if let Some(wv) = wv {
+                        wv.borrow().suspend();
+                    }
+                    win_rc.borrow().schedule_idle_teardown();
                     win_rc.borrow().notify_visibility(false);
                 } else {
                     if IsWindowVisible(hwnd) != 0 {
+                        win_rc.borrow().cancel_idle_teardown();
+                        let wv = win_rc.borrow().webview.borrow().clone();
+                        if let Some(wv) = wv {
+                            if wv.borrow().is_suspended() {
+                                wv.borrow().resume();
+                            }
+                            wv.borrow().set_bounds(w, h);
+                        } else {
+                            let _ = win_rc.borrow().ensure_webview(true);
+                        }
                         win_rc.borrow().notify_visibility(true);
-                    }
-                    let wv = win_rc.borrow().webview.borrow().clone();
-                    if let Some(wv) = wv {
-                        wv.borrow().set_bounds(w, h);
+                    } else {
+                        let wv = win_rc.borrow().webview.borrow().clone();
+                        if let Some(wv) = wv {
+                            wv.borrow().set_bounds(w, h);
+                        }
                     }
                     win_rc.borrow().schedule_save_bounds();
                 }
@@ -1338,16 +1391,28 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
         WM_SHOWWINDOW => {
             if let Some(win_rc) = upgrade_window(hwnd) {
                 let visible = wparam != 0;
+                if visible {
+                    win_rc.borrow().cancel_idle_teardown();
+                    let wv = win_rc.borrow().webview.borrow().clone();
+                    if let Some(wv) = wv {
+                        if wv.borrow().is_suspended() {
+                            wv.borrow().resume();
+                        }
+                    } else {
+                        let _ = win_rc.borrow().ensure_webview(true);
+                    }
+                } else {
+                    let wv = win_rc.borrow().webview.borrow().clone();
+                    if let Some(wv) = wv {
+                        wv.borrow().suspend();
+                    }
+                    win_rc.borrow().schedule_idle_teardown();
+                }
                 win_rc.borrow().notify_visibility(visible);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_ENTERSIZEMOVE => {
-            if let Some(win_rc) = upgrade_window(hwnd) {
-                win_rc.borrow().cancel_resize_anim();
-            }
-            0
-        }
+        WM_ENTERSIZEMOVE => 0,
         WM_EXITSIZEMOVE => {
             if let Some(win_rc) = upgrade_window(hwnd) {
                 win_rc.borrow().keep_inside_work_area();
@@ -1377,10 +1442,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
         }
         WM_TIMER => {
             if let Some(win_rc) = upgrade_window(hwnd) {
-                if wparam == TIMER_RESIZE_ANIM {
-                    win_rc.borrow().step_resize_anim();
-                } else if wparam == TIMER_SAVE_BOUNDS {
+                if wparam == TIMER_SAVE_BOUNDS {
                     win_rc.borrow().handle_save_bounds_timer();
+                } else if wparam == TIMER_IDLE_TEARDOWN {
+                    win_rc.borrow().handle_idle_teardown_timer();
                 }
             }
             0

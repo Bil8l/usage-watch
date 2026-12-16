@@ -24,7 +24,7 @@ Usage Watch is free and works with Antigravity, ChatGPT / Codex, Claude, GitHub 
 | macOS 11+ · Intel and Apple Silicon | [Universal disk image](https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg) | Drag UsageWatch into Applications and open it there. |
 | Linux · x86_64 and ARM64 | [Packages and portable builds](https://github.com/Bil8l/usage-watch/releases/latest) | Choose a DEB, RPM, Arch package, AppImage, or portable archive for your system. |
 
-**Updating on Mac?** Quit Usage Watch from the menu bar, replace the copy in Applications, and reopen it. If Apple cannot verify the developer, the disk image includes an **Open Privacy & Security** shortcut. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before approving a download.
+**Updating on Mac?** Quit Usage Watch from the menu bar, replace the copy in Applications, and reopen it. If Apple cannot verify the developer, open **System Settings → Privacy & Security** and look under **Security**. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before approving a download.
 
 <details>
 <summary>Linux installation commands</summary>

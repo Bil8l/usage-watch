@@ -537,7 +537,7 @@ fn fetch_text_https(url: &str, max_redirects: u8) -> Option<String> {
 
 pub struct IconCache {
     icons_dir: PathBuf,
-    mem: HashMap<String, String>,
+    mem: HashMap<String, Option<String>>,
 }
 
 impl IconCache {
@@ -557,15 +557,14 @@ impl IconCache {
 
     pub fn read_cached(&mut self, icon_id: &str) -> Option<String> {
         if let Some(cached) = self.mem.get(icon_id) {
-            return Some(cached.clone());
+            return cached.clone();
         }
         let fp = self.icon_file_path(icon_id)?;
-        let svg = fs::read_to_string(&fp).ok()?;
-        if svg.starts_with("<svg") {
-            self.mem.insert(icon_id.to_string(), svg.clone());
-            return Some(svg);
-        }
-        None
+        let loaded = fs::read_to_string(&fp)
+            .ok()
+            .filter(|svg| svg.starts_with("<svg"));
+        self.mem.insert(icon_id.to_string(), loaded.clone());
+        loaded
     }
 
     pub fn ensure_icon(&mut self, icon_id: &str, url: &str) -> Option<String> {
@@ -584,7 +583,7 @@ impl IconCache {
                 let _ = fs::write(&fp, clean.as_bytes());
             }
         }
-        self.mem.insert(icon_id.to_string(), clean.clone());
+        self.mem.insert(icon_id.to_string(), Some(clean.clone()));
         Some(clean)
     }
 

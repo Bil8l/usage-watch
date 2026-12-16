@@ -18,8 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use crate::json::Json;
 use crate::json_obj;
@@ -34,10 +33,15 @@ use crate::platform::watcher::{watch_dir, DirWatcher};
 pub const DEFAULT_STALE_MS: i64 = 300_000;
 const CLAUDE_LIVE_PID_STALE_MS: i64 = 10 * 60 * 1000;
 const AG_DB_STALE_MS: i64 = 10 * 60 * 1000;
-const TAIL_READ_BYTES: usize = 64 * 1024;
-const TAIL_FALLBACK_BYTES: usize = 256 * 1024;
-const DIR_RESCAN_MS: i64 = 4000;
-const HUB_RESCAN_MS: i64 = 2500;
+const TAIL_READ_BYTES: usize = 16 * 1024;
+const TAIL_FALLBACK_BYTES: usize = 64 * 1024;
+const DIR_RESCAN_WATCHED_MS: i64 = 20_000;
+const DIR_RESCAN_UNWATCHED_MS: i64 = 8_000;
+const HUB_RESCAN_ACTIVE_MS: i64 = 10_000;
+const HUB_RESCAN_EMPTY_MS: i64 = 15_000;
+const HUB_RPC_ACTIVE_MS: i64 = 4_000;
+const HUB_RPC_IDLE_MS: i64 = 10_000;
+const PID_RECHECK_MS: i64 = 5_000;
 const HOT_WATCH_TTL_MS: i64 = 15 * 60 * 1000;
 
 const RPC_CONVERSATIONS_PATH: &str = "/product.v1.ConversationService/ListConversations";
@@ -158,10 +162,6 @@ fn stat_safe(path: &Path) -> Option<FileStat> {
     })
 }
 
-fn newest_mtime_ms(paths: &[PathBuf]) -> i64 {
-    newest_mtime_and_size_fp(paths).0
-}
-
 fn newest_mtime_and_size_fp(paths: &[PathBuf]) -> (i64, u64) {
     let mut max = 0i64;
     let mut fp = 0u64;
@@ -197,7 +197,11 @@ pub fn parse_sql_timestamp_ms(raw: &Json) -> Option<i64> {
     }
 }
 
-pub fn read_tail_lines(file_path: &Path, max_bytes: usize) -> Vec<String> {
+fn read_tail_lines_with_buf(
+    file_path: &Path,
+    max_bytes: usize,
+    scratch: &mut Vec<u8>,
+) -> Vec<String> {
     let Ok(mut file) = File::open(file_path) else {
         return Vec::new();
     };
@@ -213,7 +217,10 @@ pub fn read_tail_lines(file_path: &Path, max_bytes: usize) -> Vec<String> {
     if file.seek(SeekFrom::Start(offset)).is_err() {
         return Vec::new();
     }
-    let mut buf = vec![0u8; read_size];
+    if scratch.len() < read_size {
+        scratch.resize(read_size, 0);
+    }
+    let buf = &mut scratch[..read_size];
     let mut total_read = 0usize;
     while total_read < read_size {
         match file.read(&mut buf[total_read..]) {
@@ -222,17 +229,26 @@ pub fn read_tail_lines(file_path: &Path, max_bytes: usize) -> Vec<String> {
             Err(_) => return Vec::new(),
         }
     }
-    let mut text = String::from_utf8_lossy(&buf[..total_read]).into_owned();
-    if offset > 0 {
-        if let Some(nl) = text.find('\n') {
-            text = text[nl + 1..].to_string();
+    let text = String::from_utf8_lossy(&buf[..total_read]);
+    let slice = if offset > 0 {
+        match text.find('\n') {
+            Some(nl) => &text[nl + 1..],
+            None => &text[..],
         }
-    }
-    text.split('\n')
+    } else {
+        &text[..]
+    };
+    slice
+        .split('\n')
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.trim().is_empty())
         .map(str::to_string)
         .collect()
+}
+
+pub fn read_tail_lines(file_path: &Path, max_bytes: usize) -> Vec<String> {
+    let mut scratch = Vec::new();
+    read_tail_lines_with_buf(file_path, max_bytes, &mut scratch)
 }
 
 pub fn classify_antigravity_conversations(conversations: &[Json]) -> Json {
@@ -600,10 +616,32 @@ struct AgHubInfo {
     https_port: Option<u16>,
 }
 
+#[derive(Clone)]
 struct AgHubQueryResult {
     email: Option<String>,
     hub: AgHubInfo,
     conversations: Vec<Json>,
+}
+
+struct HubFileCacheEntry {
+    mtime_ms: i64,
+    size: u64,
+    pid: u32,
+    csrf_token: String,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+    dead: bool,
+}
+
+struct ClaudeSessionCacheEntry {
+    mtime_ms: i64,
+    size: u64,
+    pid: u32,
+    session_id: String,
+    status: String,
+    status_updated_at: i64,
+    dead: bool,
+    last_pid_check_ms: i64,
 }
 
 #[derive(Clone)]
@@ -640,7 +678,7 @@ struct DbCheckCacheEntry {
 
 struct T3CacheEntry {
     mtime_ms: i64,
-    at: i64,
+    size_fp: u64,
     keys: Vec<String>,
 }
 
@@ -676,31 +714,43 @@ pub struct ActivityTracker {
     home_dir: PathBuf,
     custom_home: bool,
     cached_ag_hubs: Vec<AgHubInfo>,
+    hub_file_cache: HashMap<PathBuf, HubFileCacheEntry>,
+    dead_pids: HashSet<u32>,
+    last_ag_rpc_at: i64,
+    last_ag_rpc_results: Vec<AgHubQueryResult>,
+    last_ag_rpc_working: bool,
+    last_ag_db_fp: (i64, u64, i64, u64),
     t3_profiles: HashMap<String, String>,
     ag_cli_account: Option<String>,
     ag_cli_oauth_cache: (i64, Option<String>),
-    hub_email_cache: HashMap<u32, String>,
     last_ag_hub_scan: i64,
 
-    // Hot-file caches to keep 2Hz polling near-zero CPU/IO
+    // Hot-file & directory caches to keep polling near-zero CPU/IO
+    tail_scratch: Vec<u8>,
     tail_cache: HashMap<PathBuf, TailCacheEntry>,
     tail_cache_order: Vec<PathBuf>,
+    claude_session_cache: HashMap<PathBuf, ClaudeSessionCacheEntry>,
+    seen_live_claude_ids: HashSet<String>,
     claude_hot_files: Vec<ClaudeHotFile>,
     last_claude_scan: i64,
     cursor_hot_files: Vec<CursorHotFile>,
     last_cursor_scan: i64,
+    codex_dir_files: Vec<PathBuf>,
+    last_codex_dir_scan: i64,
     codex_thread_paths: Vec<PathBuf>,
-    last_codex_state_mtime: i64,
+    last_codex_state_fp: (i64, u64),
     codex_auth_cache: (i64, Option<String>),
+    copilot_event_files: Vec<PathBuf>,
+    last_copilot_dir_scan: i64,
     db_check_cache: HashMap<String, DbCheckCacheEntry>,
     t3_cache: Option<T3CacheEntry>,
 
-    // Real-time watcher hint tracking
+    // Real-time watcher hint tracking (zero thread-per-event spawning)
     watched_claude_files: Arc<Mutex<WatchedFileList>>,
     watched_codex_files: Arc<Mutex<WatchedFileList>>,
     watched_cursor_files: Arc<Mutex<WatchedFileList>>,
+    hinted_providers: Arc<Mutex<HashSet<&'static str>>>,
     watchers: Vec<DirWatcher>,
-    hint_pending: Arc<AtomicBool>,
     disposed: Arc<AtomicBool>,
 }
 
@@ -711,55 +761,72 @@ impl ActivityTracker {
             home_dir: home_dir_opt.unwrap_or_else(home_dir),
             custom_home,
             cached_ag_hubs: Vec::new(),
+            hub_file_cache: HashMap::new(),
+            dead_pids: HashSet::new(),
+            last_ag_rpc_at: 0,
+            last_ag_rpc_results: Vec::new(),
+            last_ag_rpc_working: false,
+            last_ag_db_fp: (0, 0, 0, 0),
             t3_profiles: HashMap::new(),
             ag_cli_account: None,
             ag_cli_oauth_cache: (0, None),
-            hub_email_cache: HashMap::new(),
             last_ag_hub_scan: 0,
+            tail_scratch: Vec::new(),
             tail_cache: HashMap::new(),
             tail_cache_order: Vec::new(),
+            claude_session_cache: HashMap::new(),
+            seen_live_claude_ids: HashSet::new(),
             claude_hot_files: Vec::new(),
             last_claude_scan: 0,
             cursor_hot_files: Vec::new(),
             last_cursor_scan: 0,
+            codex_dir_files: Vec::new(),
+            last_codex_dir_scan: 0,
             codex_thread_paths: Vec::new(),
-            last_codex_state_mtime: 0,
+            last_codex_state_fp: (0, 0),
             codex_auth_cache: (0, None),
+            copilot_event_files: Vec::new(),
+            last_copilot_dir_scan: 0,
             db_check_cache: HashMap::new(),
             t3_cache: None,
             watched_claude_files: Arc::new(Mutex::new(WatchedFileList::new())),
             watched_codex_files: Arc::new(Mutex::new(WatchedFileList::new())),
             watched_cursor_files: Arc::new(Mutex::new(WatchedFileList::new())),
+            hinted_providers: Arc::new(Mutex::new(HashSet::new())),
             watchers: Vec::new(),
-            hint_pending: Arc::new(AtomicBool::new(false)),
             disposed: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn schedule_debounced_hint(
-        hint_pending: &Arc<AtomicBool>,
+    fn dir_rescan_ms(&self) -> i64 {
+        if self.watchers.is_empty() {
+            DIR_RESCAN_UNWATCHED_MS
+        } else {
+            DIR_RESCAN_WATCHED_MS
+        }
+    }
+
+    pub fn take_hinted_providers(&self) -> Vec<&'static str> {
+        if let Ok(mut set) = self.hinted_providers.lock() {
+            set.drain().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn record_hint(
+        hinted: &Arc<Mutex<HashSet<&'static str>>>,
         disposed: &Arc<AtomicBool>,
+        provider: &'static str,
         on_hint: &Arc<dyn Fn() + Send + Sync>,
     ) {
         if disposed.load(Ordering::Acquire) {
             return;
         }
-        if hint_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
+        if let Ok(mut set) = hinted.lock() {
+            set.insert(provider);
         }
-        let pending_clone = Arc::clone(hint_pending);
-        let disposed_clone = Arc::clone(disposed);
-        let cb_clone = Arc::clone(on_hint);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(70));
-            pending_clone.store(false, Ordering::Release);
-            if !disposed_clone.load(Ordering::Acquire) {
-                cb_clone();
-            }
-        });
+        on_hint();
     }
 
     fn add_watcher<F>(&mut self, dir_path: &Path, recursive: bool, on_event: F)
@@ -781,7 +848,9 @@ impl ActivityTracker {
     pub fn start_watchers(&mut self, on_hint: Arc<dyn Fn() + Send + Sync>) {
         self.dispose();
         self.disposed = Arc::new(AtomicBool::new(false));
-        self.hint_pending = Arc::new(AtomicBool::new(false));
+        if let Ok(mut set) = self.hinted_providers.lock() {
+            set.clear();
+        }
 
         let supports_recursive = cfg!(windows) || cfg!(target_os = "macos") || cfg!(target_os = "linux");
 
@@ -790,7 +859,7 @@ impl ActivityTracker {
             {
                 let base = claude_proj.clone();
                 let watched = Arc::clone(&self.watched_claude_files);
-                let pending = Arc::clone(&self.hint_pending);
+                let hinted = Arc::clone(&self.hinted_providers);
                 let disposed = Arc::clone(&self.disposed);
                 let cb = Arc::clone(&on_hint);
                 self.add_watcher(&claude_proj, true, move |rel| {
@@ -798,7 +867,7 @@ impl ActivityTracker {
                         if let Ok(mut list) = watched.lock() {
                             list.record(base.join(rel));
                         }
-                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                        Self::record_hint(&hinted, &disposed, "claude", &cb);
                     }
                 });
             }
@@ -807,7 +876,7 @@ impl ActivityTracker {
             {
                 let base = codex_sessions.clone();
                 let watched = Arc::clone(&self.watched_codex_files);
-                let pending = Arc::clone(&self.hint_pending);
+                let hinted = Arc::clone(&self.hinted_providers);
                 let disposed = Arc::clone(&self.disposed);
                 let cb = Arc::clone(&on_hint);
                 self.add_watcher(&codex_sessions, true, move |rel| {
@@ -815,7 +884,7 @@ impl ActivityTracker {
                         if let Ok(mut list) = watched.lock() {
                             list.record(base.join(rel));
                         }
-                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                        Self::record_hint(&hinted, &disposed, "codex", &cb);
                     }
                 });
             }
@@ -824,7 +893,7 @@ impl ActivityTracker {
             {
                 let base = cursor_proj.clone();
                 let watched = Arc::clone(&self.watched_cursor_files);
-                let pending = Arc::clone(&self.hint_pending);
+                let hinted = Arc::clone(&self.hinted_providers);
                 let disposed = Arc::clone(&self.disposed);
                 let cb = Arc::clone(&on_hint);
                 self.add_watcher(&cursor_proj, true, move |rel| {
@@ -832,7 +901,7 @@ impl ActivityTracker {
                         if let Ok(mut list) = watched.lock() {
                             list.record(base.join(rel));
                         }
-                        Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                        Self::record_hint(&hinted, &disposed, "cursor", &cb);
                     }
                 });
             }
@@ -841,49 +910,49 @@ impl ActivityTracker {
         // Watch SQLite WAL directories for instant Codex, Antigravity, Copilot, OpenCode updates
         {
             let dir = self.home_dir.join(".codex").join("sqlite");
-            let pending = Arc::clone(&self.hint_pending);
+            let hinted = Arc::clone(&self.hinted_providers);
             let disposed = Arc::clone(&self.disposed);
             let cb = Arc::clone(&on_hint);
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("codex.db") {
-                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    Self::record_hint(&hinted, &disposed, "codex", &cb);
                 }
             });
         }
         {
             let dir = self.home_dir.join(".gemini").join("antigravity");
-            let pending = Arc::clone(&self.hint_pending);
+            let hinted = Arc::clone(&self.hinted_providers);
             let disposed = Arc::clone(&self.disposed);
             let cb = Arc::clone(&on_hint);
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("conversation_summaries.db")
                     || name == "agyhub_summaries_proto.pb"
                 {
-                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    Self::record_hint(&hinted, &disposed, "antigravity", &cb);
                 }
             });
         }
         {
             let dir = self.home_dir.join(".gemini").join("antigravity-cli");
-            let pending = Arc::clone(&self.hint_pending);
+            let hinted = Arc::clone(&self.hinted_providers);
             let disposed = Arc::clone(&self.disposed);
             let cb = Arc::clone(&on_hint);
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("conversation_summaries.db")
                     || name == "jetbox_summaries_proto.pb"
                 {
-                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    Self::record_hint(&hinted, &disposed, "antigravity", &cb);
                 }
             });
         }
         {
             let dir = self.home_dir.join(".copilot");
-            let pending = Arc::clone(&self.hint_pending);
+            let hinted = Arc::clone(&self.hinted_providers);
             let disposed = Arc::clone(&self.disposed);
             let cb = Arc::clone(&on_hint);
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("session-store.db") {
-                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    Self::record_hint(&hinted, &disposed, "copilot", &cb);
                 }
             });
         }
@@ -893,12 +962,12 @@ impl ActivityTracker {
                 .join(".local")
                 .join("share")
                 .join("opencode");
-            let pending = Arc::clone(&self.hint_pending);
+            let hinted = Arc::clone(&self.hinted_providers);
             let disposed = Arc::clone(&self.disposed);
             let cb = Arc::clone(&on_hint);
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("opencode.db") {
-                    Self::schedule_debounced_hint(&pending, &disposed, &cb);
+                    Self::record_hint(&hinted, &disposed, "acp:opencode", &cb);
                 }
             });
         }
@@ -907,6 +976,9 @@ impl ActivityTracker {
     pub fn dispose(&mut self) {
         self.disposed.store(true, Ordering::Release);
         self.watchers.clear();
+        if let Ok(mut set) = self.hinted_providers.lock() {
+            set.clear();
+        }
     }
 
     pub fn set_t3_profiles(&mut self, profiles: HashMap<String, String>) {
@@ -929,10 +1001,11 @@ impl ActivityTracker {
                 return hit.result.clone();
             }
         }
-        let mut lines = read_tail_lines(file_path, TAIL_READ_BYTES);
+        let mut lines = read_tail_lines_with_buf(file_path, TAIL_READ_BYTES, &mut self.tail_scratch);
         let mut result = classifier(&lines);
         if result.get_bool("decisive") != Some(true) && (st.size as usize) > TAIL_READ_BYTES {
-            lines = read_tail_lines(file_path, TAIL_FALLBACK_BYTES);
+            lines =
+                read_tail_lines_with_buf(file_path, TAIL_FALLBACK_BYTES, &mut self.tail_scratch);
             result = classifier(&lines);
         }
         let key = file_path.to_path_buf();
@@ -992,7 +1065,31 @@ impl ActivityTracker {
         out
     }
 
-    fn find_live_antigravity_hubs(&self) -> Vec<AgHubInfo> {
+    fn find_live_antigravity_hubs(&mut self) -> Vec<AgHubInfo> {
+        use crate::core::providers::antigravity::{
+            hub_port_might_be_listening, parse_hub_filename_port,
+        };
+
+        let mut raw_files: Vec<(String, PathBuf)> = Vec::new();
+        for dir in self.get_antigravity_daemon_dirs() {
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with("hub_") || !name_str.ends_with(".json") {
+                    continue;
+                }
+                raw_files.push((name_str.into_owned(), entry.path()));
+            }
+        }
+        if raw_files.is_empty() {
+            self.hub_file_cache.clear();
+            return Vec::new();
+        }
+
+        // Fetch listening TCP ports once and pre-filter `hub_<port>.json` BEFORE stat/read/OpenProcess.
         let listening = get_listening_tcp_port_pids();
         let port_owned_by = |port: u16, pid: u32| -> bool {
             match &listening {
@@ -1000,22 +1097,85 @@ impl ActivityTracker {
                 None => true,
             }
         };
-        let mut live = Vec::new();
-        for dir in self.get_antigravity_daemon_dirs() {
-            let Ok(read_dir) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut entries: Vec<(i64, AgHubInfo)> = Vec::new();
-            for entry in read_dir.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if !name_str.starts_with("hub_") || !name_str.ends_with(".json") {
+
+        let mut entries: Vec<(i64, AgHubInfo)> = Vec::new();
+        let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(raw_files.len());
+
+        for (name_str, full) in raw_files {
+            seen_paths.insert(full.clone());
+            if let (Some(port), Some(map)) = (parse_hub_filename_port(&name_str), &listening) {
+                if !hub_port_might_be_listening(port, map) {
                     continue;
                 }
-                let full = entry.path();
-                let Some(st) = stat_safe(&full) else {
-                    continue;
-                };
+            }
+            let Some(st) = stat_safe(&full) else {
+                continue;
+            };
+
+            let (pid, csrf, hp, hsp) = if let Some(cached) = self.hub_file_cache.get_mut(&full) {
+                if cached.mtime_ms == st.mtime_ms && cached.size == st.size {
+                    if cached.dead || self.dead_pids.contains(&cached.pid) {
+                        cached.dead = true;
+                        continue;
+                    }
+                    if !is_pid_alive(cached.pid) {
+                        cached.dead = true;
+                        if self.dead_pids.len() >= 256 {
+                            self.dead_pids.clear();
+                        }
+                        self.dead_pids.insert(cached.pid);
+                        continue;
+                    }
+                    (
+                        cached.pid,
+                        cached.csrf_token.clone(),
+                        cached.http_port,
+                        cached.https_port,
+                    )
+                } else {
+                    let Some(data) = read_json_safe(&full) else {
+                        continue;
+                    };
+                    let Some(csrf) = data
+                        .get_str("csrfToken")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(pid) = data.get_i64("pid").filter(|&p| p > 0).map(|p| p as u32) else {
+                        continue;
+                    };
+                    let http_port = data
+                        .get_i64("httpPort")
+                        .filter(|&p| p > 0 && p <= 65535)
+                        .map(|p| p as u16);
+                    let https_port = data
+                        .get_i64("httpsPort")
+                        .filter(|&p| p > 0 && p <= 65535)
+                        .map(|p| p as u16);
+                    let dead = self.dead_pids.contains(&pid) || !is_pid_alive(pid);
+                    if dead {
+                        if self.dead_pids.len() >= 256 {
+                            self.dead_pids.clear();
+                        }
+                        self.dead_pids.insert(pid);
+                    }
+                    *cached = HubFileCacheEntry {
+                        mtime_ms: st.mtime_ms,
+                        size: st.size,
+                        pid,
+                        csrf_token: csrf.clone(),
+                        http_port,
+                        https_port,
+                        dead,
+                    };
+                    if dead {
+                        continue;
+                    }
+                    (pid, csrf, http_port, https_port)
+                }
+            } else {
                 let Some(data) = read_json_safe(&full) else {
                     continue;
                 };
@@ -1029,39 +1189,60 @@ impl ActivityTracker {
                 let Some(pid) = data.get_i64("pid").filter(|&p| p > 0).map(|p| p as u32) else {
                     continue;
                 };
-                if !is_pid_alive(pid) {
-                    continue;
-                }
                 let http_port = data
                     .get_i64("httpPort")
                     .filter(|&p| p > 0 && p <= 65535)
-                    .map(|p| p as u16)
-                    .filter(|&p| port_owned_by(p, pid));
+                    .map(|p| p as u16);
                 let https_port = data
                     .get_i64("httpsPort")
                     .filter(|&p| p > 0 && p <= 65535)
-                    .map(|p| p as u16)
-                    .filter(|&p| port_owned_by(p, pid));
-                if http_port.is_none() && https_port.is_none() {
-                    continue;
+                    .map(|p| p as u16);
+                let dead = self.dead_pids.contains(&pid) || !is_pid_alive(pid);
+                if dead {
+                    if self.dead_pids.len() >= 256 {
+                        self.dead_pids.clear();
+                    }
+                    self.dead_pids.insert(pid);
                 }
-                entries.push((
-                    st.mtime_ms,
-                    AgHubInfo {
+                self.hub_file_cache.insert(
+                    full,
+                    HubFileCacheEntry {
+                        mtime_ms: st.mtime_ms,
+                        size: st.size,
                         pid,
-                        csrf_token: csrf,
+                        csrf_token: csrf.clone(),
                         http_port,
                         https_port,
+                        dead,
                     },
-                ));
+                );
+                if dead {
+                    continue;
+                }
+                (pid, csrf, http_port, https_port)
+            };
+
+            let http_port = hp.filter(|&p| port_owned_by(p, pid));
+            let https_port = hsp.filter(|&p| port_owned_by(p, pid));
+            if http_port.is_none() && https_port.is_none() {
+                continue;
             }
-            entries.sort_by(|a, b| b.0.cmp(&a.0));
-            live.extend(entries.into_iter().map(|(_, h)| h));
+            entries.push((
+                st.mtime_ms,
+                AgHubInfo {
+                    pid,
+                    csrf_token: csrf,
+                    http_port,
+                    https_port,
+                },
+            ));
         }
-        live
+        self.hub_file_cache.retain(|p, _| seen_paths.contains(p));
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        entries.into_iter().map(|(_, h)| h).collect()
     }
 
-    fn query_antigravity_hub(&mut self, hub: &AgHubInfo) -> Option<AgHubQueryResult> {
+    fn query_antigravity_hub(&self, hub: &AgHubInfo, db_active: bool) -> Option<AgHubQueryResult> {
         let mut attempts: Vec<(u16, bool)> = Vec::new();
         if let Some(p) = hub.http_port {
             attempts.push((p, false));
@@ -1098,8 +1279,10 @@ impl ActivityTracker {
                 continue;
             };
 
-            let mut email = self.hub_email_cache.get(&hub.pid).cloned();
-            if email.is_none() {
+            // Signing out and back in does not necessarily restart the daemon.
+            // Resolve identity alongside each active sample, never from a PID.
+            let mut email = None;
+            if db_active || classify_antigravity_conversations(&convs).get_bool("working") == Some(true) {
                 let user_url = format!("{}://127.0.0.1:{}{}", scheme, port, RPC_USER_STATUS_PATH);
                 let user_body = json_obj! {
                     "metadata" => json_obj! {
@@ -1108,24 +1291,15 @@ impl ActivityTracker {
                         "locale" => "en",
                     },
                 };
-                let u_headers = [
-                    ("Content-Type", "application/json"),
-                    ("x-codeium-csrf-token", hub.csrf_token.as_str()),
-                ];
-                let u_res = json_request("POST", &user_url, &u_headers, Some(&user_body), 650, false);
-                if u_res.ok {
-                    let u_json = u_res.json();
-                    if let Some(raw_email) = u_json
+                let response = json_request("POST", &user_url, &headers, Some(&user_body), 650, false);
+                if response.ok {
+                    email = response.json()
                         .as_ref()
                         .and_then(|j| j.get("userStatus"))
                         .and_then(|u| u.get_str("email"))
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let norm = raw_email.to_ascii_lowercase();
-                        self.hub_email_cache.insert(hub.pid, norm.clone());
-                        email = Some(norm);
-                    }
+                        .filter(|s| s.contains('@'))
+                        .map(str::to_ascii_lowercase);
                 }
             }
 
@@ -1213,40 +1387,16 @@ impl ActivityTracker {
     }
 
     fn unique_hub_email(live_responding: &[AgHubQueryResult]) -> Option<String> {
-        let mut unique: Option<&str> = None;
-        for r in live_responding {
-            if let Some(ref email) = r.email {
-                match unique {
-                    None => unique = Some(email.as_str()),
-                    Some(prev) if prev == email.as_str() => {}
-                    Some(_) => return None,
-                }
-            }
-        }
-        unique.map(str::to_string)
+        let first = live_responding.first()?.email.as_ref()?;
+        live_responding.iter()
+            .all(|r| r.email.as_ref() == Some(first))
+            .then(|| first.clone())
     }
 
-    fn resolve_antigravity_cli_account(
-        &mut self,
-        live_responding: &[AgHubQueryResult],
-    ) -> Option<String> {
-        if let Some(email) = self.get_antigravity_cli_oauth_email() {
-            return Some(email);
-        }
-        if let Some(ref email) = self.ag_cli_account {
-            return Some(email.clone());
-        }
-        if self
-            .home_dir
-            .join(".gemini")
-            .join("antigravity-unified-session")
-            .exists()
-        {
-            if let Some(email) = Self::unique_hub_email(live_responding) {
-                return Some(email);
-            }
-        }
-        None
+    fn resolve_antigravity_cli_account(&mut self) -> Option<String> {
+        // A unified session file can survive a switch to another IDE account.
+        // Use only the CLI identity reported by the CLI or provider.
+        self.get_antigravity_cli_oauth_email().or_else(|| self.ag_cli_account.clone())
     }
 
     fn merge_antigravity_hub_results(
@@ -1304,16 +1454,11 @@ impl ActivityTracker {
             }
         }
 
-        // Track whether CLI activity could not be attributed to an explicit account
-        // while another non-unified IDE account is active, so UI never misattributes it.
-        let mut cli_unattributed_conflict = false;
         if cli_db_working {
-            if let Some(cli_email) = self.resolve_antigravity_cli_account(live_responding) {
+            if let Some(cli_email) = self.resolve_antigravity_cli_account() {
                 if seen_accounts.insert(cli_email.clone()) {
                     active_accounts.push(cli_email);
                 }
-            } else if !live_responding.is_empty() {
-                cli_unattributed_conflict = true;
             }
         }
 
@@ -1367,9 +1512,8 @@ impl ActivityTracker {
             "activeCount" => total_count,
             "detail" => detail,
         };
-        if !active_accounts.is_empty() || cli_unattributed_conflict {
-            out.set("activeAccountKeys", Json::from(active_accounts));
-        }
+        // Explicitly empty keys mean the provider is busy but the identity is unknown.
+        out.set("activeAccountKeys", Json::from(active_accounts));
         out
     }
 
@@ -1383,12 +1527,12 @@ impl ActivityTracker {
             .join("userdata")
             .join("statev2.sqlite");
         let wal = PathBuf::from(format!("{}-wal", file.display()));
-        let mtime = newest_mtime_ms(&[file.clone(), wal]);
+        let (mtime, size_fp) = newest_mtime_and_size_fp(&[file.clone(), wal]);
         if mtime == 0 || (now - mtime) > AG_DB_STALE_MS {
             return Vec::new();
         }
         if let Some(ref cached) = self.t3_cache {
-            if cached.mtime_ms == mtime && (now - cached.at) < 2000 {
+            if cached.mtime_ms == mtime && cached.size_fp == size_fp {
                 return cached.keys.clone();
             }
         }
@@ -1420,19 +1564,16 @@ impl ActivityTracker {
                 }
                 self.t3_cache = Some(T3CacheEntry {
                     mtime_ms: mtime,
-                    at: now,
+                    size_fp,
                     keys: keys.clone(),
                 });
                 keys
             }
-            None => {
-                if let Some(ref cached) = self.t3_cache {
-                    if (now - cached.at) < 2000 {
-                        return cached.keys.clone();
-                    }
-                }
-                Vec::new()
-            }
+            None => self
+                .t3_cache
+                .as_ref()
+                .map(|c| c.keys.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -1444,28 +1585,89 @@ impl ActivityTracker {
             .cloned()
             .collect();
 
-        let to_query = if hubs.is_empty() || (now - self.last_ag_hub_scan) >= HUB_RESCAN_MS {
-            self.last_ag_hub_scan = now;
-            let discovered: Vec<AgHubInfo> = self
-                .find_live_antigravity_hubs()
-                .into_iter()
-                .take(6)
-                .collect();
-            if discovered.is_empty() {
-                self.cached_ag_hubs.clear();
-            }
-            discovered
+        // Always honor rescan backoff — never bypass HUB_RESCAN_EMPTY_MS when hubs.is_empty()!
+        let rescan_interval = if hubs.is_empty() {
+            HUB_RESCAN_EMPTY_MS
         } else {
-            hubs
+            HUB_RESCAN_ACTIVE_MS
+        };
+        let to_query =
+            if self.last_ag_hub_scan == 0 || (now - self.last_ag_hub_scan) >= rescan_interval {
+                self.last_ag_hub_scan = now;
+                let discovered: Vec<AgHubInfo> = self
+                    .find_live_antigravity_hubs()
+                    .into_iter()
+                    .take(6)
+                    .collect();
+                if discovered.is_empty() {
+                    self.cached_ag_hubs.clear();
+                }
+                discovered
+            } else {
+                hubs
+            };
+
+        if to_query.is_empty() {
+            self.last_ag_rpc_results.clear();
+            self.last_ag_rpc_working = false;
+            return self.merge_antigravity_hub_results(&[], now);
+        }
+
+        // Check local summary DB fingerprints first so we only fire HTTP RPCs on DB change or slow cadence.
+        let ide_db = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity")
+            .join("conversation_summaries.db");
+        let ide_wal = PathBuf::from(format!("{}-wal", ide_db.display()));
+        let cli_db = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("conversation_summaries.db");
+        let cli_wal = PathBuf::from(format!("{}-wal", cli_db.display()));
+        let (im, isz) = newest_mtime_and_size_fp(&[ide_db.clone(), ide_wal]);
+        let (cm, csz) = newest_mtime_and_size_fp(&[cli_db.clone(), cli_wal]);
+        let cur_db_fp = (im, isz, cm, csz);
+        let db_changed = cur_db_fp != self.last_ag_db_fp;
+        let rpc_interval = if self.last_ag_rpc_working {
+            HUB_RPC_ACTIVE_MS
+        } else {
+            HUB_RPC_IDLE_MS
         };
 
-        let mut live_responding = Vec::new();
-        for h in &to_query {
-            if let Some(res) = self.query_antigravity_hub(h) {
-                live_responding.push(res);
+        // WAL writes during streaming should not force an HTTP request per token.
+        let hubs_changed = !to_query.iter().map(|h| (h.pid, &h.csrf_token))
+            .eq(self.last_ag_rpc_results.iter().map(|r| (r.hub.pid, &r.hub.csrf_token)));
+        let should_rpc = hubs_changed || (db_changed && now - self.last_ag_rpc_at >= 1000)
+            || self.last_ag_rpc_at == 0
+            || self.last_ag_rpc_results.is_empty()
+            || (now - self.last_ag_rpc_at) >= rpc_interval;
+
+        let live_responding = if should_rpc {
+            let mut results = Vec::new();
+            let db_active = self.check_antigravity_summary_db("antigravity_ide_db", &ide_db, now)
+                .get_bool("working") == Some(true)
+                || self.check_antigravity_summary_db("antigravity_cli_db", &cli_db, now)
+                    .get_bool("working") == Some(true);
+            for h in &to_query {
+                if let Some(res) = self.query_antigravity_hub(h, db_active) {
+                    results.push(res);
+                }
             }
-        }
-        self.cached_ag_hubs = live_responding.iter().map(|r| r.hub.clone()).collect();
+            self.cached_ag_hubs = results.iter().map(|r| r.hub.clone()).collect();
+            self.last_ag_rpc_at = now;
+            self.last_ag_db_fp = cur_db_fp;
+            self.last_ag_rpc_working = results.iter().any(|r| {
+                classify_antigravity_conversations(&r.conversations).get_bool("working")
+                    == Some(true)
+            });
+            self.last_ag_rpc_results = results.clone();
+            results
+        } else {
+            self.last_ag_rpc_results.clone()
+        };
+
         self.merge_antigravity_hub_results(&live_responding, now)
     }
 
@@ -1511,7 +1713,8 @@ impl ActivityTracker {
     }
 
     fn get_claude_session_states(
-        &self,
+        &mut self,
+        now: i64,
     ) -> (HashSet<String>, HashSet<String>, HashMap<String, ClaudeLiveStatus>) {
         let mut live_ids = HashSet::new();
         let mut dead_ids = HashSet::new();
@@ -1519,14 +1722,54 @@ impl ActivityTracker {
 
         let sess_dir = self.home_dir.join(".claude").join("sessions");
         let Ok(entries) = fs::read_dir(&sess_dir) else {
+            self.claude_session_cache.clear();
             return (live_ids, dead_ids, live_statuses);
         };
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             if !name.to_string_lossy().ends_with(".json") {
                 continue;
             }
-            let Some(data) = read_json_safe(&entry.path()) else {
+            let path = entry.path();
+            seen_paths.insert(path.clone());
+            let Some(st) = stat_safe(&path) else {
+                continue;
+            };
+
+            let cache_hit = self.claude_session_cache.get_mut(&path).and_then(|c| {
+                let same_file = c.mtime_ms == st.mtime_ms && c.size == st.size;
+                // Re-read files modified within the last 50ms to handle rapid same-size rewrites.
+                if same_file && (c.dead || (now - st.mtime_ms).abs() >= 50) {
+                    if !c.dead && (now - c.last_pid_check_ms) >= PID_RECHECK_MS {
+                        c.last_pid_check_ms = now;
+                        if !is_pid_alive(c.pid) {
+                            c.dead = true;
+                        }
+                    }
+                    Some((c.dead, c.session_id.clone(), c.status.clone(), c.status_updated_at))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((dead, sid, status, status_updated_at)) = cache_hit {
+                if dead {
+                    dead_ids.insert(sid);
+                } else {
+                    live_ids.insert(sid.clone());
+                    live_statuses.insert(
+                        sid,
+                        ClaudeLiveStatus {
+                            status,
+                            status_updated_at,
+                        },
+                    );
+                }
+                continue;
+            }
+
+            let Some(data) = read_json_safe(&path) else {
                 continue;
             };
             let Some(pid) = data.get_i64("pid").filter(|&p| p > 0).map(|p| p as u32) else {
@@ -1537,24 +1780,42 @@ impl ActivityTracker {
                 Some(Json::Num(n)) if n.is_finite() => (*n as i64).to_string(),
                 _ => continue,
             };
-            if is_pid_alive(pid) {
+            let status = data.get_str("status").unwrap_or("").to_string();
+            let status_updated_at = data.get_i64("statusUpdatedAt").unwrap_or(0);
+            let alive = is_pid_alive(pid);
+            self.claude_session_cache.insert(
+                path,
+                ClaudeSessionCacheEntry {
+                    mtime_ms: st.mtime_ms,
+                    size: st.size,
+                    pid,
+                    session_id: sid.clone(),
+                    status: status.clone(),
+                    status_updated_at,
+                    dead: !alive,
+                    last_pid_check_ms: now,
+                },
+            );
+            if alive {
                 live_ids.insert(sid.clone());
                 live_statuses.insert(
                     sid,
                     ClaudeLiveStatus {
-                        status: data.get_str("status").unwrap_or("").to_string(),
-                        status_updated_at: data.get_i64("statusUpdatedAt").unwrap_or(0),
+                        status,
+                        status_updated_at,
                     },
                 );
             } else {
                 dead_ids.insert(sid);
             }
         }
+        self.claude_session_cache.retain(|p, _| seen_paths.contains(p));
         (live_ids, dead_ids, live_statuses)
     }
 
     fn refresh_claude_hot_files(&mut self, now: i64, force: bool) -> Vec<ClaudeHotFile> {
-        if !force && self.last_claude_scan > 0 && (now - self.last_claude_scan) < DIR_RESCAN_MS {
+        let rescan_ms = self.dir_rescan_ms();
+        if !force && self.last_claude_scan > 0 && (now - self.last_claude_scan) < rescan_ms {
             return self.claude_hot_files.clone();
         }
         self.last_claude_scan = now;
@@ -1631,15 +1892,19 @@ impl ActivityTracker {
             .map(|mut l| l.prune_and_keys(now))
             .unwrap_or_default();
 
-        let (live_ids, dead_ids, live_statuses) = self.get_claude_session_states();
-        let known_ids: HashSet<String> = self
-            .claude_hot_files
+        let (live_ids, dead_ids, live_statuses) = self.get_claude_session_states(now);
+        // Only force a project directory rescan when a *newly discovered* live session appears
+        // (never loop-rescan on every tick for a live session whose jsonl isn't in top-16).
+        let has_new_live = live_ids
             .iter()
-            .map(|f| f.session_id.clone())
-            .collect();
-        let has_unseen_live = live_ids.iter().any(|id| !known_ids.contains(id));
+            .any(|id| !self.seen_live_claude_ids.contains(id));
+        self.seen_live_claude_ids
+            .retain(|id| live_ids.contains(id));
+        for id in &live_ids {
+            self.seen_live_claude_ids.insert(id.clone());
+        }
 
-        let scanned = self.refresh_claude_hot_files(now, has_unseen_live);
+        let scanned = self.refresh_claude_hot_files(now, has_new_live);
 
         let mut candidate_map: HashMap<PathBuf, ClaudeHotFile> = HashMap::new();
         for item in scanned {
@@ -1828,21 +2093,30 @@ impl ActivityTracker {
     fn get_codex_recent_thread_paths(&mut self) -> Vec<PathBuf> {
         let state_db_path = self.home_dir.join(".codex").join("state_5.sqlite");
         let wal_path = PathBuf::from(format!("{}-wal", state_db_path.display()));
-        let latest_mtime = newest_mtime_ms(&[state_db_path.clone(), wal_path]);
-        if latest_mtime == 0 {
+        let fp = newest_mtime_and_size_fp(&[state_db_path.clone(), wal_path]);
+        if fp.0 == 0 {
             return Vec::new();
         }
-        if latest_mtime == self.last_codex_state_mtime {
+        if fp == self.last_codex_state_fp {
             return self.codex_thread_paths.clone();
         }
-        self.last_codex_state_mtime = latest_mtime;
+        self.last_codex_state_fp = fp;
 
         let mut paths = Vec::new();
         if let Some(db) = SqliteDb::open_readonly(&state_db_path) {
-            if let Ok(rows) = db.query_rows(
-                "SELECT rollout_path FROM threads ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 16",
-                &[],
-            ) {
+            // Prefer indexed `updated_at DESC` over `COALESCE(...)` which defeats SQLite indexes.
+            let rows_res = db
+                .query_rows(
+                    "SELECT rollout_path FROM threads ORDER BY updated_at DESC LIMIT 16",
+                    &[],
+                )
+                .or_else(|_| {
+                    db.query_rows(
+                        "SELECT rollout_path FROM threads ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 16",
+                        &[],
+                    )
+                });
+            if let Ok(rows) = rows_res {
                 for row in &rows {
                     if let Some(raw) =
                         SqliteDb::row_get(row, "rollout_path").and_then(|v| v.as_str())
@@ -1903,30 +2177,38 @@ impl ActivityTracker {
             candidate_paths.insert(p);
         }
 
-        let sessions_root = self.home_dir.join(".codex").join("sessions");
-        if sessions_root.exists() {
-            // Cover local today/yesterday + UTC today/yesterday across all UTC-12..UTC+14 offsets
-            let base_days = now.div_euclid(86_400_000);
-            let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
-            for offset in [-2i64, -1, 0, 1] {
-                let (y, m, d) = civil_from_days(base_days + offset);
-                candidate_dirs.insert(
-                    sessions_root
-                        .join(format!("{:04}", y))
-                        .join(format!("{:02}", m))
-                        .join(format!("{:02}", d)),
-                );
-            }
-            for dir in candidate_dirs {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for e in entries.flatten() {
-                    if e.file_name().to_string_lossy().ends_with(".jsonl") {
-                        candidate_paths.insert(e.path());
+        let rescan_ms = self.dir_rescan_ms();
+        if self.last_codex_dir_scan == 0 || (now - self.last_codex_dir_scan) >= rescan_ms {
+            self.last_codex_dir_scan = now;
+            self.codex_dir_files.clear();
+            let sessions_root = self.home_dir.join(".codex").join("sessions");
+            if sessions_root.exists() {
+                // Cover local today/yesterday + UTC today/yesterday across all UTC-12..UTC+14 offsets
+                let base_days = now.div_euclid(86_400_000);
+                let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
+                for offset in [-2i64, -1, 0, 1] {
+                    let (y, m, d) = civil_from_days(base_days + offset);
+                    candidate_dirs.insert(
+                        sessions_root
+                            .join(format!("{:04}", y))
+                            .join(format!("{:02}", m))
+                            .join(format!("{:02}", d)),
+                    );
+                }
+                for dir in candidate_dirs {
+                    let Ok(entries) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for e in entries.flatten() {
+                        if e.file_name().to_string_lossy().ends_with(".jsonl") {
+                            self.codex_dir_files.push(e.path());
+                        }
                     }
                 }
             }
+        }
+        for p in &self.codex_dir_files {
+            candidate_paths.insert(p.clone());
         }
 
         let mut active_count: i64 = 0;
@@ -1973,26 +2255,39 @@ impl ActivityTracker {
             return json_obj! { "working" => false };
         }
 
-        // 1. Check recent session-state/*/events.jsonl
-        let ss_dir = cop_dir.join("session-state");
-        if let Ok(entries) = fs::read_dir(&ss_dir) {
-            for d in entries.flatten() {
-                if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    continue;
+        // 1. Check recent session-state/*/events.jsonl (throttled directory walk)
+        let rescan_ms = self.dir_rescan_ms();
+        if self.last_copilot_dir_scan == 0 || (now - self.last_copilot_dir_scan) >= rescan_ms {
+            self.last_copilot_dir_scan = now;
+            self.copilot_event_files.clear();
+            let ss_dir = cop_dir.join("session-state");
+            if let Ok(entries) = fs::read_dir(&ss_dir) {
+                for d in entries.flatten() {
+                    if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let ev_path = d.path().join("events.jsonl");
+                    if let Some(st) = stat_safe(&ev_path) {
+                        if (now - st.mtime_ms) <= DEFAULT_STALE_MS * 2 {
+                            self.copilot_event_files.push(ev_path);
+                        }
+                    }
                 }
-                let ev_path = d.path().join("events.jsonl");
-                let Some(st) = stat_safe(&ev_path) else {
-                    continue;
-                };
-                if (now - st.mtime_ms) > DEFAULT_STALE_MS {
-                    continue;
-                }
-                let res = self.get_cached_tail(&ev_path, st, |lines| {
-                    classify_copilot_events_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
-                });
-                if res.get_bool("working") == Some(true) {
-                    return res;
-                }
+            }
+        }
+        let cop_paths = self.copilot_event_files.clone();
+        for ev_path in cop_paths {
+            let Some(st) = stat_safe(&ev_path) else {
+                continue;
+            };
+            if (now - st.mtime_ms) > DEFAULT_STALE_MS {
+                continue;
+            }
+            let res = self.get_cached_tail(&ev_path, st, |lines| {
+                classify_copilot_events_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
+            });
+            if res.get_bool("working") == Some(true) {
+                return res;
             }
         }
 
@@ -2040,7 +2335,8 @@ impl ActivityTracker {
     }
 
     fn refresh_cursor_hot_files(&mut self, now: i64) -> Vec<CursorHotFile> {
-        if self.last_cursor_scan > 0 && (now - self.last_cursor_scan) < DIR_RESCAN_MS {
+        let rescan_ms = self.dir_rescan_ms();
+        if self.last_cursor_scan > 0 && (now - self.last_cursor_scan) < rescan_ms {
             return self.cursor_hot_files.clone();
         }
         self.last_cursor_scan = now;
@@ -2534,6 +2830,29 @@ mod tests {
         let all = read_tail_lines(&tmp, 1024);
         assert_eq!(all, vec!["line-one-very-long", "line-two", "line-three"]);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn antigravity_switch_and_missing_identity_do_not_reuse_another_account() {
+        let mut tracker = ActivityTracker::new(Some(std::env::temp_dir().join("uw-ag-no-session")));
+        let mut hub = AgHubQueryResult {
+            email: Some("first@example.org".into()),
+            hub: AgHubInfo { pid: 1234, csrf_token: String::new(), http_port: None, https_port: None },
+            conversations: vec![json_obj! {
+                "id" => "active",
+                "state" => json_obj! { "runState" => "RUN_STATE_RUNNING" },
+            }],
+        };
+        for account in [Some("first@example.org"), Some("next@example.org"), None] {
+            hub.email = account.map(String::from);
+            let result = tracker.merge_antigravity_hub_results(std::slice::from_ref(&hub), now_ms());
+            let keys = result.get("activeAccountKeys").unwrap().as_array().unwrap();
+            assert_eq!(keys.len(), usize::from(account.is_some()));
+            assert_eq!(keys.first().and_then(Json::as_str), account);
+        }
+        let mut other = hub.clone();
+        other.email = Some("other@example.org".into());
+        assert!(ActivityTracker::unique_hub_email(&[other, hub]).is_none());
     }
 
     #[test]

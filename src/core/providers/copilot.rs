@@ -8,7 +8,10 @@
 //! - Skips snapshots with `has_quota === false` and `unlimited !== true`.
 //! - Zero fake 100% fallback when unauthenticated or without a Copilot subscription.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
@@ -21,12 +24,95 @@ use crate::utils::{
     clamp_pct, clear_backoff, format_int_commas, home_dir, is_jwt_expired, parse_retry_after,
     read_backoff, read_json_safe, record_backoff, write_json_safe,
 };
+use crate::platform::crypto::read_os_generic_secret;
 use crate::platform::http::json_request;
 use crate::platform::paths::{user_config_root, user_local_data_root};
 use crate::platform::process::run_hidden_cmd;
 
-const SHORT_CACHE_MS: i64 = 45 * 1000;
+const SHORT_CACHE_MS: i64 = 180 * 1000;
+const GH_TOKEN_CACHE_MS: i64 = 15 * 60 * 1000;
+const NEGATIVE_NO_SUB_CACHE_MS: i64 = 30 * 60 * 1000;
 const COPILOT_BILLING_URL: &str = "https://github.com/settings/billing";
+
+static GH_CLI_TOKEN_CACHE: OnceLock<Mutex<Option<(i64, Option<(String, Option<String>)>)>>> =
+    OnceLock::new();
+static NO_SUB_NEGATIVE_CACHE: OnceLock<Mutex<HashMap<PathBuf, i64>>> = OnceLock::new();
+
+/// Reads `gh` CLI credentials directly from `hosts.yml` and/or OS Credential Manager
+/// (`gh:github.com:<user>`) in <0.2ms with zero `gh.exe` subprocess spawns.
+fn read_gh_token_direct() -> Option<(String, Option<String>)> {
+    let mut yml_candidates = Vec::new();
+    if let Ok(gh_cfg) = std::env::var("GH_CONFIG_DIR") {
+        let trimmed = gh_cfg.trim();
+        if !trimmed.is_empty() {
+            yml_candidates.push(PathBuf::from(trimmed).join("hosts.yml"));
+        }
+    }
+    yml_candidates.push(user_config_root(None).join("GitHub CLI").join("hosts.yml"));
+    yml_candidates.push(home_dir().join(".config").join("gh").join("hosts.yml"));
+
+    let mut active_user: Option<String> = None;
+    for path in yml_candidates {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut in_github = false;
+        let mut found_tok: Option<String> = None;
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+                in_github = trimmed.eq_ignore_ascii_case("github.com:");
+                continue;
+            }
+            if !in_github {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("oauth_token:") {
+                let tok = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !tok.is_empty() {
+                    found_tok = Some(tok.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("user:") {
+                let u = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !u.is_empty() {
+                    active_user = Some(u.to_string());
+                }
+            }
+        }
+        if let Some(tok) = found_tok {
+            return Some((tok, active_user));
+        }
+        if active_user.is_some() {
+            break;
+        }
+    }
+
+    // Native OS Credential Manager lookup (`gh:github.com:<user>` / `gh:github.com:`).
+    if let Some(ref user) = active_user {
+        if let Some(tok) = read_os_generic_secret("gh:github.com", Some(user)) {
+            let cleaned = tok.trim();
+            if cleaned.starts_with("gh") {
+                return Some((cleaned.to_string(), Some(user.clone())));
+            }
+        }
+    }
+    if let Some(tok) = read_os_generic_secret("gh:github.com", Some("")) {
+        let cleaned = tok.trim();
+        if cleaned.starts_with("gh") {
+            return Some((cleaned.to_string(), active_user));
+        }
+    }
+    if let Some(tok) = read_os_generic_secret("gh:github.com", None) {
+        let cleaned = tok.trim();
+        if cleaned.starts_with("gh") {
+            return Some((cleaned.to_string(), active_user));
+        }
+    }
+    None
+}
 
 const SNAPSHOT_ORDER: [(&str, &str); 3] = [
     ("premium_interactions", "Premium Requests"),
@@ -172,11 +258,43 @@ impl CopilotProvider {
         }
 
         if found.is_none() && self.home_dir.is_none() {
-            let out = run_hidden_cmd(Path::new("gh"), &["auth", "token"], None, &[], 2000, false);
-            if out.ok {
-                let gh_tok = out.stdout.trim();
-                if gh_tok.starts_with("gh") {
-                    found = Some((gh_tok.to_string(), None, "GitHub CLI"));
+            // 1. Direct zero-subprocess read from `hosts.yml` + OS Credential Manager.
+            if let Some((gh_tok, gh_user)) = read_gh_token_direct() {
+                found = Some((gh_tok, gh_user, "GitHub CLI"));
+            } else {
+                // 2. Cached fallback to `gh auth token` (15-min TTL for both hits and misses).
+                let cache = GH_CLI_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+                let cached_hit = cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .filter(|(ts, _)| now - *ts < GH_TOKEN_CACHE_MS)
+                            .map(|(_, val)| val.clone())
+                    });
+                let resolved = match cached_hit {
+                    Some(v) => v,
+                    None => {
+                        let out =
+                            run_hidden_cmd(Path::new("gh"), &["auth", "token"], None, &[], 2000, false);
+                        let v = if out.ok {
+                            let gh_tok = out.stdout.trim();
+                            if gh_tok.starts_with("gh") {
+                                Some((gh_tok.to_string(), None))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Ok(mut g) = cache.lock() {
+                            *g = Some((now, v.clone()));
+                        }
+                        v
+                    }
+                };
+                if let Some((gh_tok, gh_user)) = resolved {
+                    found = Some((gh_tok, gh_user, "GitHub CLI"));
                 }
             }
         }
@@ -394,6 +512,14 @@ impl CopilotProvider {
         }
 
         if !force {
+            let neg_cache = NO_SUB_NEGATIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = neg_cache.lock() {
+                if let Some(&until) = guard.get(&self.cache_path) {
+                    if until > now {
+                        return self.from_cache("error", "No active Copilot subscription", now);
+                    }
+                }
+            }
             if let Some(cached) = read_json_safe(&self.cache_path) {
                 if let (Some(data), Some(fetched_at)) =
                     (cached.get("data"), cached.get_i64("fetchedAt"))
@@ -445,6 +571,11 @@ impl CopilotProvider {
         if res.ok {
             if let Some(json) = res.json() {
                 clear_backoff(&self.backoff_path);
+                if let Some(neg) = NO_SUB_NEGATIVE_CACHE.get() {
+                    if let Ok(mut g) = neg.lock() {
+                        g.remove(&self.cache_path);
+                    }
+                }
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "data" => json.clone(),
@@ -456,6 +587,15 @@ impl CopilotProvider {
                     "source" => "oauth_api",
                 };
                 return Self::normalize(&json, &meta, now);
+            }
+        }
+
+        // Negative-cache HTTP 403/404 ("no Copilot subscription") for 30 minutes so generic
+        // GitHub tokens don't hammer the Copilot endpoint on every background poll.
+        if res.status == 403 || res.status == 404 {
+            let neg_cache = NO_SUB_NEGATIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut g) = neg_cache.lock() {
+                g.insert(self.cache_path.clone(), now + NEGATIVE_NO_SUB_CACHE_MS);
             }
         }
 

@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::core::acp_probe::{probe_acp_agent, DEFAULT_PROBE_TIMEOUT_MS};
 use crate::core::icon_cache::IconCache;
@@ -373,7 +375,39 @@ fn get_search_dirs() -> Vec<PathBuf> {
     out
 }
 
-fn find_executable_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<String> {
+/// Indexes all executable filenames across `dirs` with a single `fs::read_dir` per directory
+/// (replacing O(agents × names × PATH_dirs × exts) `stat` storms with O(1) map lookups).
+fn build_executable_index(dirs: &[PathBuf]) -> HashMap<String, String> {
+    let mut index: HashMap<String, String> = HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let key = if cfg!(windows) {
+                name_str.to_ascii_lowercase()
+            } else {
+                name_str.to_string()
+            };
+            index
+                .entry(key)
+                .or_insert_with(|| entry.path().to_string_lossy().into_owned());
+        }
+    }
+    index
+}
+
+fn find_executable_in_index(bin_name: &str, index: &HashMap<String, String>) -> Option<String> {
     if bin_name.is_empty() {
         return None;
     }
@@ -382,14 +416,19 @@ fn find_executable_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<String> {
     #[cfg(not(windows))]
     const EXTS: &[&str] = &[""];
 
-    for dir in dirs {
-        for ext in EXTS {
-            let candidate = dir.join(format!("{}{}", bin_name, ext));
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.is_file() {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
-            }
+    let base = if cfg!(windows) {
+        bin_name.to_ascii_lowercase()
+    } else {
+        bin_name.to_string()
+    };
+    for ext in EXTS {
+        let key = if ext.is_empty() {
+            base.clone()
+        } else {
+            format!("{}{}", base, ext)
+        };
+        if let Some(path) = index.get(&key) {
+            return Some(path.clone());
         }
     }
     None
@@ -594,7 +633,31 @@ impl AcpRegistry {
     }
 
     pub fn get_cached_discovery(&self) -> Option<Json> {
-        read_json_safe(&self.discovery_cache_path)
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Json)>>> = OnceLock::new();
+        let meta = fs::metadata(&self.discovery_cache_path).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let len = meta.len();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cm, cl, val)) = guard.get(&self.discovery_cache_path) {
+                if *cm == mtime_ns && *cl == len {
+                    return Some(val.clone());
+                }
+            }
+        }
+        let parsed = read_json_safe(&self.discovery_cache_path)?;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 16 {
+                guard.clear();
+            }
+            guard.insert(self.discovery_cache_path.clone(), (mtime_ns, len, parsed.clone()));
+        }
+        Some(parsed)
     }
 
     pub fn prefetch_icons(&self, icon_cache: &mut IconCache, agents: &[Json]) {
@@ -698,6 +761,7 @@ impl AcpRegistry {
         }
 
         let search_dirs = get_search_dirs();
+        let exe_index = build_executable_index(&search_dirs);
         let mut detected: Vec<Json> = Vec::new();
         let mut icon_fetch_list: Vec<Json> = reg_agents.clone();
 
@@ -709,7 +773,7 @@ impl AcpRegistry {
             let bin_names = derive_binary_names(agent);
             let mut found_bin: Option<String> = None;
             for b in &bin_names {
-                found_bin = find_executable_in_dirs(b, &search_dirs);
+                found_bin = find_executable_in_index(b, &exe_index);
                 if found_bin.is_some() {
                     break;
                 }
@@ -725,7 +789,11 @@ impl AcpRegistry {
             let builtin_id = lookup_builtin_provider(id);
             let local_model = read_local_model_hint(id);
             let local_version = match (builtin_id, found_bin.as_deref()) {
-                (None, Some(exe)) => try_read_cli_version(exe),
+                (None, Some(exe)) if force => try_read_cli_version(exe),
+                (None, Some(_)) => prev_by_id.get(id)
+                    .and_then(|entry| entry.get_str("localVersion"))
+                    .unwrap_or_default()
+                    .to_string(),
                 _ => String::new(),
             };
             let prev_probe = prev_by_id

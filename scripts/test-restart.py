@@ -73,8 +73,10 @@ with tempfile.TemporaryDirectory(prefix="uw-restart-", ignore_cleanup_errors=os.
                 trigger_install_update(&cb_state_wv, &cb_wh_wv, None);
             }
     """))
+    # This fixture simulates a first launch and update. Never count either in PostHog.
+    build_env = dict(os.environ, UW_POSTHOG_TOKEN="", UW_POSTHOG_REGION="")
     subprocess.run([os.getenv("CARGO", "cargo"), "build", "--locked", "--release"],
-                   cwd=work, check=True)
+                   cwd=work, env=build_env, check=True)
     name = "UsageWatch.exe" if os.name == "nt" else "UsageWatch"
     original = work / "target/release" / name
     install = work / "install"

@@ -16,12 +16,10 @@ use std::os::windows::process::CommandExt;
 
 use crate::json::Json;
 use crate::json_obj;
+use crate::platform::process::spawn_in_job;
 
 pub const DEFAULT_PROBE_TIMEOUT_MS: u32 = 5500;
 const MAX_LINE_BYTES: usize = 128 * 1024;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn is_truthy(val: Option<&Json>) -> bool {
     match val {
@@ -115,8 +113,7 @@ pub fn resolve_acp_args(agent: &Json) -> Vec<String> {
 
     // Known standard CLI flags for ACP stdio mode
     match agent.get_str("id").unwrap_or("") {
-        "opencode" | "opencode-v2" => vec!["acp".to_string()],
-        "kiro" => vec!["acp".to_string()],
+        "antigravity-acp" | "opencode" | "opencode-v2" | "kiro" => vec!["acp".to_string()],
         "gemini" => vec!["--experimental-acp".to_string()],
         _ => Vec::new(),
     }
@@ -302,13 +299,8 @@ pub fn probe_acp_agent(exe_path: &str, agent: &Json, timeout_ms: u32) -> Json {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (mut child, mut job) = match spawn_in_job(&mut cmd) {
+        Ok(pair) => pair,
         Err(_) => {
             return json_obj! {
                 "ok" => false,
@@ -318,6 +310,7 @@ pub fn probe_acp_agent(exe_path: &str, agent: &Json, timeout_ms: u32) -> Json {
     };
 
     let Some(mut stdin) = child.stdin.take() else {
+        job.terminate();
         let _ = child.kill();
         let _ = child.wait();
         return json_obj! {
@@ -328,6 +321,7 @@ pub fn probe_acp_agent(exe_path: &str, agent: &Json, timeout_ms: u32) -> Json {
 
     let Some(mut stdout) = child.stdout.take() else {
         drop(stdin);
+        job.terminate();
         let _ = child.kill();
         let _ = child.wait();
         return json_obj! {
@@ -415,6 +409,7 @@ pub fn probe_acp_agent(exe_path: &str, agent: &Json, timeout_ms: u32) -> Json {
 
     if stdin.write_all(init_msg.as_bytes()).is_err() || stdin.flush().is_err() {
         drop(stdin);
+        job.terminate();
         let _ = child.kill();
         let _ = child.wait();
         return json_obj! {
@@ -436,6 +431,9 @@ pub fn probe_acp_agent(exe_path: &str, agent: &Json, timeout_ms: u32) -> Json {
     };
 
     drop(stdin);
+    // Kill entire process tree (e.g. cmd.exe -> node/agent -> MCP servers) so reader thread
+    // sees EOF immediately and zero orphan processes survive.
+    job.terminate();
     let _ = child.kill();
     let _ = child.wait();
     result
@@ -490,6 +488,10 @@ mod tests {
         };
         assert_eq!(resolve_acp_args(&npx_agent), vec!["serve"]);
 
+        assert_eq!(
+            resolve_acp_args(&json_obj! { "id" => "antigravity-acp" }),
+            vec!["acp"]
+        );
         assert_eq!(
             resolve_acp_args(&json_obj! { "id" => "opencode" }),
             vec!["acp"]

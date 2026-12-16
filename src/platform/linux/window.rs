@@ -329,6 +329,7 @@ pub struct AppWindow {
     handle: *mut c_void,
     _cb_box: *mut CallbackBox,
     last_accent: RefCell<String>,
+    last_tooltip: RefCell<String>,
     tray_gen: Cell<u64>,
 }
 
@@ -388,6 +389,7 @@ impl AppWindow {
             handle,
             _cb_box: cb_box,
             last_accent: RefCell::new("#70EBC0".to_string()),
+            last_tooltip: RefCell::new("Usage Watch".to_string()),
             tray_gen: Cell::new(0),
         })))
     }
@@ -442,6 +444,10 @@ impl AppWindow {
 
     pub fn update_tray(&self, accent_hex: &str, tooltip: &str) {
         let accent_changed = !self.last_accent.borrow().eq_ignore_ascii_case(accent_hex);
+        let tip_changed = *self.last_tooltip.borrow() != tooltip;
+        if !accent_changed && !tip_changed {
+            return;
+        }
         let (rgba_opt, png_c_opt) = if accent_changed {
             *self.last_accent.borrow_mut() = accent_hex.to_string();
             let gen = self.tray_gen.get().wrapping_add(1);
@@ -453,6 +459,9 @@ impl AppWindow {
         } else {
             (None, None)
         };
+        if tip_changed {
+            *self.last_tooltip.borrow_mut() = tooltip.to_string();
+        }
         let tip_c = CString::new(tooltip).unwrap_or_else(|_| CString::new("Usage Watch").unwrap());
         let (rgba_ptr, px) = match rgba_opt {
             Some(ref b) => (b.as_ptr(), 48),

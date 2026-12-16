@@ -11,11 +11,13 @@ use std::path::PathBuf;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{format_iso_utc, parse_date_ms};
-use crate::utils::{read_json_safe, write_json_safe};
+use crate::utils::{read_json_safe, write_json_compact_fast};
 
 const MAX_SAMPLES_PER_BUCKET: usize = 64;
 const MAX_SAMPLE_AGE_MS: i64 = 14 * 24 * 3600 * 1000;
 const MIN_RECORD_INTERVAL_MS: i64 = 60 * 1000;
+const IDLE_FLUSH_INTERVAL_MS: i64 = 15 * 60 * 1000;
+const PRUNE_KEYS_INTERVAL_MS: i64 = 60 * 60 * 1000;
 const MIN_RATE_SPAN_MS: i64 = 60 * 1000;
 const MIN_RATE_DROP_PCT: f64 = 0.2;
 const REFILL_JUMP_PCT: f64 = 5.0;
@@ -478,6 +480,9 @@ pub struct RateTracker {
     cache_dir: PathBuf,
     history_path: PathBuf,
     history: Option<HashMap<String, Vec<(i64, f64)>>>,
+    pending_save: bool,
+    last_saved_ms: i64,
+    last_prune_ms: i64,
 }
 
 impl RateTracker {
@@ -487,6 +492,9 @@ impl RateTracker {
             cache_dir,
             history_path,
             history: None,
+            pending_save: false,
+            last_saved_ms: 0,
+            last_prune_ms: 0,
         }
     }
 
@@ -542,7 +550,36 @@ impl RateTracker {
             "version" => 1,
             "buckets" => Json::Obj(bucket_entries),
         };
-        write_json_safe(&self.history_path, &payload)
+        write_json_compact_fast(&self.history_path, &payload)
+    }
+
+    pub fn flush_if_pending(&mut self) -> bool {
+        if !self.pending_save {
+            return true;
+        }
+        let ok = self.save();
+        if ok {
+            self.pending_save = false;
+            self.last_saved_ms = crate::time::now_ms();
+        }
+        ok
+    }
+
+    fn prune_stale_keys(&mut self, now: i64) -> bool {
+        if self.last_prune_ms != 0 && (now - self.last_prune_ms) < PRUNE_KEYS_INTERVAL_MS {
+            return false;
+        }
+        self.last_prune_ms = now;
+        let Some(ref mut store) = self.history else {
+            return false;
+        };
+        let cutoff = now - MAX_SAMPLE_AGE_MS;
+        let before = store.len();
+        store.retain(|_, list| {
+            list.retain(|&(t, rem)| rem.is_finite() && t >= cutoff);
+            !list.is_empty()
+        });
+        store.len() != before
     }
 
     fn record_sample_inner(
@@ -584,7 +621,8 @@ impl RateTracker {
             .unwrap_or(true);
 
         if last.is_none() || (changed && (now - last.unwrap().0) >= 10_000) || enough_time {
-            // Avoid duplicate flat samples back-to-back beyond keeping an anchor & latest point
+            // Avoid duplicate flat samples back-to-back beyond keeping an anchor & latest point.
+            // Do NOT force an immediate disk write on flat/idle timestamp advances!
             if pruned.len() >= 2 && !changed {
                 let prev = pruned[pruned.len() - 2];
                 let cur_last = pruned[pruned.len() - 1];
@@ -592,7 +630,8 @@ impl RateTracker {
                     let idx = pruned.len() - 1;
                     pruned[idx] = (now, remaining_pct);
                     store.insert(key.to_string(), pruned.clone());
-                    return (pruned, true);
+                    self.pending_save = true;
+                    return (pruned, false);
                 }
             }
             pruned.push((now, remaining_pct));
@@ -606,7 +645,11 @@ impl RateTracker {
                 pruned = compacted;
             }
             store.insert(key.to_string(), pruned.clone());
-            return (pruned, true);
+            if last.is_none() || changed {
+                return (pruned, true);
+            }
+            self.pending_save = true;
+            return (pruned, false);
         }
 
         store.insert(key.to_string(), pruned.clone());
@@ -679,8 +722,17 @@ impl RateTracker {
             }
         }
 
-        if dirty {
-            self.save();
+        if self.prune_stale_keys(now) {
+            self.pending_save = true;
+        }
+
+        let flush_idle = self.pending_save
+            && (self.last_saved_ms == 0 || (now - self.last_saved_ms) >= IDLE_FLUSH_INTERVAL_MS);
+        if dirty || flush_idle {
+            if self.save() {
+                self.pending_save = false;
+                self.last_saved_ms = now;
+            }
         }
     }
 }

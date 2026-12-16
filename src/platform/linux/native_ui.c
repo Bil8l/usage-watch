@@ -93,6 +93,7 @@ typedef struct {
 static AppIndApi g_appind = {0};
 static bool g_appind_checked = false;
 static bool g_gtk_initialized = false;
+static WebKitWebContext *g_web_ctx = NULL;
 
 static void ensure_gtk_init(void) {
     if (!g_gtk_initialized) {
@@ -153,16 +154,16 @@ typedef struct {
     UWLinuxCallbacks callbacks;
     bool is_light;
     bool is_quitting;
+    bool is_hidden;
     bool last_visible;
+    bool menu_initialized;
+    bool menu_visible;
+    bool menu_pinned;
+    char menu_status[32];
+    char menu_ver[64];
     int vertical_anchor; // 0=none, 1=top, 2=bottom
     int64_t prog_resize_until_us;
-    guint resize_timer_id;
     guint save_bounds_timer_id;
-    int64_t anim_start_us;
-    double anim_duration_us;
-    int32_t anim_start_y;
-    int32_t anim_start_h;
-    UWDipRect anim_target;
     int32_t last_x;
     int32_t last_y;
     int32_t last_w;
@@ -291,13 +292,6 @@ static void notify_visibility(UWLinuxWindow *w, bool visible) {
     }
 }
 
-static void cancel_resize_anim(UWLinuxWindow *w) {
-    if (w->resize_timer_id != 0) {
-        g_source_remove(w->resize_timer_id);
-        w->resize_timer_id = 0;
-    }
-}
-
 static UWDipRect current_bounds(UWLinuxWindow *w) {
     gint x = w->last_x, y = w->last_y, width = w->last_w, height = w->last_h;
     gtk_window_get_position(GTK_WINDOW(w->window), &x, &y);
@@ -332,6 +326,22 @@ static void rebuild_tray_menu(UWLinuxWindow *w) {
     if (w->callbacks.on_query_tray_state) {
         w->callbacks.on_query_tray_state(w->callbacks.ctx, &st);
     }
+
+    const char *uStatus = st.updater_status ? st.updater_status : "idle";
+    const char *uVer = st.latest_version ? st.latest_version : "";
+    if (w->menu_initialized &&
+        w->tray_menu != NULL &&
+        w->menu_visible == st.window_visible &&
+        w->menu_pinned == st.pinned &&
+        strcmp(w->menu_status, uStatus) == 0 &&
+        strcmp(w->menu_ver, uVer) == 0) {
+        return;
+    }
+    w->menu_initialized = true;
+    w->menu_visible = st.window_visible;
+    w->menu_pinned = st.pinned;
+    snprintf(w->menu_status, sizeof(w->menu_status), "%s", uStatus);
+    snprintf(w->menu_ver, sizeof(w->menu_ver), "%s", uVer);
 
     GtkWidget *menu = gtk_menu_new();
 
@@ -375,7 +385,6 @@ static void rebuild_tray_menu(UWLinuxWindow *w) {
     g_signal_connect(acp, "activate", G_CALLBACK(on_menu_item_activate), w);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), acp);
 
-    const char *uStatus = st.updater_status ? st.updater_status : "idle";
     if (strcmp(uStatus, "available") == 0 && st.latest_version && st.latest_version[0] != '\0') {
         char buf[128];
         snprintf(buf, sizeof(buf), "Update to v%s…", st.latest_version);
@@ -539,7 +548,12 @@ static gboolean on_decide_policy(
             gtk_window_set_default_size(GTK_WINDOW(popup), 400, 510);
             gtk_window_set_transient_for(GTK_WINDOW(popup), GTK_WINDOW(((UWLinuxWindow *)user_data)->window));
             gtk_window_set_destroy_with_parent(GTK_WINDOW(popup), TRUE);
-            GtkWidget *checkout = webkit_web_view_new();
+            GtkWidget *checkout = g_web_ctx
+                ? GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", g_web_ctx, NULL))
+                : webkit_web_view_new();
+            WebKitSettings *cset = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(checkout));
+            webkit_settings_set_hardware_acceleration_policy(cset, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+            webkit_settings_set_enable_webgl(cset, FALSE);
             webkit_web_view_set_zoom_level(WEBKIT_WEB_VIEW(checkout), 0.88);
             gtk_container_add(GTK_CONTAINER(popup), checkout);
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(checkout), "https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true");
@@ -624,6 +638,7 @@ static gboolean on_delete_event(GtkWidget *widget, GdkEvent *ev, gpointer user_d
     (void)ev;
     UWLinuxWindow *w = (UWLinuxWindow *)user_data;
     if (!w->is_quitting) {
+        w->is_hidden = true;
         gtk_widget_hide(w->window);
         notify_visibility(w, false);
         rebuild_tray_menu(w);
@@ -635,27 +650,6 @@ static gboolean on_delete_event(GtkWidget *widget, GdkEvent *ev, gpointer user_d
 static gboolean idle_run_task_cb(gpointer user_data) {
     uw_rust_run_ui_task(user_data);
     return G_SOURCE_REMOVE;
-}
-
-static gboolean step_resize_anim_cb(gpointer user_data) {
-    UWLinuxWindow *w = (UWLinuxWindow *)user_data;
-    int64_t now = g_get_monotonic_time();
-    double t = (double)(now - w->anim_start_us) / w->anim_duration_us;
-    if (t > 1.0) t = 1.0;
-    double ease = 1.0 - pow(1.0 - t, 3.0);
-    int32_t y = w->anim_start_y + (int32_t)llround((double)(w->anim_target.y - w->anim_start_y) * ease);
-    int32_t h = w->anim_start_h + (int32_t)llround((double)(w->anim_target.height - w->anim_start_h) * ease);
-    w->prog_resize_until_us = g_get_monotonic_time() + 180000;
-    apply_bounds(w, (UWDipRect){w->anim_target.x, y, w->anim_target.width, h});
-    if (t >= 1.0) {
-        w->resize_timer_id = 0;
-        w->prog_resize_until_us = g_get_monotonic_time() + 180000;
-        if (w->callbacks.on_bounds_changed) {
-            w->callbacks.on_bounds_changed(w->callbacks.ctx, w->anim_target);
-        }
-        return G_SOURCE_REMOVE;
-    }
-    return G_SOURCE_CONTINUE;
 }
 
 // ---------------------------------------------------------------------------
@@ -715,17 +709,16 @@ void *uw_linux_create_window(
 
     w->window = win;
 
-    // Configure WebKit2GTK custom asset scheme
-    WebKitWebContext *web_ctx = webkit_web_context_get_default();
-    static bool scheme_registered = false;
-    if (!scheme_registered) {
-        webkit_web_context_register_uri_scheme(web_ctx, "usagewatch", on_uri_scheme_request, NULL, NULL);
-        WebKitSecurityManager *sec = webkit_web_context_get_security_manager(web_ctx);
+    // Configure ephemeral low-memory WebKit2GTK context + custom asset scheme
+    if (!g_web_ctx) {
+        g_web_ctx = webkit_web_context_new_ephemeral();
+        webkit_web_context_set_cache_model(g_web_ctx, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
+        webkit_web_context_register_uri_scheme(g_web_ctx, "usagewatch", on_uri_scheme_request, NULL, NULL);
+        WebKitSecurityManager *sec = webkit_web_context_get_security_manager(g_web_ctx);
         if (sec) {
             webkit_security_manager_register_uri_scheme_as_secure(sec, "usagewatch");
             webkit_security_manager_register_uri_scheme_as_cors_enabled(sec, "usagewatch");
         }
-        scheme_registered = true;
     }
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
@@ -743,10 +736,23 @@ void *uw_linux_create_window(
     g_signal_connect(ucm, "script-message-received::usageWatch", G_CALLBACK(on_script_message), w);
     webkit_user_content_manager_register_script_message_handler(ucm, "usageWatch");
 
-    GtkWidget *wv = webkit_web_view_new_with_user_content_manager(ucm);
+    GtkWidget *wv = GTK_WIDGET(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW,
+        "web-context", g_web_ctx,
+        "user-content-manager", ucm,
+        NULL
+    ));
+    g_object_unref(ucm);
     WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
     webkit_settings_set_enable_developer_extras(settings, devtools ? TRUE : FALSE);
-    webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
+    webkit_settings_set_hardware_acceleration_policy(settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+    webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
+    webkit_settings_set_enable_webgl(settings, FALSE);
+    webkit_settings_set_enable_page_cache(settings, FALSE);
+    webkit_settings_set_enable_dns_prefetching(settings, FALSE);
+#if WEBKIT_CHECK_VERSION(2, 26, 0)
+    webkit_settings_set_enable_media(settings, FALSE);
+#endif
 
     GdkRGBA bg = is_light
         ? (GdkRGBA){0xEF/255.0, 0xF2/255.0, 0xF6/255.0, 1.0}
@@ -803,6 +809,7 @@ void uw_linux_post_ui_task(void *task_ptr) {
 void uw_linux_show_and_focus(void *handle) {
     if (!handle) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
+    w->is_hidden = false;
     gtk_widget_show_all(w->window);
     gtk_window_deiconify(GTK_WINDOW(w->window));
     gtk_window_present(GTK_WINDOW(w->window));
@@ -813,6 +820,7 @@ void uw_linux_show_and_focus(void *handle) {
 void uw_linux_hide(void *handle) {
     if (!handle) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
+    w->is_hidden = true;
     gtk_widget_hide(w->window);
     notify_visibility(w, false);
     rebuild_tray_menu(w);
@@ -851,7 +859,6 @@ void uw_linux_set_theme_bg(void *handle, bool is_light) {
 void uw_linux_snap_corner(void *handle, const char *corner) {
     if (!handle) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
-    cancel_resize_anim(w);
     UWDipRect cur = current_bounds(w);
     UWDipRect wa = monitor_workarea_for_rect(cur);
     int32_t max_w = wa.width - UW_MARGIN * 2;
@@ -889,6 +896,7 @@ void uw_linux_snap_corner(void *handle, const char *corner) {
 }
 
 void uw_linux_fit_height(void *handle, int32_t desired, bool is_auto, bool instant, bool auto_fit_enabled) {
+    (void)instant;
     if (!handle) return;
     if (is_auto && !auto_fit_enabled) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
@@ -900,10 +908,6 @@ void uw_linux_fit_height(void *handle, int32_t desired, bool is_auto, bool insta
     if (next_h < UW_MIN_HEIGHT) next_h = UW_MIN_HEIGHT;
     if (next_h > max_h) next_h = max_h;
 
-    if (w->resize_timer_id != 0 && w->anim_target.height == next_h && w->anim_target.width == cur.width && !instant) {
-        return;
-    }
-    cancel_resize_anim(w);
     if (abs(next_h - cur.height) < 2) return;
 
     if (w->vertical_anchor == 0) {
@@ -914,31 +918,16 @@ void uw_linux_fit_height(void *handle, int32_t desired, bool is_auto, bool insta
     int32_t next_y = (w->vertical_anchor == 2) ? (cur.y + cur.height - next_h) : cur.y;
     UWDipRect target = uw_linux_clamp_bounds((UWDipRect){cur.x, next_y, cur.width, next_h});
 
-    double dur_us = abs(next_h - cur.height) > 160 ? 180000.0 : 135000.0;
-    int32_t dy = target.y - cur.y;
-    int32_t dh = target.height - cur.height;
-    w->prog_resize_until_us = g_get_monotonic_time() + (int64_t)dur_us + 220000;
-
-    if (instant || !gtk_widget_get_visible(w->window) || (abs(dh) <= 10 && abs(dy) <= 10)) {
-        apply_bounds(w, target);
-        if (w->callbacks.on_bounds_changed) {
-            w->callbacks.on_bounds_changed(w->callbacks.ctx, target);
-        }
-        return;
+    w->prog_resize_until_us = g_get_monotonic_time() + 250000;
+    apply_bounds(w, target);
+    if (w->callbacks.on_bounds_changed) {
+        w->callbacks.on_bounds_changed(w->callbacks.ctx, target);
     }
-
-    w->anim_start_us = g_get_monotonic_time();
-    w->anim_duration_us = dur_us;
-    w->anim_start_y = cur.y;
-    w->anim_start_h = cur.height;
-    w->anim_target = target;
-    w->resize_timer_id = g_timeout_add(16, step_resize_anim_cb, w);
 }
 
 void uw_linux_start_drag(void *handle) {
     if (!handle) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
-    cancel_resize_anim(w);
     GdkDisplay *disp = gdk_display_get_default();
     if (!disp) return;
     GdkSeat *seat = gdk_display_get_default_seat(disp);
@@ -964,7 +953,6 @@ void uw_linux_start_resize(void *handle, const char *edge) {
     else if (strcmp(edge, "se") == 0) gedge = GDK_WINDOW_EDGE_SOUTH_EAST;
     else return;
 
-    cancel_resize_anim(w);
     GdkDisplay *disp = gdk_display_get_default();
     if (!disp) return;
     GdkSeat *seat = gdk_display_get_default_seat(disp);
@@ -1025,6 +1013,9 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 void uw_linux_post_web_json(void *handle, const char *json_str) {
     if (!handle || !json_str) return;
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
+    if (w->is_hidden && strstr(json_str, "\"type\":\"response\"") == NULL) {
+        return;
+    }
     gchar *js = g_strdup_printf("window.__uwReceive && window.__uwReceive(%s);", json_str);
 #if WEBKIT_CHECK_VERSION(2, 40, 0)
     webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(w->webview), js, -1, NULL, NULL, NULL, NULL, NULL);
@@ -1045,7 +1036,6 @@ void uw_linux_quit(void *handle) {
     UWLinuxWindow *w = (UWLinuxWindow *)handle;
     if (w->is_quitting) return;
     w->is_quitting = true;
-    cancel_resize_anim(w);
     if (w->save_bounds_timer_id != 0) {
         g_source_remove(w->save_bounds_timer_id);
         w->save_bounds_timer_id = 0;

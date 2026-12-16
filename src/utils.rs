@@ -8,7 +8,7 @@ use crate::time::now_ms;
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
-fn replace_file_atomic(src: &Path, dst: &Path) -> bool {
+fn replace_file_atomic(src: &Path, dst: &Path, write_through: bool) -> bool {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     #[link(name = "kernel32")]
@@ -17,17 +17,16 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> bool {
     }
     let src_w = crate::win32::process::to_wide(&src.to_string_lossy());
     let dst_w = crate::win32::process::to_wide(&dst.to_string_lossy());
-    unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) != 0
-    }
+    let flags = if write_through {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
+    };
+    unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) != 0 }
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomic(src: &Path, dst: &Path) -> bool {
+fn replace_file_atomic(src: &Path, dst: &Path, _write_through: bool) -> bool {
     fs::rename(src, dst).is_ok()
 }
 
@@ -58,23 +57,34 @@ pub fn read_json_safe(path: &Path) -> Option<Json> {
     Json::parse(strip_bom(&raw)).ok()
 }
 
-pub fn write_json_safe(path: &Path, data: &Json) -> bool {
+fn write_json_atomic(path: &Path, payload: &str, write_through: bool) -> bool {
     if let Some(parent) = path.parent() {
         if fs::create_dir_all(parent).is_err() {
             return false;
         }
     }
-    let payload = data.to_string_pretty();
     let pid = std::process::id();
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = PathBuf::from(format!("{}.{}.{}.tmp", path.display(), pid, seq));
     if fs::write(&tmp, payload.as_bytes()).is_ok() {
-        if replace_file_atomic(&tmp, path) {
+        if replace_file_atomic(&tmp, path, write_through) {
             return true;
         }
         let _ = fs::remove_file(&tmp);
     }
     false
+}
+
+pub fn write_json_safe(path: &Path, data: &Json) -> bool {
+    let payload = data.to_string_pretty();
+    write_json_atomic(path, &payload, true)
+}
+
+/// Fast atomic JSON write for non-critical cache/history files:
+/// compact JSON and no synchronous NTFS `MOVEFILE_WRITE_THROUGH` flush barrier.
+pub fn write_json_compact_fast(path: &Path, data: &Json) -> bool {
+    let payload = data.to_string_compact();
+    write_json_atomic(path, &payload, false)
 }
 
 pub fn clamp_pct(value: f64) -> Option<f64> {
@@ -128,7 +138,7 @@ pub fn record_backoff(path: &Path, retry_after_seconds: f64, now: i64) -> Backof
         "attempts" => next.attempts as i64,
         "delayMs" => next.delay_ms,
     };
-    write_json_safe(path, &obj);
+    write_json_compact_fast(path, &obj);
     next
 }
 

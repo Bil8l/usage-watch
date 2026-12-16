@@ -287,6 +287,29 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
 @end
 
 // ---------------------------------------------------------------------------
+// Weak WKScriptMessageHandler proxy (breaks ctrl -> webView -> ucc -> ctrl cycle)
+// ---------------------------------------------------------------------------
+
+@interface UWWeakScriptMessageHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+- (instancetype)initWithTarget:(id<WKScriptMessageHandler>)target;
+@end
+
+@implementation UWWeakScriptMessageHandler
+- (instancetype)initWithTarget:(id<WKScriptMessageHandler>)target {
+    self = [super init];
+    if (self) {
+        _target = target;
+    }
+    return self;
+}
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.target userContentController:userContentController didReceiveScriptMessage:message];
+}
+@end
+
+// ---------------------------------------------------------------------------
 // Main macOS Controller
 // ---------------------------------------------------------------------------
 
@@ -303,16 +326,12 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
 @property (nonatomic, assign) UWMacCallbacks callbacks;
 @property (nonatomic, assign) BOOL isLight;
 @property (nonatomic, assign) BOOL isQuitting;
+@property (nonatomic, assign) BOOL isHidden;
 @property (nonatomic, assign) BOOL lastVisible;
+@property (nonatomic, assign) double currentOpacity;
 @property (nonatomic, assign) int verticalAnchor; // 0=none, 1=top, 2=bottom
 @property (nonatomic, assign) NSTimeInterval progResizeUntil;
-@property (nonatomic, strong) NSTimer *resizeTimer;
 @property (nonatomic, strong) NSTimer *saveBoundsTimer;
-@property (nonatomic, assign) NSTimeInterval animStart;
-@property (nonatomic, assign) double animDuration;
-@property (nonatomic, assign) int32_t animStartY;
-@property (nonatomic, assign) int32_t animStartH;
-@property (nonatomic, assign) UWDipRect animTarget;
 @end
 
 @implementation UWMacController
@@ -355,13 +374,6 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
     }
 }
 
-- (void)cancelResizeAnim {
-    if (self.resizeTimer) {
-        [self.resizeTimer invalidate];
-        self.resizeTimer = nil;
-    }
-}
-
 - (UWDipRect)currentBoundsDip {
     return nsrect_to_dip(self.window.frame);
 }
@@ -371,16 +383,35 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
     [self.window setFrame:frame display:YES animate:NO];
 }
 
-- (void)setThemeLight:(BOOL)light {
-    self.isLight = light;
-    NSColor *bg = light
+- (NSColor *)themeBgColor {
+    return self.isLight
         ? [NSColor colorWithSRGBRed:0xEF/255.0 green:0xF2/255.0 blue:0xF6/255.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:0x0E/255.0 green:0x10/255.0 blue:0x14/255.0 alpha:1.0];
+}
+
+- (void)applyOpacity:(double)opacity {
+    double clamped = opacity < 0.2 ? 0.2 : (opacity > 1.0 ? 1.0 : opacity);
+    self.currentOpacity = clamped;
+    BOOL opaque = (clamped >= 0.999);
+    self.window.alphaValue = clamped;
+    self.window.opaque = opaque;
+    self.window.backgroundColor = opaque ? [self themeBgColor] : [NSColor clearColor];
+    if (self.webView) {
+        [self.webView setValue:@(opaque) forKey:@"drawsBackground"];
+    }
+}
+
+- (void)setThemeLight:(BOOL)light {
+    self.isLight = light;
+    NSColor *bg = [self themeBgColor];
     if (@available(macOS 10.14, *)) {
         self.window.appearance = [NSAppearance appearanceNamed:
             light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
     }
     self.window.contentView.layer.backgroundColor = bg.CGColor;
+    if (self.window.opaque) {
+        self.window.backgroundColor = bg;
+    }
 }
 
 - (void)setPinned:(BOOL)pinned {
@@ -396,18 +427,19 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
 }
 
 - (void)showAndFocus {
+    self.isHidden = NO;
     [NSApp activateIgnoringOtherApps:YES];
     [self.window makeKeyAndOrderFront:nil];
     [self notifyVisibility:YES];
 }
 
 - (void)hideWindow {
+    self.isHidden = YES;
     [self.window orderOut:nil];
     [self notifyVisibility:NO];
 }
 
 - (void)snapToCorner:(const char *)corner {
-    [self cancelResizeAnim];
     UWDipRect cur = [self currentBoundsDip];
     NSScreen *scr = screen_for_dip_rect(cur);
     UWDipRect wa = scr ? nsrect_to_dip(scr.visibleFrame) : (UWDipRect){0, 25, 1440, 875};
@@ -446,6 +478,7 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
 }
 
 - (void)fitToHeight:(int32_t)desired autoFlag:(BOOL)isAuto instant:(BOOL)instant autoFitEnabled:(BOOL)autoFitEnabled {
+    (void)instant;
     if (isAuto && !autoFitEnabled) return;
     UWDipRect cur = [self currentBoundsDip];
     NSScreen *scr = screen_for_dip_rect(cur);
@@ -456,10 +489,6 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
     if (next_h < UW_MIN_HEIGHT) next_h = UW_MIN_HEIGHT;
     if (next_h > max_h) next_h = max_h;
 
-    if (self.resizeTimer && self.animTarget.height == next_h && self.animTarget.width == cur.width && !instant) {
-        return;
-    }
-    [self cancelResizeAnim];
     if (abs(next_h - cur.height) < 2) return;
 
     if (self.verticalAnchor == 0) {
@@ -470,53 +499,14 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
     int32_t next_y = (self.verticalAnchor == 2) ? (cur.y + cur.height - next_h) : cur.y;
     UWDipRect target = uw_macos_clamp_bounds((UWDipRect){cur.x, next_y, cur.width, next_h});
 
-    double dur = abs(next_h - cur.height) > 160 ? 0.18 : 0.135;
-    int32_t dy = target.y - cur.y;
-    int32_t dh = target.height - cur.height;
-    self.progResizeUntil = [[NSDate date] timeIntervalSinceReferenceDate] + dur + 0.22;
-
-    if (instant || !self.window.isVisible || (abs(dh) <= 10 && abs(dy) <= 10)) {
-        [self applyBoundsDip:target];
-        if (self.callbacks.on_bounds_changed) {
-            self.callbacks.on_bounds_changed(self.callbacks.ctx, target);
-        }
-        return;
-    }
-
-    self.animStart = [[NSDate date] timeIntervalSinceReferenceDate];
-    self.animDuration = dur;
-    self.animStartY = cur.y;
-    self.animStartH = cur.height;
-    self.animTarget = target;
-    self.resizeTimer = [NSTimer scheduledTimerWithTimeInterval:0.016
-                                                        target:self
-                                                      selector:@selector(stepResizeAnim:)
-                                                      userInfo:nil
-                                                       repeats:YES];
-}
-
-- (void)stepResizeAnim:(NSTimer *)timer {
-    (void)timer;
-    double elapsed = [[NSDate date] timeIntervalSinceReferenceDate] - self.animStart;
-    double t = elapsed / self.animDuration;
-    if (t > 1.0) t = 1.0;
-    double ease = 1.0 - pow(1.0 - t, 3.0);
-    int32_t y = self.animStartY + (int32_t)llround((double)(self.animTarget.y - self.animStartY) * ease);
-    int32_t h = self.animStartH + (int32_t)llround((double)(self.animTarget.height - self.animStartH) * ease);
-    self.progResizeUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.18;
-    [self applyBoundsDip:(UWDipRect){self.animTarget.x, y, self.animTarget.width, h}];
-
-    if (t >= 1.0) {
-        [self cancelResizeAnim];
-        self.progResizeUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.18;
-        if (self.callbacks.on_bounds_changed) {
-            self.callbacks.on_bounds_changed(self.callbacks.ctx, self.animTarget);
-        }
+    self.progResizeUntil = [[NSDate date] timeIntervalSinceReferenceDate] + 0.25;
+    [self applyBoundsDip:target];
+    if (self.callbacks.on_bounds_changed) {
+        self.callbacks.on_bounds_changed(self.callbacks.ctx, target);
     }
 }
 
 - (void)startDrag {
-    [self cancelResizeAnim];
     NSEvent *ev = [NSApp currentEvent];
     if (ev && [self.window respondsToSelector:@selector(performWindowDragWithEvent:)]) {
         [self.window performWindowDragWithEvent:ev];
@@ -525,7 +515,6 @@ static NSImage *image_from_rgba(const uint8_t *rgba, int32_t px_size, CGFloat pt
 
 - (void)startResizeEdge:(const char *)edge {
     if (!edge) return;
-    [self cancelResizeAnim];
 
     bool left = strchr(edge, 'w') != NULL;
     bool right = strchr(edge, 'e') != NULL;
@@ -767,12 +756,19 @@ decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
         NSAlert *sheet = [[NSAlert alloc] init];
         sheet.messageText = @"Buy me a coffee - Ko-fi";
         [sheet addButtonWithTitle:@"Close"];
+        WKWebViewConfiguration *checkoutCfg = [[WKWebViewConfiguration alloc] init];
+        checkoutCfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
         WKWebView *checkout = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 370, 485)
-            configuration:[[WKWebViewConfiguration alloc] init]];
+            configuration:checkoutCfg];
         checkout.pageZoom = 0.88;
         [checkout loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://ko-fi.com/bil8l/?hidefeed=true&widget=true&embed=true"]]];
         sheet.accessoryView = checkout;
-        [sheet beginSheetModalForWindow:self.window completionHandler:nil];
+        [sheet beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+            (void)returnCode;
+            [checkout stopLoading];
+            [checkout loadHTMLString:@"" baseURL:nil];
+            sheet.accessoryView = nil;
+        }];
         return;
     }
     if ([scheme isEqualToString:@"usagewatch"]) {
@@ -877,8 +873,9 @@ void *uw_macos_create_window(
         [ctrl setThemeLight:is_light ? YES : NO];
         [ctrl setPinned:pinned ? YES : NO];
 
-        // Configure WKWebView with custom asset scheme and preload script
+        // Configure WKWebView with non-persistent data store, custom asset scheme, and weak handler proxy
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
         UWAssetSchemeHandler *schemeHandler = [[UWAssetSchemeHandler alloc] init];
         [cfg setURLSchemeHandler:schemeHandler forURLScheme:@"usagewatch"];
 
@@ -891,7 +888,8 @@ void *uw_macos_create_window(
                 forMainFrameOnly:YES];
             [ucc addUserScript:script];
         }
-        [ucc addScriptMessageHandler:ctrl name:@"usageWatch"];
+        UWWeakScriptMessageHandler *weakProxy = [[UWWeakScriptMessageHandler alloc] initWithTarget:ctrl];
+        [ucc addScriptMessageHandler:weakProxy name:@"usageWatch"];
         cfg.userContentController = ucc;
 
         if (devtools) {
@@ -902,7 +900,6 @@ void *uw_macos_create_window(
         wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         wv.navigationDelegate = ctrl;
         wv.UIDelegate = ctrl;
-        [wv setValue:@NO forKey:@"drawsBackground"];
         if (devtools) {
             if ([wv respondsToSelector:@selector(setInspectable:)]) {
                 [wv setValue:@YES forKey:@"inspectable"];
@@ -910,6 +907,7 @@ void *uw_macos_create_window(
         }
         [content addSubview:wv];
         ctrl.webView = wv;
+        [ctrl applyOpacity:opacity];
 
         // Menu Bar Status Item
         NSStatusItem *statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
@@ -963,8 +961,7 @@ void uw_macos_set_pinned(void *handle, bool pinned) {
 void uw_macos_set_opacity(void *handle, double opacity) {
     if (!handle) return;
     UWMacController *ctrl = (__bridge UWMacController *)handle;
-    double clamped = opacity < 0.2 ? 0.2 : (opacity > 1.0 ? 1.0 : opacity);
-    ctrl.window.alphaValue = clamped;
+    [ctrl applyOpacity:opacity];
 }
 
 void uw_macos_set_theme_bg(void *handle, bool is_light) {
@@ -1035,6 +1032,9 @@ void uw_macos_show_notification(void *handle, const char *title, const char *bod
 void uw_macos_post_web_json(void *handle, const char *json_str) {
     if (!handle || !json_str) return;
     UWMacController *ctrl = (__bridge UWMacController *)handle;
+    if (ctrl.isHidden && strstr(json_str, "\"type\":\"response\"") == NULL) {
+        return;
+    }
     NSString *js = [NSString stringWithFormat:@"window.__uwReceive && window.__uwReceive(%s);", json_str];
     [ctrl.webView evaluateJavaScript:js completionHandler:nil];
 }
@@ -1051,13 +1051,15 @@ void uw_macos_quit(void *handle) {
     UWMacController *ctrl = (__bridge UWMacController *)handle;
     if (ctrl.isQuitting) return;
     ctrl.isQuitting = YES;
-    [ctrl cancelResizeAnim];
     if (ctrl.saveBoundsTimer) {
         [ctrl.saveBoundsTimer invalidate];
         ctrl.saveBoundsTimer = nil;
     }
     if (ctrl.callbacks.on_before_quit) {
         ctrl.callbacks.on_before_quit(ctrl.callbacks.ctx);
+    }
+    if (ctrl.webView) {
+        [ctrl.webView.configuration.userContentController removeScriptMessageHandlerForName:@"usageWatch"];
     }
     if (ctrl.statusItem) {
         [[NSStatusBar systemStatusBar] removeStatusItem:ctrl.statusItem];

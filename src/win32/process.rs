@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const STILL_ACTIVE: u32 = 259;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -20,6 +21,12 @@ const INFINITE: u32 = 0xFFFF_FFFF;
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const SW_SHOWNORMAL: i32 = 1;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
@@ -40,6 +47,46 @@ struct ProcessEntry32W {
     sz_exe_file: [u16; 260],
 }
 
+#[repr(C)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
@@ -58,6 +105,27 @@ extern "system" {
     fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
     fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+        h_job: *mut c_void,
+        job_object_info_class: u32,
+        lp_job_object_info: *const c_void,
+        cb_job_object_info_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+    fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: *mut c_void,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -304,6 +372,156 @@ pub fn spawn_hidden_command(
     cmd.spawn()
 }
 
+/// RAII Win32 Job Object guard (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensuring a spawned
+/// child AND its entire descendant process tree (e.g. `cmd.exe` -> `node`, `agy` -> `uvx`/`python`/MCPs)
+/// are atomically terminated on timeout, completion, drop, or parent crash.
+pub struct JobProcessGuard {
+    job_handle: *mut c_void,
+    root_pid: u32,
+    assigned: bool,
+}
+
+unsafe impl Send for JobProcessGuard {}
+
+fn terminate_process_tree_fallback(root_pid: u32) {
+    if root_pid == 0 {
+        return;
+    }
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let _snap_guard = HandleGuard(snap);
+
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut to_kill: Vec<u32> = vec![root_pid];
+    let mut idx = 0usize;
+    while idx < to_kill.len() {
+        let parent = to_kill[idx];
+        idx += 1;
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && pid != 0 && !to_kill.contains(&pid) {
+                to_kill.push(pid);
+            }
+        }
+    }
+
+    // Kill descendants first (bottom-up), then root.
+    for pid in to_kill.into_iter().rev() {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !h.is_null() {
+            let _g = HandleGuard(h);
+            unsafe {
+                TerminateProcess(h, 1);
+            }
+        }
+    }
+}
+
+impl JobProcessGuard {
+    pub fn attach(child: &Child) -> Self {
+        let root_pid = child.id();
+        let h_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if h_job.is_null() {
+            return Self {
+                job_handle: std::ptr::null_mut(),
+                root_pid,
+                assigned: false,
+            };
+        }
+
+        let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                h_job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const JobObjectExtendedLimitInformation as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            unsafe {
+                CloseHandle(h_job);
+            }
+            return Self {
+                job_handle: std::ptr::null_mut(),
+                root_pid,
+                assigned: false,
+            };
+        }
+
+        let assign_ok = unsafe {
+            AssignProcessToJobObject(h_job, child.as_raw_handle() as *mut c_void)
+        };
+        if assign_ok == 0 {
+            unsafe {
+                CloseHandle(h_job);
+            }
+            return Self {
+                job_handle: std::ptr::null_mut(),
+                root_pid,
+                assigned: false,
+            };
+        }
+
+        Self {
+            job_handle: h_job,
+            root_pid,
+            assigned: true,
+        }
+    }
+
+    pub fn terminate(&mut self) {
+        if self.assigned && !self.job_handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.job_handle, 1);
+                CloseHandle(self.job_handle);
+            }
+            self.job_handle = std::ptr::null_mut();
+            self.assigned = false;
+            self.root_pid = 0;
+        } else {
+            if !self.job_handle.is_null() {
+                unsafe {
+                    CloseHandle(self.job_handle);
+                }
+                self.job_handle = std::ptr::null_mut();
+            }
+            if self.root_pid != 0 {
+                terminate_process_tree_fallback(self.root_pid);
+                self.root_pid = 0;
+            }
+        }
+    }
+}
+
+impl Drop for JobProcessGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Spawns `cmd` with `CREATE_NO_WINDOW` and binds it to a Win32 `JobProcessGuard` so the
+/// entire child + grandchild tree is atomically killed on drop or `terminate()`.
+pub fn spawn_in_job(cmd: &mut Command) -> std::io::Result<(Child, JobProcessGuard)> {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let child = cmd.spawn()?;
+    let job = JobProcessGuard::attach(&child);
+    Ok((child, job))
+}
+
 pub fn run_hidden_cmd(
     exe: &Path,
     args: &[&str],
@@ -324,6 +542,7 @@ pub fn run_hidden_cmd(
             };
         }
     };
+    let mut job = JobProcessGuard::attach(&child);
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     if let Some(mut stdout) = child.stdout.take() {
@@ -355,6 +574,9 @@ pub fn run_hidden_cmd(
     let wait_res = unsafe { WaitForSingleObject(child.as_raw_handle() as *mut c_void, wait_ms) };
 
     if wait_res == WAIT_TIMEOUT {
+        // Atomically terminate the entire Job tree (child + all MCP/console grandchildren)
+        // so inherited pipe write handles close immediately and reader threads exit cleanly.
+        job.terminate();
         let _ = child.kill();
         let _ = child.wait();
         let stdout_bytes = out_rx
@@ -373,18 +595,23 @@ pub fn run_hidden_cmd(
     }
 
     let exit_status = child.wait().ok();
-    let stdout_bytes = out_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or_default();
-    let stderr_bytes = err_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap_or_default();
+    // Fast drain first; if any stray grandchild kept stdout/stderr open past parent exit,
+    // terminate the Job tree immediately instead of stalling for 4s or leaking reader threads.
+    let mut stdout_bytes = out_rx.recv_timeout(Duration::from_millis(150)).ok();
+    let mut stderr_bytes = err_rx.recv_timeout(Duration::from_millis(150)).ok();
+    job.terminate();
+    if stdout_bytes.is_none() {
+        stdout_bytes = out_rx.recv_timeout(Duration::from_millis(250)).ok();
+    }
+    if stderr_bytes.is_none() {
+        stderr_bytes = err_rx.recv_timeout(Duration::from_millis(250)).ok();
+    }
 
     CmdOutput {
         ok: exit_status.map(|s| s.success()).unwrap_or(false),
         status: exit_status.and_then(|s| s.code()),
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout_bytes.unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes.unwrap_or_default()).into_owned(),
         timed_out: false,
     }
 }
@@ -470,13 +697,76 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// Reads a process's command line directly in-process via `ntdll!NtQueryInformationProcess`
+/// (`ProcessCommandLineInformation = 60`, supported since Windows 8.1) — zero `powershell.exe` / WMI overhead.
+pub fn query_process_command_line(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(h);
+
+    let mut buf_len: usize = 4096;
+    for _ in 0..2 {
+        let mut buf = vec![0u8; buf_len];
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 {
+            if buf.len() < std::mem::size_of::<UnicodeString>() {
+                return None;
+            }
+            let us = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const UnicodeString) };
+            let byte_len = us.length as usize;
+            if us.buffer.is_null() || byte_len == 0 {
+                return None;
+            }
+            let base = buf.as_ptr() as usize;
+            let end = base + buf.len();
+            let ptr = us.buffer as usize;
+            if ptr < base || ptr + byte_len > end || byte_len % 2 != 0 {
+                return None;
+            }
+            let u16_count = byte_len / 2;
+            let mut wide = Vec::with_capacity(u16_count);
+            for i in 0..u16_count {
+                let off = (ptr - base) + i * 2;
+                wide.push(u16::from_ne_bytes([buf[off], buf[off + 1]]));
+            }
+            let s = String::from_utf16_lossy(&wide);
+            return Some(s.trim_end_matches('\0').to_string());
+        }
+        if matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+        ) && (ret_len as usize) > buf_len
+            && (ret_len as usize) <= 128 * 1024
+        {
+            buf_len = ret_len as usize + 64;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 pub fn find_processes_matching(name_substr: &str) -> Vec<(u32, String)> {
     let needle = name_substr.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
 
-    // Fast path: Toolhelp32 process snapshot first (zero PowerShell overhead when absent).
+    // Fast path: Toolhelp32 process snapshot + native NtQueryInformationProcess (zero PowerShell/WMI!).
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
         return Vec::new();
@@ -503,57 +793,15 @@ pub fn find_processes_matching(name_substr: &str) -> Vec<(u32, String)> {
         return Vec::new();
     }
 
-    // Enrich matched PIDs with CommandLine via Win32_Process in PowerShell.
-    let pid_list: String = matched
-        .iter()
-        .map(|(pid, _)| pid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let ps_script = format!(
-        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -in @({}) }} | Select-Object ProcessId, CommandLine) | ConvertTo-Json -Compress",
-        pid_list
-    );
-
-    let out = run_hidden_cmd(
-        Path::new("powershell.exe"),
-        &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
-        None,
-        &[],
-        5_000,
-        false,
-    );
-
-    if out.ok {
-        let trimmed = out.stdout.trim();
-        if let Ok(parsed) = crate::json::Json::parse(trimmed) {
-            let items: Vec<&crate::json::Json> = match &parsed {
-                crate::json::Json::Arr(arr) => arr.iter().collect(),
-                crate::json::Json::Obj(_) => vec![&parsed],
-                _ => Vec::new(),
-            };
-            let mut enriched: Vec<(u32, String)> = Vec::new();
-            for item in items {
-                if let Some(pid) = item.get_i64("ProcessId").and_then(|v| u32::try_from(v).ok()) {
-                    let cmdline = item
-                        .get_str("CommandLine")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            matched
-                                .iter()
-                                .find(|(p, _)| *p == pid)
-                                .map(|(_, n)| n.clone())
-                                .unwrap_or_default()
-                        });
-                    enriched.push((pid, cmdline));
-                }
-            }
-            if !enriched.is_empty() {
-                return enriched;
-            }
-        }
-    }
-
     matched
+        .into_iter()
+        .map(|(pid, exe_name)| {
+            let cmdline = query_process_command_line(pid)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(exe_name);
+            (pid, cmdline)
+        })
+        .collect()
 }
 
 pub fn attach_parent_console() {
@@ -688,5 +936,57 @@ mod tests {
     fn find_processes_fast_negative_path() {
         let none = find_processes_matching("definitely_nonexistent_process_xyz_998877");
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn native_command_line_query_and_job_object_cleanup() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+
+        let my_pid = std::process::id();
+        let cmdline = query_process_command_line(my_pid).expect("native command line query");
+        assert!(!cmdline.is_empty());
+
+        // Spawn cmd.exe -> nested ping grandchild and verify JobProcessGuard kills the entire tree.
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, mut job) = spawn_in_job(&mut cmd).expect("spawn_in_job");
+        let root_pid = child.id();
+        thread::sleep(Duration::from_millis(250));
+
+        // Capture any child PID spawned by cmd.exe (e.g. ping.exe)
+        let child_pids = || -> Vec<u32> {
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            let _g = HandleGuard(snap);
+            let mut out = Vec::new();
+            let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+                loop {
+                    if entry.th32_parent_process_id == root_pid {
+                        out.push(entry.th32_process_id);
+                    }
+                    if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        let grandchildren = child_pids();
+        job.terminate();
+        let _ = child.wait();
+        thread::sleep(Duration::from_millis(80));
+        assert!(!is_pid_alive(root_pid), "root process must be dead");
+        for gp in grandchildren {
+            assert!(!is_pid_alive(gp), "grandchild pid {} must be killed by Job Object", gp);
+        }
     }
 }

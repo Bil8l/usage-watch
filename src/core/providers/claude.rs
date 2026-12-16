@@ -12,17 +12,15 @@
 //!   state (past_due, trialing, canceling, active with monthly anniversary clamping, free/unbilled).
 //! - Promotes stale cached snapshots (>20m) honestly and wipes stale cache on Free plans.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::core::account_registry::AccountRegistry;
 use crate::core::providers::DiscoveredLocalAccount;
@@ -41,20 +39,36 @@ use crate::platform::crypto::{
     read_macos_keychain_password,
 };
 use crate::platform::http::{json_request, HttpResponse};
-use crate::platform::process::run_hidden_cmd;
+use crate::platform::process::{run_hidden_cmd, spawn_in_job};
 
 const PROFILE_CACHE_MS: i64 = 15 * 60 * 1000;
 const CLAUDE_BACKOFF_MIN_MS: i64 = 60 * 1000;
 const CLAUDE_BACKOFF_MAX_MS: i64 = 4 * 60 * 1000;
 const CLAUDE_BACKOFF_RETRY_CAP_MS: i64 = 10 * 60 * 1000;
+const CLI_CONTROL_COOLDOWN_MS: i64 = 8 * 60 * 1000;
+const CLI_REFRESH_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const STALE_AFTER_MS: i64 = 20 * 60 * 1000;
 const CLAUDE_USAGE_URL: &str = "https://claude.ai/settings/usage";
 const CLAUDE_BILLING_URL: &str = "https://claude.ai/settings/billing";
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 static CACHED_CLI_VERSION: OnceLock<String> = OnceLock::new();
+static LAST_CLI_REFRESH_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_CLI_CONTROL_MS: AtomicI64 = AtomicI64::new(0);
+static DESKTOP_TOKEN_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<AuthCredential>)>>> =
+    OnceLock::new();
+static CREDS_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<AuthCredential>)>>> =
+    OnceLock::new();
+
+fn file_mtime_size(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
 
 #[derive(Clone, Debug)]
 struct AuthCredential {
@@ -500,6 +514,7 @@ pub fn decrypt_electron_safe_storage(enc_base64: &str, desktop_dir: &Path) -> Op
 }
 
 pub struct ClaudeProvider {
+    pub(crate) allow_cli_fallbacks: bool,
     pub cache_dir: PathBuf,
     pub home_dir: Option<PathBuf>,
     pub explicit_token: Option<String>,
@@ -524,6 +539,7 @@ impl ClaudeProvider {
             cache_dir,
             home_dir,
             explicit_token: cleaned_token,
+            allow_cli_fallbacks: false,
             cache_path,
             profile_cache_path,
             backoff_path,
@@ -568,6 +584,13 @@ impl ClaudeProvider {
     }
 
     fn try_cli_token_refresh(&self) {
+        if !self.allow_cli_fallbacks { return; }
+        let now = now_ms();
+        let prev = LAST_CLI_REFRESH_MS.load(Ordering::Relaxed);
+        if prev > 0 && (now - prev) < CLI_REFRESH_COOLDOWN_MS {
+            return;
+        }
+        LAST_CLI_REFRESH_MS.store(now, Ordering::Relaxed);
         if let Some(bin) = self.find_claude_binary() {
             let _ = run_hidden_cmd(&bin, &["auth", "status"], None, &[], 6000, false);
         }
@@ -576,6 +599,24 @@ impl ClaudeProvider {
     fn read_credentials_file(&self) -> Option<AuthCredential> {
         let now = now_ms();
         let file = self.effective_home().join(".claude").join(".credentials.json");
+        let file_sig = file_mtime_size(&file);
+        if let Some((mtime, len)) = file_sig {
+            let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(guard) = cache.lock() {
+                if let Some((cm, cl, cached_cred)) = guard.get(&file) {
+                    if *cm == mtime && *cl == len {
+                        if let Some(ref c) = cached_cred {
+                            if !c.expired {
+                                return Some(c.clone());
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+
         let parsed_opt = read_json_safe(&file).or_else(|| {
             if cfg!(target_os = "macos") && self.home_dir.is_none() {
                 let raw = read_macos_keychain_password("Claude Code-credentials", None)?;
@@ -584,7 +625,15 @@ impl ClaudeProvider {
                 None
             }
         });
-        let mut parsed = parsed_opt?;
+        let Some(mut parsed) = parsed_opt else {
+            if let Some((mtime, len)) = file_sig {
+                let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(file, (mtime, len, None));
+                }
+            }
+            return None;
+        };
         let oauth = parsed.get("claudeAiOauth").filter(|v| v.is_object())?;
         if let Some(exp) = oauth.get_i64("expiresAt") {
             if exp > 0 && now >= exp - 60_000 && self.home_dir.is_none() {
@@ -608,11 +657,21 @@ impl ClaudeProvider {
             .get_i64("expiresAt")
             .map(|e| e > 0 && now >= e)
             .unwrap_or(false);
-        Some(AuthCredential {
+        let cred = AuthCredential {
             token,
             plan,
             expired,
-        })
+        };
+        if let Some((mtime, len)) = file_mtime_size(&file) {
+            let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 16 {
+                    guard.clear();
+                }
+                guard.insert(file, (mtime, len, Some(cred.clone())));
+            }
+        }
+        Some(cred)
     }
 
     fn read_desktop_token(&self) -> Option<AuthCredential> {
@@ -637,7 +696,18 @@ impl ClaudeProvider {
             home.join(".config").join("Claude")
         };
 
-        let cfg = read_json_safe(&desktop_dir.join("config.json"))?;
+        let cfg_path = desktop_dir.join("config.json");
+        let cfg_sig = file_mtime_size(&cfg_path)?;
+        let cache = DESKTOP_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cm, cl, cached_cred)) = guard.get(&cfg_path) {
+                if *cm == cfg_sig.0 && *cl == cfg_sig.1 {
+                    return cached_cred.clone();
+                }
+            }
+        }
+
+        let cfg = read_json_safe(&cfg_path)?;
         let mut candidates: Vec<(bool, Option<i64>, String)> = Vec::new();
 
         for key in ["oauth:tokenCache", "oauth:tokenCacheV2"] {
@@ -676,19 +746,28 @@ impl ClaudeProvider {
             }
         }
 
-        if candidates.is_empty() {
-            return None;
+        let result = if candidates.is_empty() {
+            None
+        } else {
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)))
+            });
+            let (_, _, best_tok) = candidates.remove(0);
+            Some(AuthCredential {
+                token: best_tok,
+                plan: "Desktop".to_string(),
+                expired: false,
+            })
+        };
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 16 {
+                guard.clear();
+            }
+            guard.insert(cfg_path, (cfg_sig.0, cfg_sig.1, result.clone()));
         }
-        candidates.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)))
-        });
-        let (_, _, best_tok) = candidates.remove(0);
-        Some(AuthCredential {
-            token: best_tok,
-            plan: "Desktop".to_string(),
-            expired: false,
-        })
+        result
     }
 
     fn read_local_oauth_account(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
@@ -771,6 +850,9 @@ impl ClaudeProvider {
     }
 
     fn get_claude_cli_version(&self) -> String {
+        if !self.allow_cli_fallbacks {
+            return CACHED_CLI_VERSION.get().cloned().unwrap_or_else(|| "2.1.114".to_string());
+        }
         CACHED_CLI_VERSION
             .get_or_init(|| {
                 if let Some(bin) = self.find_claude_binary() {
@@ -828,6 +910,7 @@ impl ClaudeProvider {
 
     fn for_session(&self, token: &str) -> Self {
         let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), self.explicit_token.clone());
+        scoped.allow_cli_fallbacks = self.allow_cli_fallbacks;
         let key = crate::utils::short_hash(token, 32);
         scoped.profile_cache_path = self.cache_dir.join(format!("claude_profile_{key}.json"));
         scoped.cache_path = self.cache_dir.join(format!("claude_usage_{key}.json"));
@@ -862,7 +945,9 @@ impl ClaudeProvider {
     }
 
     /// Fetches live Claude usage via the local Claude Code CLI's stream-json `get_usage`
-    /// control request (`initialize` -> `get_usage`, 9500ms timeout).
+    /// control request (`initialize` -> `get_usage`, 9500ms timeout), ONLY as a rate-limited
+    /// 429 fallback. Explicitly disables user MCP servers, slash commands, and session persistence,
+    /// and binds the child to a Win32 Job Object / Unix process group so zero orphans survive.
     fn fetch_via_cli_control(&self, timeout_ms: u64) -> Option<CliUsageResult> {
         let bin = self.find_claude_binary()?;
         let mut cmd = Command::new(&bin);
@@ -874,17 +959,17 @@ impl ClaudeProvider {
             "--verbose",
             "--permission-mode",
             "default",
-            "--setting-sources",
-            "user",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--no-session-persistence",
+            "--disable-slash-commands",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = cmd.spawn().ok()?;
+        let (mut child, mut job) = spawn_in_job(&mut cmd).ok()?;
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
 
@@ -976,6 +1061,7 @@ impl ClaudeProvider {
             }
         };
 
+        job.terminate();
         let _ = child.kill();
         let _ = child.wait();
         result
@@ -1445,9 +1531,26 @@ impl ClaudeProvider {
             }
         }
 
-        // 1. Primary path: Claude Code CLI stream-json `get_usage`
-        if self.explicit_token.is_none() && auth.plan != "Desktop" && self.find_claude_binary().is_some() {
-            if let Some(cli_res) = self.fetch_via_cli_control(9500) {
+        // 1. Primary path (ZERO subprocesses!): direct OAuth HTTP endpoint (respecting 429 backoff).
+        let backoff = read_backoff(&self.backoff_path);
+        let can_use_cli_fallback = self.allow_cli_fallbacks
+            && self.explicit_token.is_none()
+            && auth.plan != "Desktop";
+
+        let try_cli_fallback = |now_ts: i64| -> Option<CliUsageResult> {
+            if !can_use_cli_fallback {
+                return None;
+            }
+            let last = LAST_CLI_CONTROL_MS.load(Ordering::Relaxed);
+            if last > 0 && (now_ts - last) < CLI_CONTROL_COOLDOWN_MS {
+                return None;
+            }
+            LAST_CLI_CONTROL_MS.store(now_ts, Ordering::Relaxed);
+            self.fetch_via_cli_control(9500)
+        };
+
+        if backoff.until > now {
+            if let Some(cli_res) = try_cli_fallback(now) {
                 if self.resolve_auth()?.token != auth.token {
                     return None;
                 }
@@ -1473,11 +1576,6 @@ impl ClaudeProvider {
                 }
                 return card;
             }
-        }
-
-        // 2. Fallback path: direct OAuth HTTP endpoint (respecting 429 backoff)
-        let backoff = read_backoff(&self.backoff_path);
-        if backoff.until > now {
             let wait_str = format_duration_ms(backoff.until - now);
             let detail = format!("Rate limited · retry in {}", wait_str);
             return self.from_cache(
@@ -1500,6 +1598,35 @@ impl ClaudeProvider {
         }
 
         if res.status == 429 {
+            // Only fall back to spawning `claude.exe` when direct HTTP is rate-limited (429),
+            // with strict MCP-disabled flags, Job Object containment, and an 8-min cooldown.
+            if let Some(cli_res) = try_cli_fallback(now) {
+                if self.resolve_auth()?.token != auth.token {
+                    return None;
+                }
+                clear_backoff(&self.backoff_path);
+                let cache_obj = json_obj! {
+                    "fetchedAt" => now,
+                    "plan" => cli_res.plan.clone(),
+                    "source" => "cli_control",
+                    "data" => cli_res.data.clone(),
+                };
+                write_json_safe(&self.cache_path, &cache_obj);
+                let alias = Self::lookup_alias(registry, profile_early.as_ref());
+                let meta = json_obj! {
+                    "fetchedAt" => now,
+                    "status" => "live",
+                    "plan" => cli_res.plan,
+                    "source" => "cli_control",
+                    "alias" => alias,
+                };
+                let card = Self::normalize(&cli_res.data, profile_early.as_ref(), &meta, now);
+                if let Some(ref c) = card {
+                    Self::remember_live_account(registry, c, now);
+                }
+                return card;
+            }
+
             let retry_sec = parse_retry_after(res.header("retry-after"));
             let state = record_claude_backoff(&self.backoff_path, retry_sec, now);
             let wait_str = format_duration_ms(state.until - now);

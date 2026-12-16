@@ -698,8 +698,9 @@ pub fn request(req: &HttpRequest) -> HttpResponse {
             }
         }
 
-        // Read response body up to max_bytes
+        // Read response body up to max_bytes (reuse one scratch buffer across chunks)
         let mut body: Vec<u8> = Vec::new();
+        let mut chunk: Vec<u8> = Vec::new();
         loop {
             let mut avail: u32 = 0;
             let ok = unsafe { WinHttpQueryDataAvailable(h_req.0, &mut avail) };
@@ -728,7 +729,9 @@ pub fn request(req: &HttpRequest) -> HttpResponse {
                 };
             }
             let to_read = (avail as usize).min(65536).min(remaining + 1);
-            let mut chunk = vec![0u8; to_read];
+            if chunk.len() < to_read {
+                chunk.resize(to_read, 0);
+            }
             let mut read: u32 = 0;
             let rok = unsafe {
                 WinHttpReadData(

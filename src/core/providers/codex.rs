@@ -10,9 +10,11 @@
 //!   resurrected across account switches.
 //! - Auto-detects subscription renewal / cancellation dates from entitlement data.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::core::account_registry::AccountRegistry;
 use crate::core::providers::DiscoveredLocalAccount;
@@ -31,11 +33,19 @@ use crate::platform::crypto::random_uuid_v4;
 use crate::platform::http::json_request;
 use crate::platform::paths::{user_config_root, user_local_data_root};
 
-const SHORT_CACHE_MS: i64 = 35 * 1000;
+const SHORT_CACHE_MS: i64 = 45 * 1000;
+const AUTH_ERROR_BACKOFF_MS: i64 = 15 * 60 * 1000;
 const RESET_CREDITS_CACHE_MS: i64 = 5 * 60 * 1000;
 const SUBSCRIPTION_CACHE_MS: i64 = 15 * 60 * 1000;
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/codex/settings/usage";
 const CODEX_BILLING_URL: &str = "https://chatgpt.com/#settings/Subscription";
+
+static LEGACY_CLEANED: OnceLock<()> = OnceLock::new();
+static AUTH_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<CodexCredential>)>>> =
+    OnceLock::new();
+// Per-(account_key, token_hash) 401/403 cooldown so expired tokens stop hammering 3 HTTPS endpoints every poll,
+// while automatically resetting immediately when a new token is saved.
+static AUTH_FAILURE_BACKOFF: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
 
 fn is_truthy(val: Option<&Json>) -> bool {
     match val {
@@ -155,6 +165,30 @@ struct RegistryUpsert {
 }
 
 pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<CodexCredential> {
+    let sig = fs::metadata(file_path).ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (mtime, m.len())
+    });
+
+    if let Some((mtime, len)) = sig {
+        let cache = AUTH_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some((cm, cl, cached)) = guard.get(file_path) {
+                if *cm == mtime && *cl == len {
+                    return cached.clone().map(|mut c| {
+                        c.source_label = source_label.to_string();
+                        c
+                    });
+                }
+            }
+        }
+    }
+
     let parsed = read_json_safe(file_path)?;
     if !parsed.is_object() {
         return None;
@@ -200,7 +234,7 @@ pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<Cod
         .clone()
         .unwrap_or_else(|| format!("tok-{}", short_hash(&token, 12)));
 
-    Some(CodexCredential {
+    let cred = CodexCredential {
         token,
         account_id,
         account_key,
@@ -211,7 +245,19 @@ pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<Cod
         source_path: Some(file_path.to_path_buf()),
         is_active_account: true,
         last_snapshot: None,
-    })
+    };
+
+    if let Some((mtime, len)) = sig {
+        let cache = AUTH_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(file_path.to_path_buf(), (mtime, len, Some(cred.clone())));
+        }
+    }
+
+    Some(cred)
 }
 
 pub struct CodexProvider {
@@ -393,6 +439,13 @@ impl CodexProvider {
                 percent_encode_component(acct)
             );
             let res = json_request("GET", &url, &header_refs, None, 4500, true);
+            if res.status == 401 || res.status == 403 {
+                // Short-circuit immediately on auth failure instead of hitting a second endpoint.
+                return cached
+                    .as_ref()
+                    .filter(|c| cache_matches_account(c, account_id))
+                    .and_then(|c| c.get("data").filter(|d| !d.is_null()).cloned());
+            }
             if res.ok {
                 if let Some(json) = res.json() {
                     let cache_obj = json_obj! {
@@ -444,6 +497,14 @@ impl CodexProvider {
                     }
                 }
             }
+            // Cache negative/empty subscription result for SUBSCRIPTION_CACHE_MS so free/unbilled
+            // accounts don't repeat 2 HTTPS requests on every 45s poll.
+            let cache_obj = json_obj! {
+                "fetchedAt" => now,
+                "accountId" => account_id.map(String::from),
+                "data" => Json::object(),
+            };
+            write_json_safe(cache_file, &cache_obj);
         }
 
         if let Some(ref c) = cached {
@@ -1220,6 +1281,49 @@ impl CodexProvider {
         now: i64,
     ) -> (Option<Json>, Option<RegistryUpsert>) {
         let paths = self.get_account_cache_paths(&cred.account_key);
+        let tok_hash = short_hash(&cred.token, 12);
+
+        // Skip network calls completely for expired remembered/inactive JWTs or accounts in 401/403 backoff.
+        let jwt_expired = !cred.is_active_account && is_jwt_expired(&cred.token, now);
+        let in_auth_backoff = !force
+            && AUTH_FAILURE_BACKOFF
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cred.account_key).cloned())
+                .map(|(h, until)| h == tok_hash && until > now)
+                .unwrap_or(false);
+
+        if jwt_expired || in_auth_backoff {
+            let err_msg = if cred.is_active_account {
+                "Session expired · sign in to Codex"
+            } else {
+                "Session expired · switch back to refresh"
+            };
+            let status = if cred.is_active_account { "error" } else { "cached" };
+            if let Some(cached_card) = Self::from_cache_for_account(
+                cred,
+                &paths,
+                card_id,
+                status,
+                err_msg,
+                now,
+                None,
+            ) {
+                return (Some(cached_card), None);
+            }
+            if let Some(ref snap) = cred.last_snapshot {
+                let mut fallback = snap.clone();
+                fallback.set("id", Json::from(card_id));
+                fallback.set("isActiveAccount", Json::from(cred.is_active_account));
+                fallback.set("status", Json::from("cached"));
+                fallback.set("statusDetail", Json::from(err_msg));
+                return (Some(fallback), None);
+            }
+            if !cred.is_active_account {
+                return (None, None);
+            }
+        }
 
         let backoff = read_backoff(&paths.backoff);
         if backoff.until > now {
@@ -1344,6 +1448,11 @@ impl CodexProvider {
         if res.ok {
             if let Some(json) = res.json() {
                 clear_backoff(&paths.backoff);
+                if let Some(ab) = AUTH_FAILURE_BACKOFF.get() {
+                    if let Ok(mut g) = ab.lock() {
+                        g.remove(&cred.account_key);
+                    }
+                }
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "accountId" => cred.account_id.clone(),
@@ -1414,6 +1523,16 @@ impl CodexProvider {
                 });
 
                 return (card, upsert);
+            }
+        }
+
+        if res.status == 401 || res.status == 403 {
+            let ab = AUTH_FAILURE_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut g) = ab.lock() {
+                g.insert(
+                    cred.account_key.clone(),
+                    (tok_hash, now + AUTH_ERROR_BACKOFF_MS),
+                );
             }
         }
 
@@ -1491,7 +1610,9 @@ impl CodexProvider {
     }
 
     pub fn fetch_all(&self, registry: &mut AccountRegistry, force: bool) -> Vec<Json> {
-        self.cleanup_legacy_unkeyed_caches();
+        LEGACY_CLEANED.get_or_init(|| {
+            self.cleanup_legacy_unkeyed_caches();
+        });
         let mut creds = self.discover_credentials(registry);
         if creds.is_empty() {
             return Vec::new();

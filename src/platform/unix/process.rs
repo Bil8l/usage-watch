@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -17,11 +18,13 @@ use crate::utils::home_dir;
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 const EPERM: i32 = 1;
+const SIGKILL: i32 = 9;
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn getppid() -> i32;
     fn flock(fd: i32, operation: i32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -92,6 +95,55 @@ fn quote_for_sh(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
+/// RAII process-group guard on Unix: places the child in its own process group (`setpgid(0, 0)`)
+/// and kills `-pgid` with `SIGKILL` on `terminate()` / `Drop`, ensuring no grandchildren survive.
+pub struct JobProcessGuard {
+    pgid: i32,
+}
+
+impl JobProcessGuard {
+    pub fn attach(child: &Child) -> Self {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            let _ = unsafe { setpgid(pid, pid) };
+        }
+        Self { pgid: pid }
+    }
+
+    pub fn terminate(&mut self) {
+        if self.pgid > 0 {
+            unsafe {
+                kill(-self.pgid, SIGKILL);
+                kill(self.pgid, SIGKILL);
+            }
+            self.pgid = 0;
+        }
+    }
+}
+
+impl Drop for JobProcessGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn configure_process_group(cmd: &mut Command) {
+    // SAFETY: `setpgid` is async-signal-safe per POSIX.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setpgid(0, 0);
+            Ok(())
+        });
+    }
+}
+
+pub fn spawn_in_job(cmd: &mut Command) -> std::io::Result<(Child, JobProcessGuard)> {
+    configure_process_group(cmd);
+    let child = cmd.spawn()?;
+    let job = JobProcessGuard::attach(&child);
+    Ok((child, job))
+}
+
 pub fn spawn_hidden_command(
     exe: &Path,
     args: &[&str],
@@ -123,6 +175,7 @@ pub fn spawn_hidden_command(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_process_group(&mut cmd);
     cmd.spawn()
 }
 
@@ -146,6 +199,7 @@ pub fn run_hidden_cmd(
             };
         }
     };
+    let mut job = JobProcessGuard::attach(&child);
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     if let Some(mut stdout) = child.stdout.take() {
@@ -176,6 +230,7 @@ pub fn run_hidden_cmd(
     };
 
     let mut timed_out = false;
+    let mut sleep_ms = 2u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -183,31 +238,36 @@ pub fn run_hidden_cmd(
                 if let Some(dl) = deadline {
                     if Instant::now() >= dl {
                         timed_out = true;
+                        job.terminate();
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
                     }
                 }
-                thread::sleep(Duration::from_millis(12));
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(40);
             }
             Err(_) => break None,
         }
     };
 
-    let stdout_bytes = out_rx
-        .recv_timeout(Duration::from_millis(250))
-        .unwrap_or_default();
-    let stderr_bytes = err_rx
-        .recv_timeout(Duration::from_millis(250))
-        .unwrap_or_default();
+    let mut stdout_bytes = out_rx.recv_timeout(Duration::from_millis(150)).ok();
+    let mut stderr_bytes = err_rx.recv_timeout(Duration::from_millis(150)).ok();
+    job.terminate();
+    if stdout_bytes.is_none() {
+        stdout_bytes = out_rx.recv_timeout(Duration::from_millis(200)).ok();
+    }
+    if stderr_bytes.is_none() {
+        stderr_bytes = err_rx.recv_timeout(Duration::from_millis(200)).ok();
+    }
     let code = status.and_then(|s| s.code());
     let ok = !timed_out && code == Some(0);
 
     CmdOutput {
         ok,
         status: code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout_bytes.unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes.unwrap_or_default()).into_owned(),
         timed_out,
     }
 }
@@ -412,8 +472,10 @@ pub fn get_listening_tcp_port_pids() -> Option<HashMap<u16, Vec<u32>>> {
         return Some(out);
     }
 
+    let mut resolved_inodes = 0usize;
+    let target_inodes = inode_to_port.len();
     if let Ok(proc_entries) = fs::read_dir("/proc") {
-        for entry in proc_entries.flatten() {
+        'proc_loop: for entry in proc_entries.flatten() {
             let name = entry.file_name();
             let Some(pid_str) = name.to_str() else {
                 continue;
@@ -439,6 +501,10 @@ pub fn get_listening_tcp_port_pids() -> Option<HashMap<u16, Vec<u32>>> {
                             let list = out.entry(port).or_default();
                             if !list.contains(&pid) {
                                 list.push(pid);
+                            }
+                            resolved_inodes += 1;
+                            if resolved_inodes >= target_inodes {
+                                break 'proc_loop;
                             }
                         }
                     }

@@ -4,7 +4,6 @@
   font-weight: 100 900;
   font-display: swap;
 }
-
 :root {
   color-scheme: dark;
   --bg: #0e1014;
@@ -66,7 +65,7 @@ button {
   justify-content: center;
   gap: 5px;
   border-radius: 7px;
-  transition: background-color 120ms, color 120ms, scale 160ms var(--ease), opacity 120ms, box-shadow 140ms;
+  transition: background-color 120ms, color 120ms, opacity 120ms;
 }
 button:hover { background-color: var(--hover); color: var(--text) }
 button:active:enabled { scale: .96; transition-duration: 65ms }
@@ -80,25 +79,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .topbar { padding: 0 7px 0 12px; height: var(--topbar-height); flex: none; gap: 4px }
 .topbar-drag { -webkit-app-region: drag; height: 100%; flex: 1; min-width: 0; gap: 8px; white-space: nowrap }
 .app-title { font-size: 13px; font-weight: 660; letter-spacing: -.035em }
-.brand-logo { color: var(--fg); flex: none }
-@media (prefers-reduced-motion: no-preference) {
-  .brand-logo .brand-fills path {
-    /* Grow along each stroke from its foot, keeping the round caps the same size. */
-    transform-box: fill-box;
-    transform-origin: left bottom;
-    vector-effect: non-scaling-stroke;
-    stroke-width: 3.1px;
-    --crest: 1.14;
-    animation: logo-wave 5.2s cubic-bezier(.42, 0, .28, 1) infinite;
-  }
-  .brand-logo .brand-fills path:nth-child(2) { --crest: 1.09; animation-delay: 220ms }
-  .brand-logo .brand-fills path:nth-child(3) { --crest: 1.16; animation-delay: 440ms }
-  @keyframes logo-wave {
-    0%, 41%, 100% { transform: scale(1) }
-    15% { transform: scale(var(--crest)) }
-    30% { transform: scale(.94) }
-  }
-}
+.brand-logo { color: var(--text); flex: none }
 .sync-meta { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis }
 .topbar-actions { gap: 2px }
 .icon-btn { width: 27px; height: 27px; color: var(--muted) }
@@ -136,7 +117,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   transition: border-color 150ms, opacity 150ms;
 }
 [data-theme=light] .provider-card { --ink: color-mix(in srgb, var(--tone) 41%, var(--text)); --meter: color-mix(in srgb, var(--tone) 75%, var(--text)) }
-.provider-card.is-working { border-color: color-mix(in srgb, var(--tone) 23%, var(--edge)) }
+.provider-card.is-working { border-color: color-mix(in srgb, var(--tone) 38%, var(--edge)) }
 .provider-card:hover { border-color: color-mix(in srgb, var(--tone) 36%, var(--edge)) }
 .provider-head, .account-head, .provider-ident, .account-ident, .provider-head-right, .account-head-right,
 .bucket-top, .bucket-right, .sub-strip, .sub-left, .sub-right, .secondary-toggle-left { display: flex; align-items: center; min-width: 0 }
@@ -172,9 +153,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .drag-handle, .account-drag-handle { display: flex; color: var(--muted); cursor: grab; opacity: .55; transition: opacity 120ms }
 .drag-handle { order: 10; margin-left: auto }
 .drag-handle:hover, .account-drag-handle:hover { opacity: 1; color: var(--text) }
-.working-dot { width: 6px; height: 6px; background: var(--accent); border-radius: 50%; margin: 0 4px; position: relative }
-.working-dot::after { content: ""; position: absolute; inset: -3px; border-radius: inherit; background: var(--accent); animation: breathe 2s ease-in-out infinite }
-@keyframes breathe { 0%, 100% { opacity: .09; transform: scale(.8) } 50% { opacity: .25; transform: scale(1.15) } }
+.working-dot { width: 6px; height: 6px; background: var(--accent); border-radius: 50%; margin: 0 4px; position: relative; box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 26%, transparent) }
 
 .account-list { display: grid; gap: 10px; padding: 3px 11px 10px }
 .has-multi-accounts .account-list { border-top: 1px solid var(--line); padding-top: 7px }
@@ -230,13 +209,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .meter-track.is-pending:focus-visible { outline-offset: 3px }
 .bucket-pct.is-pending { cursor: help; transition: color 130ms }
 .bucket-pct.is-pending:hover { color: var(--secondary) }
-.account-entity.is-working .meter-fill::after {
-  content: ""; position: absolute; inset: 0;
-  background: linear-gradient(110deg, transparent 26%, #fffa 50%, transparent 74%);
-  animation: flow 3.2s ease-in-out infinite;
-}
-[data-display-mode=remaining] .account-entity.is-working .meter-fill::after { animation-direction: reverse }
-@keyframes flow { 0%, 35% { transform: translateX(-100%) } 85%, 100% { transform: translateX(100%) } }
+.account-entity.is-working .meter-fill { box-shadow: inset 0 1px #ffffff45 }
 @container (min-width: 262px) {
   .is-compact .account-list:not(.is-grid) .has-bar { grid-template-columns: minmax(48px, .7fr) 1.5fr 58px 44px; column-gap: 6px }
   .is-compact .account-list:not(.is-grid) .has-bar :is(.bucket-top,.bucket-right) { display: contents }
@@ -251,8 +224,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .secondary-chevron { display: flex; transition: transform 190ms var(--ease) }
 .is-expanded .secondary-chevron { transform: rotate(90deg) }
 .secondary-toggle-meta { font-weight: 610; color: var(--text) }
-.secondary-body { height: 0; overflow: hidden }
-.secondary-body.is-open { height: auto }
+.secondary-body { display: none; overflow: hidden }
+.secondary-body.is-open { display: block }
 .secondary-body-inner { overflow: hidden; min-height: 0 }
 .secondary-body-inner .bucket-list { padding: 7px 0 2px }
 .sub-strip, .account-head-sub { font-size: 11px; color: var(--muted); gap: 4px }
@@ -379,14 +352,13 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .va-actions, .acp-row-right, .updater-inline-btns { flex: none; gap: 4px }
 .va-nick-input { background: transparent; padding: 0; border: none; border-radius: 2px; font-weight: 570; text-overflow: ellipsis; field-sizing: content; max-width: 100% }
 .va-nick-input::placeholder { color: var(--secondary) }
-.va-email { display: block; transition: filter 130ms }
-.acct-email-blur[data-tip]:not([data-tip=""]):not(:hover,.is-revealed) { filter: blur(4px) }
+.va-email { display: block }
 .acct-email-blur { cursor: pointer }
 .va-single-label { display: block; color: var(--muted) }
 .acp-summary { padding: 10px 12px; line-height: 1.55 }
 .acp-badge { flex: none }
 .btn-small, .btn-xs, .btn-discover, .btn-probe, .btn-update-cta, .matrix-date-pill, .overflow-fit {
-  padding: 5px 9px; border: 1px solid var(--edge); background: var(--hover); font-weight: 560; font-size: 11.5px;
+  padding: 5px 9px; border: 1px solid var(--edge); background: var(--hover); font-weight: 500; font-size: 11.5px;
 }
 :is(.btn-xs,.btn-small,.btn-update-cta):not(.btn-ghost,.btn-secondary) { background: var(--accent); color: var(--on-accent) }
 :is(.btn-xs,.btn-small,.btn-update-cta,.btn-discover,.btn-probe,.matrix-date-pill,.overflow-fit):enabled:hover { box-shadow: inset 0 0 0 20px var(--hover) }
@@ -395,7 +367,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .matrix-date-pill.is-muted { color: var(--muted) }
 
 /* Sheets, status and overflow */
-.claim-overlay { position: absolute; inset: var(--topbar-height) 0 0; z-index: 3; display: grid; place-items: center; padding: 8px; background: #070a1285; backdrop-filter: blur(5px); grid-template-rows: minmax(0,1fr); grid-template-columns: minmax(0,1fr) }
+.claim-overlay { position: absolute; inset: var(--topbar-height) 0 0; z-index: 3; display: grid; place-items: center; padding: 8px; background: #070a12cc; grid-template-rows: minmax(0,1fr); grid-template-columns: minmax(0,1fr) }
+[data-theme=light] .claim-overlay { background: #141c2b8c }
 @media (max-height: 320px) {
   .claim-overlay { padding: 3px }
   .claim-overlay .claim-sheet { padding: 5px 8px }
@@ -478,7 +451,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .mac-privacy-btn {
   padding: 5px 9px;
   font-size: 11.5px;
-  font-weight: 590;
+  font-weight: 500;
   gap: 5px;
 }
 .mac-privacy-btn .glyph { width: 13px; height: 13px; color: currentColor }
@@ -487,7 +460,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .mac-privacy-btn:hover .mac-ext-glyph { transform: translate(1px, -1px) }
 .mac-redownload-btn {
   font-size: 11px;
-  font-weight: 530;
+  font-weight: 500;
   color: var(--muted);
   padding: 4px 6px;
   border-radius: 6px;
@@ -544,9 +517,9 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .provider-card.is-new { animation: arrive 230ms var(--ease) backwards; animation-delay: var(--delay, 0ms) }
 :root.keyboard *, :root.keyboard *::before { transition-duration: 0s !important }
 :root.keyboard :is(.settings-panel,.whats-new-panel,.content,.settings-tab-pane,.claim-overlay,.claim-sheet) { animation: none }
+:root.is-hidden *, :root.is-hidden *::before, :root.is-hidden *::after { animation: none !important; transition: none !important }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important }
-  .account-entity.is-working .meter-fill::after, .working-dot::after { display: none }
 }
 
 .control-tip {
@@ -681,7 +654,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   display:flex; align-items:center; gap:7px; padding:5px 7px 5px 10px;
   background:color-mix(in srgb,var(--accent) 10%,var(--surface));
   border:1px solid color-mix(in srgb,var(--accent) 44%,var(--line));
-  border-radius:10px; font-size:11.5px; font-weight:550;
+  border-radius:10px; font-size:11.5px; font-weight:500;
 }
 .provider-slot #account-prompt { margin-bottom:6px }
 #account-prompt .btn-add-account { margin-left:auto; background:var(--accent); color:var(--on-accent) }
@@ -693,7 +666,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .available-accounts-summary {
   display:flex; align-items:center; justify-content:space-between; gap:6px;
   padding:5px 8px; border-radius:8px; border:1px solid var(--line);
-  background:var(--surface); color:var(--secondary); font-size:11.5px; font-weight:560;
+  background:var(--surface); color:var(--secondary); font-size:11.5px; font-weight:500;
   cursor:pointer; list-style:none;
 }
 .available-accounts-summary::-webkit-details-marker { display:none }
@@ -749,7 +722,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   gap: 3px;
   color: var(--secondary);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
 }
 .whats-new-back .glyph {
   width: 15px;
@@ -789,13 +762,13 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 }
 .whats-new-title {
   font-size: 16px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -.035em;
   color: var(--text);
 }
 .whats-new-version {
   font-size: 11px;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--secondary);
   background: var(--hover);
   border: 1px solid var(--line);
@@ -897,18 +870,18 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 }
 .whats-new-item-title {
   font-size: 12px;
-  font-weight: 610;
+  font-weight: 600;
   letter-spacing: -.012em;
   color: var(--text);
   overflow-wrap: anywhere;
 }
 .whats-new-item.is-improvement .whats-new-item-title {
   color: var(--secondary);
-  font-weight: 590;
+  font-weight: 500;
 }
 .whats-new-kind {
   font-size: 10.5px;
-  font-weight: 560;
+  font-weight: 500;
   flex: none;
   white-space: nowrap;
 }
@@ -936,7 +909,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 }
 .whats-new-external {
   font-size: 11px;
-  font-weight: 530;
+  font-weight: 500;
   color: var(--muted);
   padding: 4px 6px 4px 3px;
   gap: 4px;

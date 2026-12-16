@@ -28,7 +28,8 @@ pub const TRANSIENT_GRACE_MS: i64 = 5 * 60 * 1000;
 #[derive(Clone, Debug, Default)]
 pub struct PollOpts {
     pub force: bool,
-    pub refresh_antigravity: bool,
+    /// Explicit user refresh only. Session changes can bypass cache without spawning tools.
+    pub allow_cli_fallbacks: bool,
 }
 
 #[derive(Default)]
@@ -844,7 +845,7 @@ impl QuotaEngine {
                 let r = ag_reg.as_mut().unwrap();
                 let ag_opts = AntigravityFetchOpts {
                     force: opts.force,
-                    refresh_antigravity: opts.refresh_antigravity,
+                    refresh_antigravity: opts.allow_cli_fallbacks,
                 };
                 Some(s.spawn(move || {
                     let prov = AntigravityProvider::new(cache_dir.clone(), home_dir.clone());
@@ -855,10 +856,12 @@ impl QuotaEngine {
             };
             let h_claude = if en_claude {
                 let r = claude_reg.as_mut().unwrap();
+                let allow_cli = opts.allow_cli_fallbacks;
                 let tok = tok_claude.clone();
                 let force = opts.force;
                 Some(s.spawn(move || {
-                    let prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
+                    let mut prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
+                    prov.allow_cli_fallbacks = allow_cli;
                     prov.fetch(r, force)
                 }))
             } else {
@@ -931,10 +934,11 @@ impl QuotaEngine {
             for opt_reg in [ag_reg.as_mut(), claude_reg.as_mut(), codex_reg.as_mut()] {
                 if let Some(r) = opt_reg {
                     for (ptype, ak, patch, ts) in r.take_dirty_upserts() {
-                        canonical.upsert(&ptype, &ak, patch, ts);
+                        canonical.upsert_deferred(&ptype, &ak, patch, ts);
                     }
                 }
             }
+            canonical.save_if_dirty(now_ms());
         }
         if en_ag {
             let mut tracker = self.activity_tracker.lock().unwrap();
@@ -1011,6 +1015,10 @@ impl QuotaEngine {
     }
 
     pub fn poll(&self, opts: PollOpts) -> Json {
+        self.poll_with_activity(opts, true)
+    }
+
+    pub fn poll_with_activity(&self, opts: PollOpts, include_activity: bool) -> Json {
         let _guard = self.poll_lock.lock().unwrap();
         let started_at = now_ms();
         let cfg = self.get_config();
@@ -1088,7 +1096,7 @@ impl QuotaEngine {
                 let r = ag_reg.as_mut().unwrap();
                 let ag_opts = AntigravityFetchOpts {
                     force: opts.force,
-                    refresh_antigravity: opts.refresh_antigravity,
+                    refresh_antigravity: opts.allow_cli_fallbacks,
                 };
                 Some(s.spawn(move || {
                     let prov = AntigravityProvider::new(cache_dir.clone(), home_dir.clone());
@@ -1100,10 +1108,12 @@ impl QuotaEngine {
 
             let h_claude = if en_claude {
                 let r = claude_reg.as_mut().unwrap();
+                let allow_cli = opts.allow_cli_fallbacks;
                 let tok = tok_claude.clone();
                 let force = opts.force;
                 Some(s.spawn(move || {
-                    let prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
+                    let mut prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
+                    prov.allow_cli_fallbacks = allow_cli;
                     prov.fetch(r, force)
                 }))
             } else {
@@ -1176,15 +1186,17 @@ impl QuotaEngine {
 
         // Merge only actual provider upserts back into canonical registry cleanly
         // (respecting any concurrent dismiss/rename and preserving canonical TokenStorage).
+        // Batch all upserts and flush to disk at most once (and skip disk flush if only timestamps changed).
         {
             let mut canonical = reg_mutex.lock().unwrap();
             for opt_reg in [ag_reg.as_mut(), claude_reg.as_mut(), codex_reg.as_mut()] {
                 if let Some(r) = opt_reg {
                     for (ptype, ak, patch, ts) in r.take_dirty_upserts() {
-                        canonical.upsert(&ptype, &ak, patch, ts);
+                        canonical.upsert_deferred(&ptype, &ak, patch, ts);
                     }
                 }
             }
+            canonical.save_if_dirty(now_ms());
         }
 
         if en_ag {
@@ -1283,21 +1295,23 @@ impl QuotaEngine {
         let fresh_cfg = self.get_config();
         annotate_provider_subscriptions(&mut providers, &fresh_cfg, now);
 
-        // Poll activity for detected provider types
-        let mut seen_ids = HashSet::new();
-        let mut activity_ids = Vec::new();
-        for p in &providers {
-            let pid = p
-                .get_str("providerType")
-                .or_else(|| p.get_str("id"))
-                .unwrap_or("");
-            if !pid.is_empty() && seen_ids.insert(pid.to_string()) {
-                activity_ids.push(pid.to_string());
+        // Poll activity for detected provider types ONLY when UI is visible
+        let activity = if include_activity {
+            let mut seen_ids = HashSet::new();
+            let mut activity_ids = Vec::new();
+            for p in &providers {
+                let pid = p
+                    .get_str("providerType")
+                    .or_else(|| p.get_str("id"))
+                    .unwrap_or("");
+                if !pid.is_empty() && seen_ids.insert(pid.to_string()) {
+                    activity_ids.push(pid.to_string());
+                }
             }
-        }
-        let activity = {
             let mut tracker = self.activity_tracker.lock().unwrap();
             tracker.poll(&activity_ids, now)
+        } else {
+            Json::Null
         };
 
         // Filter dismissed accounts
@@ -1338,6 +1352,20 @@ impl QuotaEngine {
     pub fn stop_activity_watchers(&self) {
         let mut tracker = self.activity_tracker.lock().unwrap();
         tracker.dispose();
+    }
+
+    pub fn take_activity_hints(&self) -> Vec<&'static str> {
+        let tracker = self.activity_tracker.lock().unwrap();
+        tracker.take_hinted_providers()
+    }
+
+    pub fn flush_caches(&self) {
+        if let Ok(mut reg) = self.account_registry.lock() {
+            let _ = reg.flush_if_pending();
+        }
+        if let Ok(mut rt) = self.rate_tracker.lock() {
+            let _ = rt.flush_if_pending();
+        }
     }
 }
 

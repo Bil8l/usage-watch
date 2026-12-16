@@ -797,6 +797,54 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
     crate::win32::crypto::dpapi_unprotect(ciphertext)
 }
 
+/// Reads a generic secret from the OS credential store without spawning external CLIs on Windows:
+/// - Windows: native `advapi32!CredReadW` (`service:account` or `service`)
+/// - macOS: Keychain (`security find-generic-password`)
+/// - Linux: Secret Service (`secret-tool lookup`)
+pub fn read_os_generic_secret(service: &str, account: Option<&str>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(acct) = account {
+            let target = format!("{}:{}", service, acct);
+            if let Some(val) = crate::win32::crypto::read_windows_generic_credential_str(&target) {
+                return Some(val);
+            }
+        }
+        crate::win32::crypto::read_windows_generic_credential_str(service)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(val) = read_macos_keychain_password(service, account) {
+            return Some(val);
+        }
+        if let Some(acct) = account {
+            let combined = format!("{}:{}", service, acct);
+            return read_macos_keychain_password(&combined, None);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(acct) = account {
+            let out = crate::platform::process::run_hidden_cmd(
+                Path::new("secret-tool"),
+                &["lookup", "service", service, "username", acct],
+                None,
+                &[],
+                2000,
+                false,
+            );
+            if out.ok {
+                let trimmed = out.stdout.trim_end_matches(&['\r', '\n'][..]);
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        read_linux_secret("service", service)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn read_macos_keychain_password(service: &str, account: Option<&str>) -> Option<String> {
     let mut args = vec!["find-generic-password", "-s", service, "-w"];

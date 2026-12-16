@@ -336,6 +336,16 @@ fn main() {
     let repo = env::var("CARGO_PKG_REPOSITORY").unwrap_or_default();
     let support_url = env::var("UW_SUPPORT_URL").ok()
         .filter(|s| !s.chars().any(char::is_control)).unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=UW_REQUIRE_ABOUT_CONTROLS");
+    println!("cargo:rerun-if-env-changed=UW_POSTHOG_TOKEN");
+    println!("cargo:rerun-if-env-changed=UW_POSTHOG_REGION");
+    if env::var("UW_REQUIRE_ABOUT_CONTROLS").as_deref() == Ok("1") {
+        assert!(support_url.starts_with("https://ko-fi.com/"), "Missing Ko-fi support URL");
+        assert!(matches!(env::var("UW_POSTHOG_REGION").as_deref(), Ok("EU" | "US")),
+            "Missing analytics region");
+        let token = env::var("UW_POSTHOG_TOKEN").unwrap_or_default();
+        assert!(token.starts_with("phc_") && token.len() > 12, "Missing PostHog project token");
+    }
     println!("cargo:rustc-env=UW_APP_VERSION={}", version);
     println!("cargo:rustc-env=UW_APP_REPO={}", repo);
     println!("cargo:rustc-env=UW_SUPPORT_URL={}", support_url);

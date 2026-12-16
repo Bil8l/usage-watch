@@ -70,6 +70,14 @@ impl Analytics {
             Some("US") => ("US", "https://us.i.posthog.com/i/v0/e/"),
             _ => ("", ""),
         };
+        // Preview the About controls without emitting test data or changing real consent.
+        if cfg!(debug_assertions) && option_env!("UW_LOCAL_PREVIEW") == Some("1") {
+            return Self::open(
+                crate::core::config::app_config_dir().join("analytics-preview.json"),
+                region,
+                Box::new(|_, _| None),
+            );
+        }
         let region = if token.starts_with("phc_") && token.len() > 12 {
             region
         } else {
@@ -354,6 +362,8 @@ fn consent_and_monthly_limits_survive_restart_without_retrying_offline_events() 
         assert_eq!(body.as_object().unwrap().len(), 3);
         let p = body.get("properties").unwrap();
         assert_eq!(p.as_object().unwrap().len(), 4);
+        assert_eq!(p.get_str("platform"), Some(std::env::consts::OS));
+        assert_eq!(p.get_str("app_version"), Some(app_version()));
         assert_eq!(body.get_str("distinct_id").unwrap().len(), 32);
         assert_eq!(p.get_bool("$geoip_disable"), Some(true));
         assert_eq!(p.get_bool("$process_person_profile"), Some(false));

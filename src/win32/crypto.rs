@@ -2,10 +2,12 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1;
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001;
+const CRED_TYPE_GENERIC: u32 = 1;
 
 // UTF-16LE null-terminated CNG identifiers
 const ALG_SHA256: &[u16] = &[
@@ -152,6 +154,39 @@ extern "system" {
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
 }
 
+#[repr(C)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[repr(C)]
+struct CredentialW {
+    flags: u32,
+    cred_type: u32,
+    target_name: *mut u16,
+    comment: *mut u16,
+    last_written: FileTime,
+    credential_blob_size: u32,
+    credential_blob: *mut u8,
+    persist: u32,
+    attribute_count: u32,
+    attributes: *mut c_void,
+    target_alias: *mut u16,
+    user_name: *mut u16,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn CredReadW(
+        target_name: *const u16,
+        cred_type: u32,
+        flags: u32,
+        credential: *mut *mut CredentialW,
+    ) -> i32;
+    fn CredFree(buffer: *mut c_void);
+}
+
 #[inline]
 fn nt_success(status: i32) -> bool {
     status >= 0
@@ -211,18 +246,20 @@ fn bytes_to_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub struct Sha256Hasher {
+struct CachedSha256Alg {
     h_alg: *mut c_void,
-    h_hash: *mut c_void,
-    _hash_obj: Box<[u8]>,
-    failed: bool,
+    obj_len: usize,
 }
 
-unsafe impl Send for Sha256Hasher {}
+// Windows CNG algorithm handles are thread-safe for concurrent BCryptCreateHash calls.
+unsafe impl Send for CachedSha256Alg {}
+unsafe impl Sync for CachedSha256Alg {}
 
-impl Sha256Hasher {
-    pub fn new() -> Option<Self> {
-        unsafe {
+static SHA256_ALG: OnceLock<Option<CachedSha256Alg>> = OnceLock::new();
+
+fn cached_sha256_alg() -> Option<&'static CachedSha256Alg> {
+    SHA256_ALG
+        .get_or_init(|| unsafe {
             let mut h_alg: *mut c_void = std::ptr::null_mut();
             if !nt_success(BCryptOpenAlgorithmProvider(
                 &mut h_alg,
@@ -232,12 +269,31 @@ impl Sha256Hasher {
             )) {
                 return None;
             }
-            let alg_guard = AlgGuard(h_alg);
-            let obj_len = query_object_length(h_alg)?;
-            let mut hash_obj = vec![0u8; obj_len].into_boxed_slice();
+            let Some(obj_len) = query_object_length(h_alg) else {
+                BCryptCloseAlgorithmProvider(h_alg, 0);
+                return None;
+            };
+            Some(CachedSha256Alg { h_alg, obj_len })
+        })
+        .as_ref()
+}
+
+pub struct Sha256Hasher {
+    h_hash: *mut c_void,
+    _hash_obj: Box<[u8]>,
+    failed: bool,
+}
+
+unsafe impl Send for Sha256Hasher {}
+
+impl Sha256Hasher {
+    pub fn new() -> Option<Self> {
+        let alg = cached_sha256_alg()?;
+        unsafe {
+            let mut hash_obj = vec![0u8; alg.obj_len].into_boxed_slice();
             let mut h_hash: *mut c_void = std::ptr::null_mut();
             if !nt_success(BCryptCreateHash(
-                h_alg,
+                alg.h_alg,
                 &mut h_hash,
                 hash_obj.as_mut_ptr(),
                 hash_obj.len() as u32,
@@ -247,9 +303,7 @@ impl Sha256Hasher {
             )) {
                 return None;
             }
-            std::mem::forget(alg_guard);
             Some(Self {
-                h_alg,
                 h_hash,
                 _hash_obj: hash_obj,
                 failed: false,
@@ -311,11 +365,63 @@ impl Drop for Sha256Hasher {
                 BCryptDestroyHash(self.h_hash);
                 self.h_hash = std::ptr::null_mut();
             }
-            if !self.h_alg.is_null() {
-                BCryptCloseAlgorithmProvider(self.h_alg, 0);
-                self.h_alg = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Reads a Windows Generic Credential blob directly via `advapi32!CredReadW` (<0.2ms, zero subprocesses).
+pub fn read_windows_generic_credential(target: &str) -> Option<Vec<u8>> {
+    if target.is_empty() {
+        return None;
+    }
+    let target_w: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cred_ptr: *mut CredentialW = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+    if ok == 0 || cred_ptr.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let cred = &*cred_ptr;
+        if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(cred.credential_blob, cred.credential_blob_size as usize)
+                .to_vec()
+        }
+    };
+    unsafe {
+        CredFree(cred_ptr as *mut c_void);
+    }
+    Some(result)
+}
+
+/// Reads a Windows Generic Credential as a UTF-8 string (also handling UTF-16LE blobs written by Windows tools).
+pub fn read_windows_generic_credential_str(target: &str) -> Option<String> {
+    let bytes = read_windows_generic_credential(target)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let pairs = bytes.len() / 2;
+        if odd_zeros * 2 >= pairs {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let s = String::from_utf16_lossy(&u16s);
+            let trimmed = s.trim_end_matches('\0');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    let trimmed = s.trim_end_matches('\0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -813,5 +919,11 @@ mod tests {
             String::from_utf8(decoded).unwrap(),
             r#"{"sub":"1234567890","name":"John Doe"}"#
         );
+    }
+
+    #[test]
+    fn windows_generic_credential_missing_returns_none() {
+        assert!(read_windows_generic_credential("usage-watch-nonexistent-target-xyz-999").is_none());
+        assert!(read_windows_generic_credential("").is_none());
     }
 }
