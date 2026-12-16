@@ -396,7 +396,7 @@ function setActiveSettingsTab(tabId) {
     state.tabScroll[state.activeSettingsTab] = els.settingsBody.scrollTop;
   }
   const direction = valid.indexOf(next) - valid.indexOf(state.activeSettingsTab);
-  els.settingsGrid.style.setProperty('--offset', (Math.sign(direction) * 9) + 'px');
+  els.settingsGrid.style.setProperty('--offset', (Math.sign(direction) * 5) + 'px');
   state.activeSettingsTab = next;
   if (next === 'about' && state.settingsOpen && !els.settingsView.hidden) {
     updateFeedbackInvitation();
@@ -3196,6 +3196,9 @@ function setSettingsOpen(open, targetTab = null) {
   els.btnSettings.setAttribute('aria-expanded', String(state.settingsOpen));
   els.btnSettings.setAttribute('aria-label', open ? 'Close settings' : 'Open settings');
   if (state.settingsOpen && state.config) {
+    // Mirror only the space occupied by the native scrollbar (zero on overlay scrollbars).
+    const gutter = els.settingsBody.offsetWidth - els.settingsBody.clientWidth;
+    els.settingsGrid.style.setProperty('--scrollbar-width', gutter + 'px');
     applyConfigToDom(state.config);
     setActiveSettingsTab(targetTab || state.activeSettingsTab || 'accounts');
   }

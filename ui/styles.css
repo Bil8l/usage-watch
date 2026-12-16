@@ -297,7 +297,8 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .seg-btn .glyph, .settings-tab .glyph { width: 14px; height: 14px }
 .settings-tab.is-active, .seg-btn.is-selected { color: var(--text) }
 .is-active.settings-tab .glyph { color: var(--accent) }
-.settings-body { padding: 11px 6px; flex: 1; scrollbar-gutter: stable both-edges }
+.settings-body { padding: 11px 10px; flex: 1; scrollbar-gutter: stable }
+.settings-grid { margin-inline-start: var(--scrollbar-width, 0px) }
 .settings-tab-pane, .accounts-matrix { display: grid; gap: 12px; min-width: 0 }
 .settings-sec-head, .va-group-label, .pref-list-row, .va-row, .setting-row, .claim-head, .sub-editor-row,
 .update-banner-row, .overflow-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px }
@@ -451,7 +452,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   .topbar-actions { gap: 0 }
   .settings-tabs { margin: 0 5px }
   .settings-tab { font-size: 11px; letter-spacing: -.02em }
-  .settings-body { padding-inline: 7px }
+  .settings-body { padding-inline: 6px }
 
   .pref-list-row, .va-row { padding: 7px }
   .seg-btn { padding-inline: 6px }
