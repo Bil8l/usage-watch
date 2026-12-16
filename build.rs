@@ -184,16 +184,24 @@ fn build_macos_native_ui(manifest_dir: &Path, out_dir: &Path) {
     let lib = out_dir.join("libuw_macos_ui.a");
 
     let mut clang = Command::new("clang");
-    if let Some(dir) = env::var_os("UW_SPARKLE_LAB_FRAMEWORKS") {
+    let lab = env::var_os("UW_SPARKLE_LAB_FRAMEWORKS");
+    let production = env::var_os("UW_SPARKLE_FRAMEWORKS");
+    assert!(lab.is_none() || production.is_none(), "Choose one Sparkle build mode");
+    if lab.is_some() {
+        clang.arg("-DUW_SPARKLE_LAB");
+        println!("cargo:rustc-cfg=uw_sparkle_lab");
+        println!("cargo:rerun-if-changed={}", src.with_file_name("sparkle_test_driver.h").display());
+    }
+    if let Some(dir) = lab.or(production) {
         let dir = PathBuf::from(dir).canonicalize().expect("Sparkle lab directory");
         assert!(dir.join("Sparkle.framework/Sparkle").is_file());
         let bridge = src.with_file_name("sparkle.m");
         println!("cargo:rerun-if-changed={}", bridge.display());
-        println!("cargo:rustc-cfg=uw_sparkle_lab");
+        println!("cargo:rustc-cfg=uw_sparkle");
         println!("cargo:rustc-link-search=framework={}", dir.display());
         println!("cargo:rustc-link-lib=framework=Sparkle");
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
-        clang.arg("-DUW_SPARKLE_LAB").arg("-F").arg(dir);
+        clang.arg("-DUW_SPARKLE").arg("-F").arg(dir);
     }
     let status = clang
         .args([
@@ -315,6 +323,8 @@ fn build_linux_native_ui(manifest_dir: &Path, out_dir: &Path) {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(uw_sparkle)");
+    println!("cargo:rerun-if-env-changed=UW_SPARKLE_FRAMEWORKS");
     println!("cargo:rustc-check-cfg=cfg(uw_sparkle_lab)");
     println!("cargo:rerun-if-env-changed=UW_SPARKLE_LAB_FRAMEWORKS");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

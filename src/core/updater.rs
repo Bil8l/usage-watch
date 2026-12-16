@@ -804,12 +804,12 @@ impl AppUpdater {
             .unwrap_or_else(|_| Json::object())
     }
 
-    #[cfg(uw_sparkle_lab)]
+    #[cfg(uw_sparkle)]
     pub(crate) fn sparkle_state(&self, status: &str, error: &str) {
         self.apply_patch(json_obj! {
             "status" => status,
             "error" => error,
-            "sparkleLab" => true,
+            "sparkleLab" => cfg!(uw_sparkle_lab),
         });
     }
 

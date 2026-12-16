@@ -3,7 +3,7 @@ set -euo pipefail
 cd "${1:?Pass the assembled release directory}"
 assets=(
   UsageWatch.exe
-  UsageWatch-macOS.dmg
+  UsageWatch-macOS.dmg UsageWatch-Sparkle.zip appcast.xml
   UsageWatch-linux-{amd64,arm64}.deb
   UsageWatch-linux-{x86_64,aarch64}{,.tar.gz,.pkg.tar.zst,.rpm,.AppImage}
 )

@@ -38,3 +38,28 @@ jobs:
         run: |
           tail -40 ~/.config/UsageWatchSparkleLab/runtime.log || true
           /usr/bin/log show --last 4m --style compact --predicate 'process == "UsageWatch" OR process == "Autoupdate" OR process == "Installer" OR subsystem == "org.sparkle-project.Sparkle"' | tail -60
+
+  package:
+    name: Rehearse Universal production package without publishing
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: bash scripts/prepare-sparkle.sh
+      - run: cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: bash scripts/package-macos.sh
+      - name: Validate package and exercise feed signing with ephemeral key
+        run: |
+          hdiutil verify dist/UsageWatch-macOS.dmg
+          mv dist/UsageWatch-macOS-app.zip dist/UsageWatch-Sparkle.zip
+          python -m pip install -q cryptography
+          python scripts/sparkle_feed.py dist "$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" --dry-run
+          test ! -e dist/appcast.xml

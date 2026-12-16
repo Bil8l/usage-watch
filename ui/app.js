@@ -3142,6 +3142,10 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.1', [
+    { kind:'feature', title:'Mac updates', detail:'Sparkle checks for new versions and can download and install updates on your Mac.' },
+    { kind:'improvement', title:'Update controls', detail:'Check for updates from About or the Mac menu bar.' }
+  ]],
   ['1.6.0', [
     { kind:'fix', title:'Mac update recovery', detail:'Download a replacement from About if the automatic update fails.' },
     { kind:'feature', title:'Returning accounts', detail:'New sign-ins appear automatically. Hidden or removed accounts ask before returning to the dashboard.' },

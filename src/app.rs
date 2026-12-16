@@ -752,12 +752,12 @@ fn handle_invoke(
             state.send_reply(win, id, true, resp, None);
         }
 
-        #[cfg(uw_sparkle_lab)]
+        #[cfg(uw_sparkle)]
         "updater:check" | "updater:apply" => {
             crate::platform::macos::sparkle::check();
             state.send_reply(win, id, true, state.updater.get_state(), None);
         }
-        #[cfg(not(uw_sparkle_lab))]
+        #[cfg(not(uw_sparkle))]
         "updater:check" => {
             let st = state.clone();
             let wh = win_handle.clone();
@@ -778,7 +778,7 @@ fn handle_invoke(
             }
             state.send_reply(win, id, true, Json::Bool(visible), None);
         }
-        #[cfg(not(uw_sparkle_lab))]
+        #[cfg(not(uw_sparkle))]
         "updater:apply" => trigger_install_update(state, win_handle, Some(id)),
 
         "updater:cancel" => {
@@ -1089,7 +1089,7 @@ fn handle_invoke(
                 cvar.notify_all();
             }
             if ui_auto_check_updates(&next) != ui_auto_check_updates(&prev) {
-                #[cfg(uw_sparkle_lab)]
+                #[cfg(uw_sparkle)]
                 crate::platform::macos::sparkle::set_automatic(ui_auto_check_updates(&next));
                 let (lock, cvar) = &state.update_wake;
                 let mut g = lock.lock().unwrap();
@@ -1412,7 +1412,7 @@ pub fn entry() {
                 w.borrow().set_always_on_top(ui_pinned(&cfg_now));
                 w.borrow().show_and_focus();
             });
-            #[cfg(uw_sparkle_lab)]
+            #[cfg(uw_sparkle)]
             crate::platform::macos::sparkle::start(
                 cb_state_wv.updater.clone(),
                 ui_auto_check_updates(&cb_state_wv.engine.get_config()),
@@ -1517,11 +1517,11 @@ pub fn entry() {
                 );
             });
         }
-        #[cfg(uw_sparkle_lab)]
+        #[cfg(uw_sparkle)]
         TrayCommand::CheckUpdates | TrayCommand::UpdateAction => {
             crate::platform::macos::sparkle::check();
         }
-        #[cfg(not(uw_sparkle_lab))]
+        #[cfg(not(uw_sparkle))]
         TrayCommand::UpdateAction => {
             cb_wh_tray.with_window(|w| w.borrow().show_and_focus());
             let u = cb_state_tray.updater.get_state();
@@ -1531,7 +1531,7 @@ pub fn entry() {
                 let _ = open_external_url(url);
             }
         }
-        #[cfg(not(uw_sparkle_lab))]
+        #[cfg(not(uw_sparkle))]
         TrayCommand::CheckUpdates => {
             let st = cb_state_tray.clone();
             std::thread::spawn(move || {
@@ -1729,8 +1729,8 @@ pub fn entry() {
         });
     }
 
-    // Sparkle owns scheduling in the isolated Mac build.
-    #[cfg(not(uw_sparkle_lab))]
+    // Sparkle owns scheduling in bundled Mac builds.
+    #[cfg(not(uw_sparkle))]
     {
         let st = state.clone();
         std::thread::spawn(move || {

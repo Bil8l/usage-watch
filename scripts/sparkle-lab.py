@@ -17,7 +17,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
-from xml.etree import ElementTree as ET
+from sparkle_feed import sign_feed, verify_feed
 import zipfile
 
 from cryptography.exceptions import InvalidSignature
@@ -29,8 +29,6 @@ DIGEST = "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e"
 BUNDLE = "com.usagewatch.sparkle-lab"
 NAME = "Usage Watch Lab"
 VERSIONS = ("1.6.1", "1.6.2")
-NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
-MARKER = b"<!-- sparkle-signatures:\n"
 ARCHIVE = "UsageWatchLab.zip"
 CI_DRIVER = False
 
@@ -53,39 +51,12 @@ def info(version, base, public):
 
 
 def feed(base, payload, key):
-    data = f"""<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="{NS}">
-<channel>
-<title>{NAME}</title>
-<sparkle:bundleIdentifier>{BUNDLE}</sparkle:bundleIdentifier>
-<item>
-<title>Local update {VERSIONS[1]}</title>
-<sparkle:version>{VERSIONS[1]}</sparkle:version>
-<sparkle:shortVersionString>{VERSIONS[1]}</sparkle:shortVersionString>
-<sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
-<description>Test automatic installation and relaunch on this Mac.</description>
-<enclosure url="{base}{ARCHIVE}" length="{len(payload)}" type="application/octet-stream" sparkle:edSignature="{b64(key.sign(payload))}"/>
-</item>
-</channel>
-</rss>
-""".encode()
-    return data + MARKER + f"edSignature: {b64(key.sign(data))}\nlength: {len(data)}\n-->\n".encode()
+    return sign_feed(payload, key, name=NAME, bundle=BUNDLE, version=VERSIONS[1],
+                     url=base + ARCHIVE, description="Local update and relaunch test")
 
 
 def verify(xml, payload, public, base):
-    data, sep, trailer = xml.rpartition(MARKER)
-    sig = re.fullmatch(rb"edSignature: (\S+)\nlength: (\d+)\n-->\n", trailer)
-    if not sep or not sig or int(sig[2]) != len(data):
-        raise ValueError("Invalid feed trailer")
-    public.verify(base64.b64decode(sig[1], validate=True), data)
-    channel = ET.fromstring(data).find("channel")
-    item = channel.find("item")
-    enclosure = item.find("enclosure")
-    if (channel.findtext(f"{{{NS}}}bundleIdentifier") != BUNDLE
-            or item.findtext(f"{{{NS}}}version") != VERSIONS[1]
-            or enclosure.get("url") != base + ARCHIVE or int(enclosure.get("length")) != len(payload)):
-        raise ValueError("Unexpected lab update")
-    public.verify(base64.b64decode(enclosure.get(f"{{{NS}}}edSignature"), validate=True), payload)
+    verify_feed(xml, payload, public, bundle=BUNDLE, version=VERSIONS[1], url=base + ARCHIVE)
     with zipfile.ZipFile(BytesIO(payload)) as z:
         metadata = plistlib.loads(z.read(f"{NAME}.app/Contents/Info.plist"))
         if metadata != info(VERSIONS[1], base, public):
@@ -130,6 +101,7 @@ def build(work, base, public):
     shutil.copyfile(ROOT / "build.rs", source / "build.rs")
     env = dict(os.environ, UW_SPARKLE_LAB_FRAMEWORKS=str(sdk), UW_POSTHOG_TOKEN="",
                UW_SUPPORT_URL="", CARGO_TARGET_DIR=str(source / "target"))
+    env.pop("UW_SPARKLE_FRAMEWORKS", None)
     apps = []
     # Files copied from Windows may contain CRLF. Python normalizes them on read.
     for version in VERSIONS:

@@ -1,4 +1,4 @@
-//! Main-thread entry points for the isolated Sparkle test app.
+//! Main-thread entry points for the Sparkle updater.
 use crate::core::updater::AppUpdater;
 use std::sync::{Arc, OnceLock};
 
@@ -31,9 +31,9 @@ pub extern "C" fn uw_sparkle_status(code: i32) {
         0 => ("idle", ""),
         1 => ("checking", ""),
         2 => ("up-to-date", ""),
-        3 => ("error", "Sparkle could not start. Check the local bundle."),
+        3 => ("error", "Updater unavailable. Download the installer."),
         5 => ("error", "Sparkle rejected the update signature or bundle."),
-        _ => ("error", "Update failed. Check the local feed and signature."),
+        _ => ("error", "Update failed. Try again or download the installer."),
     };
     updater.sparkle_state(state, message);
 }

@@ -1,7 +1,9 @@
-// Compiled only in the local lab. Keep AppKit and Sparkle on the main thread.
+// Keep AppKit and Sparkle on the main thread.
 #import <Sparkle/Sparkle.h>
 #include <stdbool.h>
+#ifdef UW_SPARKLE_LAB
 #import "sparkle_test_driver.h"
+#endif
 
 extern void uw_sparkle_status(int32_t code);
 
@@ -26,7 +28,9 @@ static BOOL hasValidationFailure(NSError *error, NSUInteger depth) {
 
 @implementation UWSparkleDelegate
 - (void)updater:(SPUUpdater *)updater didFinishUpdateCycleForUpdateCheck:(SPUUpdateCheck)check error:(NSError *)error {
+#ifdef UW_SPARKLE_LAB
     if (error) NSLog(@"Lab Sparkle result: %@", error);
+#endif
     if (!error) {
         uw_sparkle_status(0);
     } else if ([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUNoUpdateError) {
@@ -42,31 +46,42 @@ static BOOL hasValidationFailure(NSError *error, NSUInteger depth) {
 }
 @end
 
-static SPUStandardUpdaterController *labController;
-static UWSparkleDelegate *labDelegate;
-static SPUUpdater *labUpdater;
+static SPUStandardUpdaterController *standardController;
+static UWSparkleDelegate *sparkleDelegate;
+static SPUUpdater *sparkleUpdater;
+#ifdef UW_SPARKLE_LAB
 static UWTestDriver *testDriver;
+#endif
 
 void uw_sparkle_start(bool automatic) {
     NSCAssert(NSThread.isMainThread, @"Sparkle requires the main thread");
     NSBundle *bundle = NSBundle.mainBundle;
     NSURL *url = [NSURL URLWithString:[bundle objectForInfoDictionaryKey:@"SUFeedURL"] ?: @""];
+#ifdef UW_SPARKLE_LAB
     if (![bundle.bundleIdentifier isEqualToString:@"com.usagewatch.sparkle-lab"] ||
         ![url.host isEqualToString:@"127.0.0.1"] || ![url.scheme isEqualToString:@"http"]) {
+#else
+    if (![bundle.bundleIdentifier isEqualToString:@"com.usagewatch.app"] ||
+        ![url.absoluteString isEqualToString:@"https://github.com/Bil8l/usage-watch/releases/latest/download/appcast.xml"] ||
+        [bundle.bundlePath hasPrefix:@"/Volumes/"] || [bundle.bundlePath containsString:@"/AppTranslocation/"]) {
+#endif
         uw_sparkle_status(3);
         return;
     }
-    labDelegate = [UWSparkleDelegate new];
+    sparkleDelegate = [UWSparkleDelegate new];
+#ifdef UW_SPARKLE_LAB
     if ([[bundle objectForInfoDictionaryKey:@"UWTestDriver"] boolValue]) {
         testDriver = [UWTestDriver new];
-        labUpdater = [[SPUUpdater alloc] initWithHostBundle:bundle applicationBundle:bundle
-            userDriver:testDriver delegate:labDelegate];
-    } else {
-        labController = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:NO
-            updaterDelegate:labDelegate userDriverDelegate:nil];
-        labUpdater = labController.updater;
+        sparkleUpdater = [[SPUUpdater alloc] initWithHostBundle:bundle applicationBundle:bundle
+            userDriver:testDriver delegate:sparkleDelegate];
+    } else
+#endif
+    {
+        standardController = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:NO
+            updaterDelegate:sparkleDelegate userDriverDelegate:nil];
+        sparkleUpdater = standardController.updater;
     }
-    SPUUpdater *updater = labUpdater;
+    SPUUpdater *updater = sparkleUpdater;
     [updater clearFeedURLFromUserDefaults];
     if (updater.automaticallyChecksForUpdates != automatic) {
         updater.automaticallyChecksForUpdates = automatic;
@@ -74,25 +89,27 @@ void uw_sparkle_start(bool automatic) {
     NSError *error = nil;
     if (![updater startUpdater:&error]) {
         NSLog(@"Usage Watch Sparkle startup failed: %@", error.localizedDescription);
-        labUpdater = nil;
-        labController = nil;
+        sparkleUpdater = nil;
+        standardController = nil;
         uw_sparkle_status(3);
         return;
     }
     uw_sparkle_status(0);
-    if (testDriver) [updater checkForUpdates];
-    else if (automatic) [updater checkForUpdatesInBackground];
+#ifdef UW_SPARKLE_LAB
+    if (testDriver) { [updater checkForUpdates]; return; }
+#endif
+    if (automatic) [updater checkForUpdatesInBackground];
 }
 
 void uw_sparkle_check(void) {
-    if (!labUpdater) {
+    if (!sparkleUpdater) {
         uw_sparkle_status(3);
-    } else if (labUpdater.canCheckForUpdates) {
+    } else if (sparkleUpdater.canCheckForUpdates) {
         uw_sparkle_status(1);
-        [labUpdater checkForUpdates];
+        [sparkleUpdater checkForUpdates];
     }
 }
 
 void uw_sparkle_set_automatic(bool enabled) {
-    labUpdater.automaticallyChecksForUpdates = enabled;
+    sparkleUpdater.automaticallyChecksForUpdates = enabled;
 }

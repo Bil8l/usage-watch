@@ -77,6 +77,8 @@ jobs:
           if-no-files-found: error
       - name: Verify updater shutdown and native relaunch
         run: python3 scripts/test-restart.py
+      - name: Prepare pinned Sparkle framework
+        run: bash scripts/prepare-sparkle.sh
       - name: Build Apple Silicon (arm64)
         run: cargo build --locked --release --target aarch64-apple-darwin
       - name: Build Intel (x86_64)

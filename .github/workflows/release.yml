@@ -17,6 +17,7 @@ on:
 
 jobs:
   build:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     uses: ./.github/workflows/ci.yml
     with:
       sign_macos: ${{ inputs.sign_macos || false }}
@@ -29,9 +30,40 @@ jobs:
     permissions:
       contents: read
 
+  sign-feed:
+    needs: build
+    environment: sparkle-signing
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: UsageWatch-macos-universal
+          path: mac
+      - name: Prepare signing inputs
+        run: |
+          test "v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" = "$GITHUB_REF_NAME"
+          mv mac/UsageWatch-macOS-app.zip mac/UsageWatch-Sparkle.zip
+          python3 -m venv "$RUNNER_TEMP/signing"
+          "$RUNNER_TEMP/signing/bin/pip" install -q cryptography==46.0.5
+      - name: Sign and verify the Sparkle archive and appcast
+        env:
+          SPARKLE_ED25519_SEED: ${{ secrets.SPARKLE_ED25519_SEED }}
+        run: '"$RUNNER_TEMP/signing/bin/python" scripts/sparkle_feed.py mac "${GITHUB_REF_NAME#v}"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsageWatch-signed-feed
+          path: mac/appcast.xml
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, sign-feed]
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -62,6 +94,7 @@ jobs:
           fi
           # Older clients select any macOS ZIP automatically. Only offer a
           # replacement bundle after the notarization checks have passed.
+          cp release-assets/UsageWatch-macOS-app.zip release-assets/UsageWatch-Sparkle.zip
           if [[ "${{ inputs.sign_macos || false }}" != true ]]; then
             mv release-assets/UsageWatch-macOS-app.zip "$RUNNER_TEMP/"
           fi

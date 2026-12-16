@@ -31,6 +31,15 @@ else
 fi
 chmod 755 "$APP_DIR/Contents/MacOS/UsageWatch"
 
+# The standalone icon renderer also loads the embedded framework.
+: "${UW_SPARKLE_FRAMEWORKS:?Run scripts/prepare-sparkle.sh before building the Mac binaries}"
+mkdir -p "$APP_DIR/Contents/Frameworks"
+ditto "$UW_SPARKLE_FRAMEWORKS/Sparkle.framework" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
+cp "$UW_SPARKLE_FRAMEWORKS/LICENSE" "$APP_DIR/Contents/Resources/Sparkle-LICENSE.txt"
+PUBLIC_KEY="$(tr -d '[:space:]' < assets/sparkle-public-key.txt)"
+[[ "$PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+otool -L "$APP_DIR/Contents/MacOS/UsageWatch" | grep -F '@rpath/Sparkle.framework/' >/dev/null
+
 # Generate multi-resolution AppIcon.icns directly using our built-in Glass Burn renderer
 ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
@@ -75,6 +84,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
+  <key>SUFeedURL</key>
+  <string>https://github.com/Bil8l/usage-watch/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string>${PUBLIC_KEY}</string>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SURequireFeedBundleIdentifier</key><true/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUAutomaticallyUpdate</key><true/>
+  <key>SUScheduledCheckInterval</key><integer>21600</integer>
+  <key>SUSendProfileInfo</key><false/>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -109,6 +129,7 @@ if [[ "${SIGN_MACOS:-false}" == true ]]; then
     xcrun stapler staple "$2"
     xcrun stapler validate "$2"
   }
+  sign "$APP_DIR/Contents/Frameworks/Sparkle.framework"
   sign "$APP_DIR"
   ditto -c -k --keepParent "$APP_DIR" "$work/app.zip"
   notarize "$work/app.zip" "$APP_DIR"

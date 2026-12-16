@@ -2,7 +2,7 @@
 // Compiled by build.rs via clang against Cocoa, WebKit, and CoreServices frameworks.
 
 #import <Cocoa/Cocoa.h>
-#ifdef UW_SPARKLE_LAB
+#ifdef UW_SPARKLE
 #import "sparkle.m"
 #endif
 #import <WebKit/WebKit.h>
@@ -807,7 +807,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     }
 }
 
-#ifdef UW_SPARKLE_LAB
+#ifdef UW_SPARKLE
 - (void)applicationWillTerminate:(NSNotification *)notification {
     if (!self.isQuitting && self.callbacks.on_before_quit) {
         self.isQuitting = YES;
