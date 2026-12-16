@@ -246,6 +246,10 @@
                     </svg>
                   </div>
                 </div>
+                <div class="pref-list-row" id="restore-advice-row" hidden>
+                  <span class="pref-list-label">Account suggestions</span>
+                  <button class="btn-discover" type="button" id="restore-advice">Restore</button>
+                </div>
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="check-updates">Automatically check for updates</label>
                   <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
@@ -265,6 +269,7 @@
                   <div class="pref-update-left">
                     <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#download"/></svg>Updates</span>
                     <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
+                    <button type="button" id="release-notes" hidden>What’s new ↗</button>
                   </div>
                   <div class="updater-inline-btns" id="updater-settings-row">
                     <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
@@ -333,10 +338,10 @@
       <button id="btn-security">Private security report ↗</button>
     </section>
     <form id="feedback" hidden>
-      <label for="report">What happened, and what did you expect?</label>
+      <label for="report">What worked well, or what could we improve?</label>
       <textarea id="report" required minlength="5" maxlength="2000" rows="5"></textarea>
       <p>Only your message is submitted. Leave out passwords, tokens and account details. Reports are private and expire after 90 days.</p>
-      <button class="btn-small" type="submit">Send report</button>
+      <button class="btn-small" type="submit">Send feedback</button>
       <p role="status" id="receipt"></p>
     </form>
     <section id="donate" hidden><div class="checkout-viewport"><iframe title="Ko-fi checkout" referrerpolicy="no-referrer" allow="payment" sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe></div>

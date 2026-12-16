@@ -22,7 +22,6 @@ let state = {
   snapshot: null,
   activity: {},
   updater: null,
-  dismissedUpdateVersion: null,
   acpDiscovery: null,
   settingsOpen: false,
   activeSettingsTab: 'accounts',
@@ -399,6 +398,9 @@ function setActiveSettingsTab(tabId) {
   const direction = valid.indexOf(next) - valid.indexOf(state.activeSettingsTab);
   els.settingsGrid.style.setProperty('--offset', (Math.sign(direction) * 9) + 'px');
   state.activeSettingsTab = next;
+  if (next === 'about' && state.settingsOpen && !els.settingsView.hidden) {
+    updateFeedbackInvitation();
+  }
   if (direction && state.openTintPicker) {
     state.openTintPicker = null;
     applyConfigToDom(state.config);
@@ -969,6 +971,7 @@ function applyConfigToDom(cfg) {
   els.checkAgModels.checked = ui.showAntigravityClaudeGpt !== false;
   els.selectAlert.value = String(ui.alertThreshold || 0);
   els.checkUpdates.checked = ui.autoCheckUpdates !== false;
+  document.getElementById('restore-advice-row').hidden = !ui.dismissedAdvice?.length;
   if (els.selectPoll) els.selectPoll.value = String(ui.pollSeconds || 45);
   if (els.checkLogin) {
     const login = Boolean(ui.launchAtLogin);
@@ -1119,7 +1122,22 @@ function countVisibleReading(now) {
 }
 
 let nextReset = Infinity;
-const dismissedAdvice = new Map();
+// Count focused time locally. Only change the existing feedback link on entry.
+let focusedSeconds = 0;
+function updateFeedbackInvitation() {
+  const label = document.querySelector('#btn-issues span');
+  if (focusedSeconds >= 1200 && !state.config.ui.feedbackInvited) {
+    label.textContent = 'Tell us what you think';
+    rememberNotice({ feedbackInvited: true });
+  } else {
+    label.textContent = 'Report an issue';
+  }
+}
+
+function rememberNotice(patch) {
+  Object.assign(state.config.ui, patch);
+  window.usageWatch.updateConfig({ ui: patch });
+}
 
 // Derive a display copy. Keep the provider reading intact for the next sync.
 function projectQuota(provider, now) {
@@ -1561,8 +1579,6 @@ function computeSwitchAdvice(accounts) {
   const needsSwitch = activeMetric.lowest <= 25 || (activeMetric.hasFast && activeMetric.lowest <= 45);
   if (needsSwitch && (bestPct - activeMetric.lowest) >= 20) {
     return {
-      key: JSON.stringify([active.accountKey || active.id, bestAlt.accountKey || bestAlt.id,
-        active.sections?.flatMap(s => s.buckets?.map(b => b.resetAt))]),
       urgent: activeMetric.lowest <= 20,
       text: `Switch to ${bestAlt.accountLabel || 'other account'} (${Math.round(bestPct)}% left)`
     };
@@ -2313,7 +2329,8 @@ function renderProviders() {
     const provTint = getProviderTint(grp.providerType);
     const hasTint = Boolean(provTint);
     const old = previous.get(grp.providerType);
-    const key = JSON.stringify([grp.accounts.map(accountView), acctLayoutMode, provTint, displayMode,
+    const adviceHidden = state.config?.ui?.dismissedAdvice?.includes(grp.providerType) || false;
+    const key = JSON.stringify([grp.accounts.map(accountView), acctLayoutMode, provTint, displayMode, adviceHidden,
       perfectRateEnabled, subscriptionDueEnabled, groups.length > 1, providerMarks[grp.providerType] ? null : grp.iconSvg]);
     if (old && (cardKeys.get(old) === key || old.querySelector('.hud-inline-nick:focus'))) {
       nextCards.push(old);
@@ -2515,9 +2532,8 @@ function renderProviders() {
     head.appendChild(headRight);
     card.appendChild(head);
 
-    const advice = computeSwitchAdvice(grp.accounts);
-    if (!advice) dismissedAdvice.delete(grp.providerType);
-    if (advice && dismissedAdvice.get(grp.providerType) !== advice.key) {
+    const advice = !adviceHidden && computeSwitchAdvice(grp.accounts);
+    if (advice) {
       const banner = document.createElement('div');
       banner.className = `switch-advice-banner${advice.urgent ? '' : ' is-ok'}`;
       const txt = document.createElement('span');
@@ -2525,10 +2541,11 @@ function renderProviders() {
       txt.textContent = `↗ ${advice.text}`;
       const dismiss = document.createElement('button');
       dismiss.type = 'button';
-      dismiss.setAttribute('aria-label', 'Dismiss account suggestion');
+      dismiss.setAttribute('aria-label', 'Hide account suggestions for this provider');
+      dismiss.dataset.tip = 'Hide suggestions for this provider. Restore in Preferences.';
       dismiss.textContent = '×';
       dismiss.onclick = () => {
-        dismissedAdvice.set(grp.providerType, advice.key);
+        rememberNotice({ dismissedAdvice: [...(state.config.ui.dismissedAdvice || []), grp.providerType] });
         banner.remove();
         scheduleAutoFit();
       };
@@ -2657,18 +2674,20 @@ function renderUpdaterUi() {
 
   // Inline HUD update banner (shown on main view when actionable/in-progress)
   if (!els.updateBanner) return;
-  const dismissed = Boolean(u.latestVersion && state.dismissedUpdateVersion === u.latestVersion && u.status === 'available');
+  document.getElementById('release-notes').hidden = !u.releaseUrl || !['available','updated','up-to-date'].includes(u.status);
+  const dismissed = u.latestVersion && state.config?.ui?.dismissedUpdate === u.latestVersion
+    && ['available', 'error'].includes(u.status);
   const showBanner = !state.settingsOpen && !dismissed && (
-    u.status === 'updated' ||
     u.status === 'available' ||
     u.status === 'downloading' ||
     u.status === 'verifying' ||
     u.status === 'applying' ||
-    (u.status === 'error' && Boolean(u.latestVersion) && state.dismissedUpdateVersion !== '__error__')
+    (u.status === 'error' && Boolean(u.latestVersion))
   );
 
   const wasHidden = els.updateBanner.hidden;
   els.updateBanner.hidden = !showBanner;
+  els.updateBanner.classList.toggle('is-release', u.status === 'available');
   els.updateBanner.classList.toggle('is-error', u.status === 'error');
 
   if (showBanner) {
@@ -2679,17 +2698,10 @@ function renderUpdaterUi() {
     els.btnUpdateAction.disabled = false;
     els.btnUpdateDismiss.hidden = false;
 
-    if (u.status === 'updated') {
-      els.updateBannerText.textContent = `Updated to v${u.currentVersion}`;
-      els.btnUpdateAction.hidden = true;
-      els.btnUpdateDismiss.hidden = true;
-    } else if (u.status === 'available') {
+    if (u.status === 'available') {
       els.updateBannerText.textContent = `v${u.latestVersion} available`;
-      els.updateBannerText.dataset.tip = 'Update to v' + u.latestVersion;
-      els.btnUpdateAction.textContent = u.canAutoUpdate ? 'Update & restart' : u.assetKind === 'dmg' ? 'Get DMG' : 'GitHub';
-      els.btnUpdateAction.dataset.tip = u.canAutoUpdate
-        ? 'Update and restart'
-        : u.assetKind === 'dmg' ? 'Download the Mac installer' : 'Open GitHub release page';
+      els.btnUpdateAction.textContent = 'View';
+      els.btnUpdateAction.dataset.tip = 'View update in About';
     } else if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updateBannerText.textContent = `Downloading · ${pct}%`;
@@ -3295,7 +3307,6 @@ function wireEvents() {
 
   if (els.btnCheckUpdates) {
     els.btnCheckUpdates.addEventListener('click', async () => {
-      state.dismissedUpdateVersion = null;
       state.updater = await window.usageWatch.checkForUpdates();
       renderUpdaterUi();
     });
@@ -3303,6 +3314,11 @@ function wireEvents() {
 
   if (els.btnUpdateAction) {
     els.btnUpdateAction.addEventListener('click', () => {
+      if (state.updater?.status === 'available') {
+        rememberNotice({ dismissedUpdate: state.updater.latestVersion });
+        state.tabScroll.about = 0;
+        return setSettingsOpen(true, 'about');
+      }
       handlePrimaryUpdateAction();
     });
   }
@@ -3316,10 +3332,15 @@ function wireEvents() {
   if (els.btnUpdateDismiss) {
     els.btnUpdateDismiss.addEventListener('click', () => {
       const u = state.updater;
-      state.dismissedUpdateVersion = u?.status === 'error' ? '__error__' : (u?.latestVersion || '__dismissed__');
+      if (u?.latestVersion) rememberNotice({ dismissedUpdate: u.latestVersion });
       renderUpdaterUi();
     });
   }
+
+  document.getElementById('restore-advice').onclick = () => rememberNotice({ dismissedAdvice: [] });
+  document.getElementById('release-notes').onclick = () => {
+    if (state.updater?.releaseUrl) window.usageWatch.openExternal(state.updater.releaseUrl);
+  };
 
   els.btnScrollMore.addEventListener('click', () => {
     const scroller = state.settingsOpen ? els.settingsBody : els.mainView;
@@ -3471,11 +3492,7 @@ function wireEvents() {
   });
 
   window.usageWatch.onUpdaterState((updaterState) => {
-    const prevVer = state.updater?.latestVersion;
     state.updater = updaterState;
-    if (updaterState?.latestVersion && updaterState.latestVersion !== prevVer) {
-      state.dismissedUpdateVersion = null;
-    }
     renderUpdaterUi();
   });
 
@@ -3615,7 +3632,10 @@ async function init() {
   scheduleAutoFit();
   // WKWebView can defer animation frames while the native window first appears.
   document.fonts.ready.then(() => { if (!fitInitialAccounts()) requestFitHeight(true); });
-  setInterval(tickCountdowns, 1000);
+  setInterval(() => {
+    if (!document.hidden && document.hasFocus() && focusedSeconds < 1200) focusedSeconds++;
+    tickCountdowns();
+  }, 1000);
 }
 
 init();

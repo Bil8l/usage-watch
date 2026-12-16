@@ -407,6 +407,12 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .update-banner-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .update-banner-actions { flex: none }
 .btn-update-dismiss { width: 20px; font-size: 16px }
+#update-banner.is-release { padding: 0 8px 0 12px; background: transparent; color: var(--secondary); margin-bottom: 2px }
+#update-banner.is-release .update-banner-text::before { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 7px 2px 0; border-radius: 50%; background: var(--accent) }
+#update-banner.is-release .btn-update-cta, #release-notes { background: transparent; border: 0; color: var(--accent); font-size: 11px; font-weight: 550; padding: 3px 0 }
+#update-banner.is-release .btn-update-cta { padding-inline: 6px }
+#update-banner.is-release .btn-update-dismiss { height: 24px; width: 24px; color: var(--muted) }
+#release-notes:hover { text-decoration: underline }
 .update-progress { height: 3px; margin-top: 4px; border-radius: 8px; background: var(--track); overflow: hidden }
 .update-progress-fill { height: 100%; background: var(--accent); transition: width 150ms }
 .overflow-bar { flex: none; padding: 5px 10px; background: var(--surface); border-top: 1px solid var(--line) }

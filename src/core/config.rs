@@ -282,6 +282,14 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
         "perfectRate" => perfect_rate,
         "subscriptionDue" => subscription_due,
         "autoCheckUpdates" => auto_check_updates,
+        "dismissedAdvice" => Json::Arr(src_ui.get("dismissedAdvice")
+            .and_then(Json::as_array).into_iter().flatten()
+            .filter_map(Json::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .take(128).map(|id| Json::Str(id.to_owned())).collect()),
+        "dismissedUpdate" => src_ui.get_str("dismissedUpdate")
+            .filter(|v| v.len() <= 64).unwrap_or(""),
+        "feedbackInvited" => src_ui.get_bool("feedbackInvited").unwrap_or(false),
         "alertThreshold" => alert_threshold,
         "opacity" => opacity,
         "pollSeconds" => poll_seconds,
@@ -650,6 +658,24 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn notice_preferences_survive_reload_and_unrelated_changes() {
+        let dir = temp_dir("notice_prefs");
+        let path = dir.join("config.json");
+        update_config(&json_obj! { "ui" => json_obj! {
+            "dismissedAdvice" => vec![Json::from("claude")],
+            "dismissedUpdate" => "1.5.8",
+            "feedbackInvited" => true,
+        }}, Some(&path));
+        update_config(&json_obj! { "ui" => json_obj! { "pinned" => true }}, Some(&path));
+        let config = renderer_config(&load_config(Some(&path)));
+        let ui = config.get("ui").unwrap();
+        assert_eq!(ui.get_str("dismissedUpdate"), Some("1.5.8"));
+        assert_eq!(ui.get_bool("feedbackInvited"), Some(true));
+        assert_eq!(ui.get("dismissedAdvice").unwrap().as_array().unwrap()[0].as_str(), Some("claude"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
