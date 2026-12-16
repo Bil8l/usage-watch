@@ -2,15 +2,18 @@
 (async () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitForHeight(expected) {
-    if (state.settingsOpen) expected = Math.min(expected, screen.availHeight - 28);
+    // Expanding past the compact breakpoint reveals the header and changes padding.
+    const target = () => state.settingsOpen
+      ? Math.min(Math.max(480, measureDesiredWindowHeight()), screen.availHeight - 28)
+      : expected;
     for (let i = 0; i < 60; ++i) {
-      if (Math.abs(innerHeight - expected) <= 2) {
+      if (Math.abs(innerHeight - target()) <= 2) {
         await sleep(150);
-        if (Math.abs(innerHeight - expected) <= 2) return;
+        if (Math.abs(innerHeight - target()) <= 2) return;
       }
       await sleep(75);
     }
-    throw new Error('window height ' + innerHeight + ', expected ' + expected);
+    throw new Error('window height ' + innerHeight + ', expected ' + target());
   }
   async function capture(name) {
     if (window.usageWatch.platform !== 'darwin') return;
@@ -61,7 +64,7 @@
       check(icon.getBBox().width > 0, 'missing ' + icon.getAttribute('href'));
     }
     els.btnSettings.click();
-    await waitForHeight(Math.max(480, measureDesiredWindowHeight()));
+    await waitForHeight();
     check(!els.btnSettingsClose.hasAttribute('data-tip'), 'close button obscures tabs');
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
@@ -117,7 +120,7 @@
     await capture('widget');
     const mac = window.usageWatch.platform === 'darwin';
     document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', metaKey: mac, ctrlKey: !mac }));
-    await waitForHeight(Math.max(480, measureDesiredWindowHeight()));
+    await waitForHeight();
     check(innerHeight >= 375, 'reopen settings');
     document.getElementById('btn-settings-close').click();
     await waitForHeight(compact);
