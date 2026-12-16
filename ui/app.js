@@ -167,7 +167,7 @@ function formatCountdown(resetIso, now = Date.now()) {
   if (!Number.isFinite(target)) return '';
   const diffMs = target - now;
   if (diffMs <= 0) return 'Now';
-  const totalSec = Math.floor(diffMs / 1000);
+  const totalSec = Math.ceil(diffMs / 1000);
   if (totalSec < 60) return `${totalSec}s`;
   const totalMin = Math.floor(totalSec / 60);
   const days = Math.floor(totalMin / (24 * 60));
@@ -433,6 +433,40 @@ function accountName(account) {
   return account.alias || account.label || account.email?.split('@')[0] || String(account.accountKey).split('@')[0];
 }
 
+function changeList(key, id, add, patch = {}) {
+  const ids = new Set(state.config.ui[key] || []);
+  if (add) ids.add(id);
+  else ids.delete(id);
+  state.config.ui[key] = [...ids];
+  state.openTintPicker = null;
+  return saveConfigAuto({ ...patch, ui: { [key]: [...ids] } });
+}
+
+function restoreList(id, items, restore) {
+  const details = document.getElementById(id);
+  details.hidden = !items.length;
+  const list = details.querySelector('div');
+  list.replaceChildren();
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-discover';
+    btn.textContent = 'Restore ' + (item.shortLabel || item.name || item.label);
+    btn.onclick = () => restore(item);
+    list.append(btn);
+  }
+}
+
+function visibilityButton(provider, key, label, className) {
+  const id = provider + ':' + key;
+  const hidden = state.config.ui.hiddenAccounts?.includes(id);
+  const button = actionButton((hidden ? 'Show ' : 'Hide ') + label + ' on dashboard',
+    hidden ? 'refresh-cw' : 'eye-off', className, () => changeList('hiddenAccounts', id, !hidden));
+  button.classList.toggle('is-hidden-account', Boolean(hidden));
+  button.dataset.hint = hidden ? 'Restore to dashboard' : 'Restore in Accounts';
+  return button;
+}
+
 function actionButton(label, icon, className, action) {
   const button = document.createElement('button');
   button.type = 'button';
@@ -499,10 +533,12 @@ function openManagement(mode, provider, account = null) {
     choices.push({ scan: true, label: 'Find another local account' });
   } else {
     for (const p of AUTO_PROVIDERS) {
-      if (p.id !== id && state.config.providers[p.id]?.enabled === false) choices.push({ id: p.id, label: p.label });
+      if (p.id !== id && !state.config.ui.removedProviders?.includes(p.id) &&
+          state.config.providers[p.id]?.enabled === false) choices.push({ id: p.id, label: p.label });
     }
     for (const agent of state.acpDiscovery?.detected || []) {
-      if (!agent.builtinProviderId && !state.config.acp.enabledAgents[agent.id] && 'acp:' + agent.id !== id) {
+      if (!agent.builtinProviderId && !state.config.ui.removedAgents?.includes(agent.id) &&
+          !state.config.acp.enabledAgents[agent.id] && 'acp:' + agent.id !== id) {
         choices.push({ id: 'acp:' + agent.id, label: agent.name });
       }
     }
@@ -736,6 +772,7 @@ function renderAccountsMatrix(cfg) {
         });
         dateBtn.classList.add('va-date');
         actions.appendChild(dateBtn);
+        actions.appendChild(visibilityButton(p.id, acct.accountKey, accountName(acct), 'va-replace'));
 
         addAccountActions(actions, p, acct);
         row.appendChild(actions);
@@ -827,13 +864,20 @@ function renderAcpSection() {
     return;
   }
 
-  const detected = Array.isArray(disc.detected) ? disc.detected : [];
+  const all = Array.isArray(disc.detected) ? disc.detected : [];
+  const removed = new Set(state.config?.ui?.removedAgents || []);
+  const detected = all.filter(agent => !removed.has(agent.id));
+  restoreList('removed-agents', all.filter(agent => removed.has(agent.id)),
+    agent => changeList('removedAgents', agent.id, false));
   const regCount = disc.registryCount || 0;
   els.acpSummary.textContent = `${regCount} agents in ACP Registry · ${detected.length} detected locally`;
 
   if (detected.length === 0) return;
 
   for (const agent of detected) {
+    const remove = actionButton('Remove ' + agent.name + ' from Agents', 'x', 'va-remove',
+      () => changeList('removedAgents', agent.id, true,
+        agent.builtinProviderId ? {} : providerPatch('acp:' + agent.id, false)));
     const wrap = document.createElement('div');
     wrap.className = 'prov-setting-item';
     const row = document.createElement('div');
@@ -852,7 +896,10 @@ function renderAcpSection() {
       badge.className = 'acp-badge';
       badge.textContent = 'Live quota';
       row.appendChild(left);
-      row.appendChild(badge);
+      const controls = document.createElement('div');
+      controls.className = 'acp-row-right';
+      controls.append(badge, remove);
+      row.appendChild(controls);
       wrap.appendChild(row);
       els.acpList.appendChild(wrap);
       continue;
@@ -920,7 +967,7 @@ function renderAcpSection() {
       rightBox.appendChild(actionButton('Replace ' + agent.name, 'repeat-2', 'va-replace',
         () => openManagement('replace', { id: pickerKey, label: agent.name })));
     }
-    rightBox.appendChild(check);
+    rightBox.append(check, remove);
 
     row.appendChild(left);
     row.appendChild(rightBox);
@@ -980,7 +1027,7 @@ function applyConfigToDom(cfg) {
   }
 
   if (!state.settingsOpen) return;
-  const settingsKey = JSON.stringify([state.snapshot?.removedAccounts, cfg.providers, cfg.accountSubscriptions, cfg.acp, state.openTintPicker,
+  const settingsKey = JSON.stringify([ui.hiddenAccounts, ui.removedProviders, ui.removedAgents, state.snapshot?.removedAccounts, cfg.providers, cfg.accountSubscriptions, cfg.acp, state.openTintPicker,
     state.snapshot?.accounts?.map(a => [a.providerType, a.accountKey, a.alias, a.email, a.sourceLabel, a.needsReconnect]),
     state.snapshot?.providers?.map(p => [p.id, p.accountKey, p.accountLabel, p.plan, p.subscription?.endsAt, p.subscription?.status, p.subscription?.willRenew])]);
   if (settingsKey === lastSettingsKey) return;
@@ -989,7 +1036,11 @@ function applyConfigToDom(cfg) {
   els.providerToggles.textContent = '';
   if (els.providerTintDrawer) els.providerTintDrawer.textContent = '';
 
+  const removed = new Set(ui.removedProviders || []);
+  restoreList('removed-providers', AUTO_PROVIDERS.filter(p => removed.has(p.id)),
+    p => changeList('removedProviders', p.id, false, providerPatch(p.id, true)));
   for (const p of AUTO_PROVIDERS) {
+    if (removed.has(p.id)) continue;
     const isEnabled = cfg.providers?.[p.id]?.enabled !== false;
     const currentTint = cfg.providers?.[p.id]?.tint ?? p.defaultTint ?? '#60A5FA';
 
@@ -1014,7 +1065,8 @@ function applyConfigToDom(cfg) {
       state.openTintPicker = state.openTintPicker === p.id ? null : p.id;
       applyConfigToDom(state.config);
     });
-    wrap.append(dotBtn, chip);
+    wrap.append(dotBtn, chip, actionButton('Remove ' + p.label + ' from providers', 'x', 'chip-remove',
+      () => changeList('removedProviders', p.id, true, providerPatch(p.id, false))));
 
     const lbl = document.createElement('span');
     lbl.className = 'provider-chip-label';
@@ -1118,7 +1170,10 @@ function countVisibleReading(now) {
   });
   if (!visible) return;
   lastDisplayDay = day;
-  window.usageWatch.recordDisplay(day).catch(() => {});
+  // A native window can still be hidden while its web view is rendering.
+  window.usageWatch.recordDisplay(day).then(visible => {
+    if (visible === false && lastDisplayDay === day) lastDisplayDay = '';
+  }).catch(() => {});
 }
 
 let nextReset = Infinity;
@@ -1139,20 +1194,44 @@ function rememberNotice(patch) {
   window.usageWatch.updateConfig({ ui: patch });
 }
 
-// Derive a display copy. Keep the provider reading intact for the next sync.
+const knownResets = new Map();
+
+// Preserve a known deadline when a signed-out account returns a partial reading.
 function projectQuota(provider, now) {
   if (!provider.sections) return provider;
+  const sub = provider.subscription;
+  const expires = Date.parse(sub?.endsAt);
+  let expiry = expires;
+  if (Number.isFinite(expires) && sub.source === 'manual') {
+    const date = new Date(expires);
+    expiry = new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1).getTime();
+  }
+  const ended = ['expired','past_due','ended','canceled','cancelled'].includes(sub?.status) || expiry <= now;
+  if (expiry > now) nextReset = Math.min(nextReset, expiry);
   return {...provider, sections: provider.sections.map(section => ({
     ...section, buckets: section.buckets?.map(bucket => {
-      if (!bucket.resetAt || bucket.unlimited || typeof bucket.remainingPct !== 'number') return bucket;
-      const end = new Date(bucket.resetAt).getTime();
+      const key = provider.accountKey && JSON.stringify([provider.providerType || provider.id,
+        provider.accountKey, section.id || section.label, bucket.id || bucket.label]);
+      const partial = bucket.pendingSync || provider.isActiveAccount === false || provider.status === 'cached';
+      const deadline = new Date(bucket.resetAt || NaN).getTime();
+      if (key && (ended || bucket.unlimited || !partial)) knownResets.delete(key);
+      if (bucket.unlimited) return bucket;
+      if (ended) return bucket.resetAt && deadline <= now ? {...bucket, resetAt: null, rate: null} : bucket;
+      if (key && Number.isFinite(deadline) && typeof bucket.remainingPct === 'number') {
+        knownResets.set(key, deadline);
+      }
+      const end = Number.isFinite(deadline) ? deadline : partial && key ? knownResets.get(key) : NaN;
       if (!Number.isFinite(end)) return bucket;
+      if (typeof bucket.remainingPct !== 'number' && !(key && knownResets.get(key) === end)) return bucket;
       if (end > now) {
         nextReset = Math.min(nextReset, end);
         return bucket;
       }
+      const gated = bucket.blockedBy && section.buckets.some(other => other !== bucket &&
+        /weekly/i.test(other.id || other.label) && other.remainingPct === 0 &&
+        (!other.resetAt || Date.parse(other.resetAt) > now));
       return {...bucket, remainingPct: 100, usedPct: 0, resetAt: null, rate: null,
-        pendingSync: false, blockedBy: null, detail: null, estimatedReset: true};
+        pendingSync: false, blockedBy: gated ? bucket.blockedBy : null, detail: null, estimatedReset: true};
     })
   }))};
 }
@@ -1747,10 +1826,12 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
       row.appendChild(track);
     }
 
-    const subText = b.blockedBy ? b.blockedBy : (b.pendingSync ? '' : (b.detail || ''));
+    const missingWeekly = b.id === 'gemini-weekly' && b.pendingSync && !hasNumericPct;
+    const subText = missingWeekly ? 'No weekly data from Google. Sign in to Antigravity and refresh.'
+      : b.blockedBy || (b.pendingSync ? '' : (b.detail || ''));
     if (subText) {
       const detail = document.createElement('div');
-      detail.className = `bucket-detail${b.blockedBy ? ' is-gated' : ''}`;
+      detail.className = `bucket-detail${b.blockedBy ? ' is-gated' : ''}${missingWeekly ? ' weekly-hint' : ''}`;
       detail.textContent = subText;
       row.appendChild(detail);
     }
@@ -1964,6 +2045,9 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     workingDot.setAttribute('aria-label', workTip);
     workingDot.hidden = !isWorking;
     accRight.appendChild(workingDot);
+    if (prov.accountKey && AUTO_PROVIDERS.some(p => p.id === pType)) {
+      accRight.appendChild(visibilityButton(pType, prov.accountKey, prov.accountLabel || prov.name, 'account-hide'));
+    }
 
     accHead.appendChild(accRight);
     entity.appendChild(accHead);
@@ -2209,6 +2293,13 @@ function attachInlineProviderRename(parentEl, nameEl, providerType, defaultName)
 }
 
 function renderEmptyState() {
+  if (state.snapshot?.providers?.length && state.snapshot.providers.every(p =>
+    p.accountKey && state.config.ui.hiddenAccounts?.includes((p.providerType || p.id) + ':' + p.accountKey))) {
+    els.emptyState.querySelector('.state-title').textContent = 'All accounts are hidden';
+    els.emptyState.querySelector('.state-sub').textContent = 'Show an account in Settings → Accounts.';
+    els.btnEmptyRetry.hidden = true;
+    return;
+  }
   const enabled = AUTO_PROVIDERS.filter(p => state.config?.providers?.[p.id]?.enabled !== false);
   const busy = state.loading || state.retrying;
   const hidden = !enabled.length;
@@ -2257,7 +2348,9 @@ function renderProviders() {
 
   if (!els.loadingState.hidden) els.loadingState.hidden = true;
   updateSyncTimestamp();
-  const providers = Array.isArray(snap?.providers) ? snap.providers : [];
+  const hidden = new Set(state.config?.ui?.hiddenAccounts || []);
+  const providers = (snap?.providers || []).filter(p =>
+    !p.accountKey || !hidden.has((p.providerType || p.id) + ':' + p.accountKey));
 
   if (providers.length === 0) {
     renderEmptyState();
@@ -2667,18 +2760,31 @@ function renderUpdaterUi() {
         els.btnSettingsUpdate.textContent = 'Retry';
       }
     } else {
-      els.updaterSettingsMsg.textContent = state.config?.ui?.autoCheckUpdates === false
-        ? 'Manual updates only' : 'Checks GitHub every 6 hours';
+      els.updaterSettingsMsg.textContent = 'Software updates';
     }
   }
 
   // Inline HUD update banner (shown on main view when actionable/in-progress)
   if (!els.updateBanner) return;
-  document.getElementById('release-notes').hidden = !u.releaseUrl || !['available','updated','up-to-date'].includes(u.status);
+  const available = u.status === 'available';
+  const notes = document.getElementById('release-copy');
+  const summary = 'Update from the title bar, hide individual accounts and restore removed providers or agents. Offline resets are marked as estimates.';
+  const upcoming = (u.releaseNotes || '').split('\n')
+    .filter(line => !/full changelog|https?:/i.test(line))
+    .map(line => line.replace(/^#+\s*|\*\*/g, '').trim()).filter(Boolean).join('\n');
+  const version = available ? u.latestVersion : u.currentVersion;
+  setText(notes, 'v' + version + ' · ' + (available ? upcoming || 'A new version of Usage Watch is ready.' : summary));
   const dismissed = u.latestVersion && state.config?.ui?.dismissedUpdate === u.latestVersion
     && ['available', 'error'].includes(u.status);
+  const pill = document.getElementById('release-pill');
+  const update = document.getElementById('pill-update');
+  pill.hidden = !available || dismissed || state.settingsOpen;
+  if (!pill.hidden) {
+    const action = u.canAutoUpdate ? 'Update' : u.assetKind === 'dmg' ? 'Get DMG' : 'View';
+    update.textContent = action + ' · v' + u.latestVersion;
+    update.dataset.tip = u.canAutoUpdate ? 'Update and restart Usage Watch' : 'View update options';
+  }
   const showBanner = !state.settingsOpen && !dismissed && (
-    u.status === 'available' ||
     u.status === 'downloading' ||
     u.status === 'verifying' ||
     u.status === 'applying' ||
@@ -2687,7 +2793,6 @@ function renderUpdaterUi() {
 
   const wasHidden = els.updateBanner.hidden;
   els.updateBanner.hidden = !showBanner;
-  els.updateBanner.classList.toggle('is-release', u.status === 'available');
   els.updateBanner.classList.toggle('is-error', u.status === 'error');
 
   if (showBanner) {
@@ -2698,11 +2803,7 @@ function renderUpdaterUi() {
     els.btnUpdateAction.disabled = false;
     els.btnUpdateDismiss.hidden = false;
 
-    if (u.status === 'available') {
-      els.updateBannerText.textContent = `v${u.latestVersion} available`;
-      els.btnUpdateAction.textContent = 'View';
-      els.btnUpdateAction.dataset.tip = 'View update in About';
-    } else if (u.status === 'downloading') {
+    if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updateBannerText.textContent = `Downloading · ${pct}%`;
       els.updateBannerText.dataset.tip = u.progress?.totalBytes
@@ -3312,16 +3413,14 @@ function wireEvents() {
     });
   }
 
-  if (els.btnUpdateAction) {
-    els.btnUpdateAction.addEventListener('click', () => {
-      if (state.updater?.status === 'available') {
-        rememberNotice({ dismissedUpdate: state.updater.latestVersion });
-        state.tabScroll.about = 0;
-        return setSettingsOpen(true, 'about');
-      }
-      handlePrimaryUpdateAction();
-    });
-  }
+  els.btnUpdateAction.addEventListener('click', handlePrimaryUpdateAction);
+  document.getElementById('pill-update').onclick = () => {
+    if (state.updater?.status !== 'available') return;
+    if (state.updater.canAutoUpdate || state.updater.assetKind === 'dmg') return handlePrimaryUpdateAction();
+    state.tabScroll.about = 0;
+    setSettingsOpen(true, 'about');
+  };
+  document.getElementById('pill-dismiss').onclick = () => els.btnUpdateDismiss.click();
 
   if (els.btnSettingsUpdate) {
     els.btnSettingsUpdate.addEventListener('click', () => {
@@ -3338,8 +3437,10 @@ function wireEvents() {
   }
 
   document.getElementById('restore-advice').onclick = () => rememberNotice({ dismissedAdvice: [] });
-  document.getElementById('release-notes').onclick = () => {
-    if (state.updater?.releaseUrl) window.usageWatch.openExternal(state.updater.releaseUrl);
+  document.getElementById('release-notes').onclick = event => {
+    const notes = document.getElementById('release-copy');
+    notes.hidden = !notes.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!notes.hidden));
   };
 
   els.btnScrollMore.addEventListener('click', () => {

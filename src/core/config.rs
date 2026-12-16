@@ -54,7 +54,7 @@ pub fn default_config() -> Json {
             "alertThreshold" => 0i64,
             "opacity" => 0.96f64,
             "pollSeconds" => 45i64,
-            "launchAtLogin" => false,
+            "launchAtLogin" => true,
             "providerOrder" => Json::array(),
             "accountOrder" => Json::object(),
             "accountLayout" => Json::object(),
@@ -201,7 +201,7 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
 
     let launch_at_login = match src_ui.get("launchAtLogin") {
         Some(v) => json_truthy(v),
-        None => false,
+        None => true,
     };
     let opacity = src_ui
         .get("opacity")
@@ -282,11 +282,10 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
         "perfectRate" => perfect_rate,
         "subscriptionDue" => subscription_due,
         "autoCheckUpdates" => auto_check_updates,
-        "dismissedAdvice" => Json::Arr(src_ui.get("dismissedAdvice")
-            .and_then(Json::as_array).into_iter().flatten()
-            .filter_map(Json::as_str)
-            .filter(|id| !id.is_empty() && id.len() <= 128)
-            .take(128).map(|id| Json::Str(id.to_owned())).collect()),
+        "dismissedAdvice" => ui_list(src_ui, "dismissedAdvice"),
+        "hiddenAccounts" => ui_list(src_ui, "hiddenAccounts"),
+        "removedProviders" => ui_list(src_ui, "removedProviders"),
+        "removedAgents" => ui_list(src_ui, "removedAgents"),
         "dismissedUpdate" => src_ui.get_str("dismissedUpdate")
             .filter(|v| v.len() <= 64).unwrap_or(""),
         "feedbackInvited" => src_ui.get_bool("feedbackInvited").unwrap_or(false),
@@ -412,6 +411,13 @@ pub fn save_config(cfg: &Json, path: Option<&Path>) -> Json {
     let merged = merge_config(Some(cfg));
     write_json_safe(target, &merged);
     merged
+}
+
+fn ui_list(ui: &Json, key: &str) -> Json {
+    Json::Arr(ui.get(key).and_then(Json::as_array).into_iter().flatten()
+        .filter_map(Json::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 512)
+        .take(512).map(|id| Json::Str(id.to_owned())).collect())
 }
 
 fn merge_obj_shallow(base: &Json, patch: Option<&Json>) -> Json {
@@ -608,7 +614,7 @@ pub fn ui_auto_check_updates(cfg: &Json) -> bool {
 pub fn ui_launch_at_login(cfg: &Json) -> bool {
     cfg.get("ui")
         .and_then(|u| u.get_bool("launchAtLogin"))
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 pub fn ui_show_antigravity_claude_gpt(cfg: &Json) -> bool {
@@ -661,11 +667,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_defaults_respect_explicit_opt_outs() {
+        let defaults = merge_config(None);
+        assert!(ui_launch_at_login(&defaults));
+        assert!(ui_auto_check_updates(&defaults));
+        let off = merge_config(Some(&json_obj! { "ui" => json_obj! {
+            "launchAtLogin" => false, "autoCheckUpdates" => false
+        }}));
+        assert!(!ui_launch_at_login(&off));
+        assert!(!ui_auto_check_updates(&off));
+    }
+
+    #[test]
     fn notice_preferences_survive_reload_and_unrelated_changes() {
         let dir = temp_dir("notice_prefs");
         let path = dir.join("config.json");
         update_config(&json_obj! { "ui" => json_obj! {
             "dismissedAdvice" => vec![Json::from("claude")],
+            "removedProviders" => vec![Json::from("cursor")],
+            "removedAgents" => vec![Json::from("test-agent")],
+            "hiddenAccounts" => vec![Json::from("codex:work")],
             "dismissedUpdate" => "1.5.8",
             "feedbackInvited" => true,
         }}, Some(&path));
@@ -674,6 +695,10 @@ mod tests {
         let ui = config.get("ui").unwrap();
         assert_eq!(ui.get_str("dismissedUpdate"), Some("1.5.8"));
         assert_eq!(ui.get_bool("feedbackInvited"), Some(true));
+        for (key, expected) in [("removedProviders", "cursor"), ("removedAgents", "test-agent"),
+                                ("hiddenAccounts", "codex:work")] {
+            assert_eq!(ui.get(key).unwrap().as_array().unwrap()[0].as_str(), Some(expected));
+        }
         assert_eq!(ui.get("dismissedAdvice").unwrap().as_array().unwrap()[0].as_str(), Some("claude"));
         let _ = fs::remove_dir_all(dir);
     }

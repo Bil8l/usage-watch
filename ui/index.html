@@ -38,6 +38,10 @@
         <span class="sync-meta" id="sync-meta"></span>
       </div>
       <div class="topbar-actions" role="toolbar" aria-label="Window controls">
+        <div class="release-pill" id="release-pill" hidden>
+          <button type="button" id="pill-update"></button>
+          <button type="button" id="pill-dismiss" aria-label="Dismiss this version">×</button>
+        </div>
         <button
           type="button"
           class="icon-btn"
@@ -169,6 +173,7 @@
               </div>
               <div class="provider-chips-grid" id="provider-toggles"></div>
               <div id="provider-tint-drawer"></div>
+              <details class="restore-list" id="removed-providers" hidden><summary>Removed providers</summary><div></div></details>
             </div>
             <div class="accounts-matrix" id="accounts-matrix">
               <label class="va-row ag-models-row" for="check-ag-models">
@@ -251,10 +256,6 @@
                   <button class="btn-discover" type="button" id="restore-advice">Restore</button>
                 </div>
                 <div class="pref-list-row">
-                  <label class="pref-list-label" for="check-updates">Automatically check for updates</label>
-                  <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
-                </div>
-                <div class="pref-list-row">
                   <label class="pref-list-label" for="check-login"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#power"/></svg><span id="label-login">Start with Windows</span></label>
                   <input type="checkbox" id="check-login" class="toggle-switch" role="switch" />
                 </div>
@@ -267,14 +268,17 @@
                 <div class="about-title"><strong>Usage Watch</strong><span class="version-badge tabular" id="app-version"></span></div>
                 <div class="pref-list-row about-updates">
                   <div class="pref-update-left">
-                    <span class="pref-list-label"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#download"/></svg>Updates</span>
                     <span class="pref-update-status" id="updater-settings-msg" role="status"></span>
-                    <button type="button" id="release-notes" hidden>What’s new ↗</button>
+                    <button type="button" id="release-notes" aria-controls="release-copy" aria-expanded="false">What’s new</button>
                   </div>
                   <div class="updater-inline-btns" id="updater-settings-row">
                     <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
                     <button type="button" class="btn-discover" id="btn-check-updates" aria-label="Check for updates">Check</button>
                   </div>
+                  <div id="release-copy" hidden></div>
+                  <label class="auto-check" for="check-updates">Automatically check for updates
+                    <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
+                  </label>
                 </div>
                 <div class="help-links">
                   <button type="button" id="btn-guide"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#book"/></svg><span>Setup guide</span><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#chevron-right"/></svg></button>
@@ -304,6 +308,7 @@
               <div class="settings-list acp-panel-box">
                 <p class="acp-summary" id="acp-summary">Scan for installed CLI agents.</p>
                 <div class="acp-list" id="acp-list"></div>
+                <details class="restore-list" id="removed-agents" hidden><summary>Removed agents</summary><div></div></details>
               </div>
             </div>
           </section>

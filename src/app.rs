@@ -628,10 +628,11 @@ fn handle_invoke(
             state.send_reply(win, id, true, Json::Bool(saved), None);
         }
         "analytics:display" => {
-            if state.is_visible.load(Ordering::Acquire) {
+            let visible = state.is_visible.load(Ordering::Acquire);
+            if visible {
                 state.analytics.display(args.as_str().unwrap_or(""));
             }
-            state.send_reply(win, id, true, Json::Null, None);
+            state.send_reply(win, id, true, Json::Bool(visible), None);
         }
         "updater:apply" => trigger_install_update(state, win_handle, Some(id)),
 
@@ -1206,8 +1207,7 @@ pub fn entry() {
             });
             let _ = cb_state_wv.updater.confirm_startup();
             // Refresh a stale login path after the user moves the app to Applications.
-            #[cfg(any(windows, target_os = "macos"))]
-            if ui_launch_at_login(&cb_state_wv.engine.get_config()) {
+            if !cfg!(debug_assertions) && ui_launch_at_login(&cb_state_wv.engine.get_config()) {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = set_launch_at_login(true, &exe);
                 }

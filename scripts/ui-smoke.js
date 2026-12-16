@@ -36,6 +36,13 @@
     check(projected[0].remainingPct === 100 && projected[0].usedPct === 0 &&
       !projected[0].blockedBy && projected[1].remainingPct === 12 &&
       cached.sections[0].buckets[0].remainingPct === 0, 'independent estimated reset');
+    const offline = {...cached, accountKey:'offline', providerType:'antigravity', isActiveAccount:false};
+    const estimate = (sub, now) => projectQuota({...offline, subscription:sub}, now).sections[0].buckets[0];
+    check(estimate(null, 999).remainingPct === 0 && estimate(null, 1000).estimatedReset, 'signed-out reset');
+    check(!estimate({status:'expired'}, 1000).estimatedReset, 'expired subscription');
+    check(!estimate({endsAt:new Date(1000).toISOString()}, 1001).estimatedReset, 'elapsed subscription');
+    const weekly = buildSectionBuckets({buckets:[{id:'gemini-weekly', label:'Weekly', pendingSync:true}]}, 'remaining', false, 1000);
+    check(weekly.querySelector('.weekly-hint') && weekly.textContent.includes('N/A'), 'weekly help');
     nextReset = Infinity;
     await document.fonts.ready;
     await waitForHeight(measureDesiredWindowHeight());
@@ -68,6 +75,11 @@
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
       if (tab.dataset.settingsTab === 'about') {
+        check(els.checkUpdates.closest('#tab-pane-about'), 'update preferences in About');
+        const notes = document.getElementById('release-notes');
+        notes.click();
+        check(!document.getElementById('release-copy').hidden, 'inline release notes');
+        notes.click();
         for (const id of ['guide','privacy','issues']) {
           document.getElementById('btn-' + id).click();
           check(document.getElementById('help').open, 'help dialog ' + id);
