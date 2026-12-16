@@ -169,10 +169,23 @@
             <div class="settings-sec">
               <div class="settings-sec-head">
                 <span class="settings-sec-label">Providers</span>
-                <span class="settings-hint">Select a dot to edit color</span>
+                <div class="settings-head-actions">
+                  <span class="rescan-status" id="rescan-status" role="status" aria-live="polite" hidden></span>
+                  <button type="button" class="btn-discover btn-rescan" id="btn-account-rescan" aria-label="Rescan local accounts">
+                    <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#refresh-cw"/></svg>
+                    <span>Rescan</span>
+                  </button>
+                </div>
               </div>
               <div class="provider-chips-grid" id="provider-toggles"></div>
               <div id="provider-tint-drawer"></div>
+              <details class="available-accounts" id="available-accounts" hidden>
+                <summary class="available-accounts-summary">
+                  <span class="available-accounts-title">Available accounts</span>
+                  <span class="available-accounts-count tabular" id="available-accounts-count"></span>
+                </summary>
+                <div class="settings-list available-accounts-list" id="available-accounts-list"></div>
+              </details>
               <details class="restore-list" id="removed-providers" hidden><summary>Removed providers</summary><div></div></details>
             </div>
             <div class="accounts-matrix" id="accounts-matrix">
@@ -303,12 +316,21 @@
             <div class="settings-sec">
               <div class="settings-sec-head">
                 <span class="settings-sec-label">ACP Agents</span>
-                <button type="button" class="btn-discover" id="btn-acp-discover">Scan</button>
+                <div class="settings-head-actions">
+                  <span class="rescan-status" id="acp-scan-status" role="status" aria-live="polite" hidden></span>
+                  <button type="button" class="btn-discover" id="btn-acp-discover">Scan</button>
+                </div>
               </div>
               <div class="settings-list acp-panel-box">
                 <p class="acp-summary" id="acp-summary">Scan for installed CLI agents.</p>
                 <div class="acp-list" id="acp-list"></div>
-                <details class="restore-list" id="removed-agents" hidden><summary>Removed agents</summary><div></div></details>
+                <details class="available-accounts available-agents" id="removed-agents" hidden>
+                  <summary class="available-accounts-summary">
+                    <span class="available-accounts-title">Available agents</span>
+                    <span class="available-accounts-count tabular" id="removed-agents-count"></span>
+                  </summary>
+                  <div class="available-accounts-list" id="removed-agents-list"></div>
+                </details>
               </div>
             </div>
           </section>

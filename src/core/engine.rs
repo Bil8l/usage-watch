@@ -7,7 +7,7 @@ use crate::core::acp_registry::AcpRegistry;
 use crate::core::activity_tracker::ActivityTracker;
 use crate::core::config::{
     default_cache_dir, default_config_path, load_config, provider_enabled, provider_token,
-    ui_show_antigravity_claude_gpt,
+    ui_show_antigravity_claude_gpt, update_config,
 };
 use crate::core::icon_cache::IconCache;
 use crate::core::providers::antigravity::{AntigravityFetchOpts, AntigravityProvider};
@@ -15,6 +15,7 @@ use crate::core::providers::claude::ClaudeProvider;
 use crate::core::providers::codex::CodexProvider;
 use crate::core::providers::copilot::CopilotProvider;
 use crate::core::providers::cursor::CursorProvider;
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::core::rate_tracker::RateTracker;
 use crate::core::reset_coordinator::ResetCreditCoordinator;
 use crate::core::subscription::annotate_provider_subscriptions;
@@ -252,6 +253,358 @@ impl QuotaEngine {
     pub fn has_registry_account(&self, provider_type: &str, account_key: &str) -> bool {
         let mut reg = self.account_registry.lock().unwrap();
         reg.get(provider_type, account_key).is_some()
+    }
+
+    /// Scans all supported providers for currently authenticated local accounts.
+    /// Strictly read-only: never mutates `AccountRegistry`, `config.json`, or dashboard state,
+    /// and never treats cached readings or dismissed tombstones as live authentication.
+    pub fn discover_all_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        let cfg = self.get_config();
+        let tok_claude = provider_token(&cfg, "claude");
+        let tok_codex = provider_token(&cfg, "codex");
+        let tok_copilot = provider_token(&cfg, "copilot");
+        let tok_cursor = provider_token(&cfg, "cursor");
+        let codex_extra: Vec<Json> = cfg
+            .get("providers")
+            .and_then(|p| p.get("codex"))
+            .and_then(|c| c.get("accounts"))
+            .and_then(|a| a.as_array())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+
+        let cache_dir = &self.cache_dir;
+        let home_dir = &self.home_dir;
+
+        let (ag_list, claude_list, codex_list, copilot_list, cursor_list) =
+            std::thread::scope(|s| {
+                let h_ag = s.spawn(move || {
+                    AntigravityProvider::new(cache_dir.clone(), home_dir.clone())
+                        .discover_local_accounts(now)
+                });
+                let h_claude = s.spawn(move || {
+                    ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok_claude)
+                        .discover_local_accounts(now)
+                });
+                let h_codex = s.spawn(move || {
+                    CodexProvider::new(
+                        cache_dir.clone(),
+                        home_dir.clone(),
+                        tok_codex,
+                        codex_extra,
+                    )
+                    .discover_local_accounts(now)
+                });
+                let h_copilot = s.spawn(move || {
+                    CopilotProvider::new(cache_dir.clone(), home_dir.clone(), tok_copilot)
+                        .discover_local_accounts(now)
+                });
+                let h_cursor = s.spawn(move || {
+                    CursorProvider::new(cache_dir.clone(), home_dir.clone(), tok_cursor)
+                        .discover_local_accounts(now)
+                });
+
+                (
+                    h_ag.join().unwrap_or_default(),
+                    h_claude.join().unwrap_or_default(),
+                    h_codex.join().unwrap_or_default(),
+                    h_copilot.join().unwrap_or_default(),
+                    h_cursor.join().unwrap_or_default(),
+                )
+            });
+
+        let mut all = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for list in [ag_list, claude_list, codex_list, copilot_list, cursor_list] {
+            for item in list {
+                let dedup = (item.provider_type.clone(), item.account_key.clone());
+                if seen.insert(dedup) {
+                    all.push(item);
+                }
+            }
+        }
+        all
+    }
+
+    /// Rescans all supported providers for local accounts that are available to add
+    /// (newly discovered, previously removed, or belonging to a disabled/removed provider)
+    /// without duplicating already-visible accounts or modifying any user state.
+    pub fn rescan_available_accounts(&self, latest_snapshot: Option<&Json>) -> Json {
+        let now = now_ms();
+        let discovered = self.discover_all_local_accounts(now);
+        let cfg = self.get_config();
+        let removed_providers: HashSet<String> = cfg
+            .get("ui")
+            .and_then(|u| u.get("removedProviders"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hidden_accounts: HashSet<String> = cfg
+            .get("ui")
+            .and_then(|u| u.get("hiddenAccounts"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let snap_providers = latest_snapshot
+            .and_then(|s| s.get("providers"))
+            .and_then(|v| v.as_array());
+
+        let mut reg = self.account_registry.lock().unwrap();
+        let mut available: Vec<Json> = Vec::new();
+
+        for acct in discovered {
+            let ptype = acct.provider_type.as_str();
+            let akey = acct.account_key.as_str();
+            let prov_removed = removed_providers.contains(ptype);
+            let prov_disabled = !provider_enabled(&cfg, ptype);
+            let prov_enabled = !prov_removed && !prov_disabled;
+
+            let reg_entry = reg.get(ptype, akey);
+            let is_dismissed = reg_entry
+                .as_ref()
+                .and_then(|e| e.get_bool("dismissed"))
+                == Some(true);
+            let is_known_in_reg = reg_entry.is_some() && !is_dismissed;
+
+            let hidden_id = format!("{}:{}", ptype, akey);
+            let is_hidden = hidden_accounts.contains(&hidden_id);
+
+            let is_in_snapshot = snap_providers
+                .map(|arr| {
+                    arr.iter().any(|card| {
+                        let card_pt = card
+                            .get_str("providerType")
+                            .or_else(|| card.get_str("id"))
+                            .unwrap_or("");
+                        if card_pt != ptype {
+                            return false;
+                        }
+                        match card.get_str("accountKey").filter(|s| !s.is_empty()) {
+                            Some(card_ak) => card_ak == akey,
+                            None => akey == "default",
+                        }
+                    })
+                })
+                .unwrap_or(false);
+
+            // Already visible on the dashboard -> never duplicate.
+            if prov_enabled && !is_dismissed && !is_hidden && is_in_snapshot {
+                continue;
+            }
+            // Individually hidden on an enabled provider and already managed in Accounts ->
+            // rescan must neither re-enable it nor duplicate it into Available accounts.
+            if prov_enabled && !is_dismissed && is_hidden && (is_in_snapshot || is_known_in_reg) {
+                continue;
+            }
+
+            let reason = if is_dismissed {
+                "removed"
+            } else if prov_removed {
+                "provider_removed"
+            } else if prov_disabled {
+                "provider_disabled"
+            } else {
+                "new"
+            };
+            let alias = reg_entry
+                .as_ref()
+                .and_then(|e| e.get_str("alias"))
+                .unwrap_or("");
+
+            available.push(json_obj! {
+                "providerType" => ptype,
+                "accountKey" => akey,
+                "email" => acct.email.clone(),
+                "label" => acct.label.clone(),
+                "alias" => alias,
+                "sourceLabel" => acct.source_label.clone(),
+                "reason" => reason,
+                "providerRemoved" => prov_removed,
+                "providerDisabled" => prov_disabled,
+            });
+        }
+
+        json_obj! {
+            "scannedAt" => now,
+            "accounts" => Json::Arr(available),
+        }
+    }
+
+    /// Restores or enables an available account without resetting unrelated preferences,
+    /// billing dates, account ordering, or other providers' visibility.
+    /// Returns `Some((updated_config, config_changed))` on valid provider types.
+    pub fn prepare_add_account(
+        &self,
+        provider_type: &str,
+        account_key: &str,
+    ) -> Option<(Json, bool)> {
+        if !matches!(
+            provider_type,
+            "antigravity" | "claude" | "codex" | "copilot" | "cursor"
+        ) {
+            return None;
+        }
+        let akey = account_key.trim();
+
+        // 1. Clear applicable dismissal record (safe no-op if not dismissed).
+        if !akey.is_empty() {
+            let mut reg = self.account_registry.lock().unwrap();
+            let _ = reg.restore(provider_type, akey);
+        }
+
+        // 2. Minimally update config: restore provider if removed/disabled, clear this account
+        // from hiddenAccounts, and if re-enabling a previously disabled multi-account provider
+        // for a single chosen account, keep unselected sibling accounts hidden rather than
+        // showing them without permission.
+        let cur_cfg = self.get_config();
+        let cur_removed: Vec<String> = cur_cfg
+            .get("ui")
+            .and_then(|u| u.get("removedProviders"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let was_removed = cur_removed.iter().any(|p| p == provider_type);
+        let was_disabled = !provider_enabled(&cur_cfg, provider_type);
+
+        let cur_hidden: Vec<String> = cur_cfg
+            .get("ui")
+            .and_then(|u| u.get("hiddenAccounts"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_hidden_id = if !akey.is_empty() {
+            Some(format!("{}:{}", provider_type, akey))
+        } else {
+            None
+        };
+        let was_hidden = target_hidden_id
+            .as_deref()
+            .map(|id| cur_hidden.iter().any(|h| h == id))
+            .unwrap_or(false);
+
+        let mut next_hidden = cur_hidden.clone();
+        if let Some(ref tid) = target_hidden_id {
+            next_hidden.retain(|h| h != tid);
+        }
+
+        if (was_removed || was_disabled)
+            && !akey.is_empty()
+            && akey != "default"
+            && matches!(provider_type, "antigravity" | "codex" | "claude")
+        {
+            let mut sibling_keys: HashSet<String> = HashSet::new();
+            {
+                let mut reg = self.account_registry.lock().unwrap();
+                for entry in reg.list_by_provider(provider_type, false) {
+                    if let Some(k) = entry.get_str("accountKey").filter(|s| !s.is_empty()) {
+                        if k != akey {
+                            sibling_keys.insert(k.to_string());
+                        }
+                    }
+                }
+            }
+            let now = now_ms();
+            let local_for_provider: Vec<DiscoveredLocalAccount> = match provider_type {
+                "antigravity" => {
+                    AntigravityProvider::new(self.cache_dir.clone(), self.home_dir.clone())
+                        .discover_local_accounts(now)
+                }
+                "claude" => ClaudeProvider::new(
+                    self.cache_dir.clone(),
+                    self.home_dir.clone(),
+                    provider_token(&cur_cfg, "claude"),
+                )
+                .discover_local_accounts(now),
+                "codex" => {
+                    let codex_extra: Vec<Json> = cur_cfg
+                        .get("providers")
+                        .and_then(|p| p.get("codex"))
+                        .and_then(|c| c.get("accounts"))
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.to_vec())
+                        .unwrap_or_default();
+                    CodexProvider::new(
+                        self.cache_dir.clone(),
+                        self.home_dir.clone(),
+                        provider_token(&cur_cfg, "codex"),
+                        codex_extra,
+                    )
+                    .discover_local_accounts(now)
+                }
+                _ => Vec::new(),
+            };
+            let mut reg = self.account_registry.lock().unwrap();
+            for item in local_for_provider {
+                if item.account_key != akey
+                    && reg
+                        .get(provider_type, &item.account_key)
+                        .and_then(|e| e.get_bool("dismissed"))
+                        != Some(true)
+                {
+                    sibling_keys.insert(item.account_key);
+                }
+            }
+            for sk in sibling_keys {
+                let hid = format!("{}:{}", provider_type, sk);
+                if !next_hidden.iter().any(|h| h == &hid) {
+                    next_hidden.push(hid);
+                }
+            }
+        }
+
+        let hidden_changed = next_hidden != cur_hidden || was_hidden;
+        if !was_removed && !was_disabled && !hidden_changed {
+            return Some((cur_cfg, false));
+        }
+
+        let mut ui_patch = Json::object();
+        if was_removed {
+            let filtered: Vec<Json> = cur_removed
+                .into_iter()
+                .filter(|p| p != provider_type)
+                .map(Json::Str)
+                .collect();
+            ui_patch.set("removedProviders", Json::Arr(filtered));
+        }
+        if hidden_changed {
+            ui_patch.set(
+                "hiddenAccounts",
+                Json::Arr(next_hidden.into_iter().map(Json::Str).collect()),
+            );
+        }
+
+        let mut patch = Json::object();
+        if ui_patch
+            .as_object()
+            .map(|o| !o.is_empty())
+            .unwrap_or(false)
+        {
+            patch.set("ui", ui_patch);
+        }
+        if was_removed || was_disabled {
+            let mut prov_patch = Json::object();
+            prov_patch.set(provider_type, json_obj! { "enabled" => true });
+            patch.set("providers", prov_patch);
+        }
+
+        let next_cfg = update_config(&patch, Some(&self.config_path));
+        Some((next_cfg, true))
     }
 
     pub fn get_removed_accounts(&self) -> Vec<Json> {
@@ -1080,6 +1433,452 @@ mod tests {
         assert_eq!(ag_secs.len(), 1);
         assert_eq!(ag_secs[0].get_str("id"), Some("gemini-models"));
         assert_eq!(provs[1].get_str("id"), Some("claude"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn make_jwt(payload: &Json) -> String {
+        use crate::platform::crypto::base64_encode;
+        let b64url = |bytes: &[u8]| {
+            base64_encode(bytes)
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string()
+        };
+        let hdr = b64url(br#"{"alg":"none","typ":"JWT"}"#);
+        let body = b64url(payload.to_string_compact().as_bytes());
+        format!("{}.{}.sig", hdr, body)
+    }
+
+    fn write_codex_auth(home: &std::path::Path, account_id: &str, email: &str, exp_sec: i64) -> std::path::PathBuf {
+        let dir = home.join(".codex");
+        let _ = std::fs::create_dir_all(&dir);
+        let tok = make_jwt(&json_obj! { "email" => email, "exp" => exp_sec });
+        let auth = json_obj! {
+            "tokens" => json_obj! {
+                "access_token" => tok,
+                "account_id" => account_id,
+            },
+        };
+        let path = dir.join("auth.json");
+        crate::utils::write_json_safe(&path, &auth);
+        path
+    }
+
+    fn write_t3_antigravity(home: &std::path::Path, profile: &str, email: &str, expiry_iso: &str) {
+        let dir = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(profile)
+            .join("antigravity-acp");
+        let _ = std::fs::create_dir_all(&dir);
+        let tok = json_obj! {
+            "id_token_email" => email,
+            "token" => json_obj! {
+                "access_token" => "ya29.valid_token",
+                "expiry" => expiry_iso,
+            },
+        };
+        crate::utils::write_json_safe(&dir.join("antigravity-oauth-token"), &tok);
+    }
+
+    fn write_claude_auth(home: &std::path::Path, email: &str, expires_at_ms: i64) {
+        let dir = home.join(".claude");
+        let _ = std::fs::create_dir_all(&dir);
+        crate::utils::write_json_safe(
+            &dir.join(".credentials.json"),
+            &json_obj! {
+                "claudeAiOauth" => json_obj! {
+                    "accessToken" => "sk-ant-oat01-live",
+                    "subscriptionType" => "pro",
+                    "expiresAt" => expires_at_ms,
+                },
+            },
+        );
+        crate::utils::write_json_safe(
+            &home.join(".claude.json"),
+            &json_obj! {
+                "oauthAccount" => json_obj! {
+                    "emailAddress" => email,
+                    "displayName" => "Claude User",
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn rescan_rediscovers_removed_account_after_logout_login_and_restart_without_auto_showing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_rescan_lifecycle_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let cfg_path = tmp.join("config.json");
+        let cache_dir = tmp.join("cache");
+        let future_sec = (now_ms() / 1000) + 3600;
+
+        let auth_path = write_codex_auth(&tmp, "acct-alice", "alice@example.com", future_sec);
+        let original_auth_bytes = std::fs::read(&auth_path).unwrap();
+
+        let engine = QuotaEngine::with_paths(
+            cfg_path.clone(),
+            cache_dir.clone(),
+            Some(tmp.clone()),
+            Some(Box::new(NoopTokenStorage)),
+        );
+        {
+            let mut reg = engine.account_registry.lock().unwrap();
+            reg.upsert(
+                "codex",
+                "acct-alice",
+                json_obj! { "email" => "alice@example.com", "token" => "t" },
+                now_ms(),
+            );
+        }
+        let visible_snap = json_obj! {
+            "providers" => vec![json_obj! {
+                "id" => "codex",
+                "providerType" => "codex",
+                "accountKey" => "acct-alice",
+                "sections" => vec![json_obj! { "id" => "codex-main", "buckets" => Json::array() }],
+            }],
+        };
+
+        // 1. Already visible account must never be duplicated by rescan.
+        let r0 = engine.rescan_available_accounts(Some(&visible_snap));
+        assert!(r0.get("accounts").unwrap().as_array().unwrap().is_empty());
+
+        // 2. Remove Alice while still logged in -> background refresh never restores her; rescan finds her.
+        assert!(engine.dismiss_account("codex", "acct-alice"));
+        let empty_snap = json_obj! { "providers" => Json::array() };
+        assert!(engine
+            .visible_snapshot(&visible_snap, None)
+            .get("providers")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let r_logged_in = engine.rescan_available_accounts(Some(&empty_snap));
+        let avail_1 = r_logged_in.get("accounts").unwrap().as_array().unwrap();
+        assert_eq!(avail_1.len(), 1);
+        assert_eq!(avail_1[0].get_str("accountKey"), Some("acct-alice"));
+        assert_eq!(avail_1[0].get_str("email"), Some("alice@example.com"));
+        assert_eq!(avail_1[0].get_str("reason"), Some("removed"));
+
+        // Rescan must NOT silently clear dismissal or restore Alice on background refreshes.
+        {
+            let mut reg = engine.account_registry.lock().unwrap();
+            assert!(reg
+                .upsert("codex", "acct-alice", json_obj! { "token" => "bg" }, now_ms())
+                .is_none());
+        }
+
+        // 3. Log out (delete auth.json), leaving stale usage cache -> rescan must find 0 accounts.
+        let codex_prov = CodexProvider::new(cache_dir.clone(), Some(tmp.clone()), None, Vec::new());
+        let paths = codex_prov.get_account_cache_paths("acct-alice");
+        crate::utils::write_json_safe(
+            &paths.usage,
+            &json_obj! { "fetchedAt" => now_ms(), "data" => json_obj! { "plan_type" => "plus" } },
+        );
+        std::fs::remove_file(&auth_path).unwrap();
+
+        let r_logged_out = engine.rescan_available_accounts(Some(&empty_snap));
+        assert!(r_logged_out
+            .get("accounts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // 4. Log back into the same account & simulate app restart after removal.
+        write_codex_auth(&tmp, "acct-alice", "alice@example.com", future_sec);
+        drop(engine);
+
+        let restarted_after_remove = QuotaEngine::with_paths(
+            cfg_path.clone(),
+            cache_dir.clone(),
+            Some(tmp.clone()),
+            Some(Box::new(NoopTokenStorage)),
+        );
+        // After restart, Alice is STILL excluded from visible_snapshot and background upsert.
+        assert!(restarted_after_remove
+            .visible_snapshot(&visible_snap, None)
+            .get("providers")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // Rescanning twice must find Alice once without duplicates.
+        let r_relogin_1 = restarted_after_remove.rescan_available_accounts(Some(&empty_snap));
+        let r_relogin_2 = restarted_after_remove.rescan_available_accounts(Some(&empty_snap));
+        assert_eq!(
+            r_relogin_1.get("accounts").unwrap().as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            r_relogin_2.get("accounts").unwrap().as_array().unwrap().len(),
+            1
+        );
+
+        // 5. Explicit Add clears dismissal; restart after restoration keeps Alice visible.
+        assert!(restarted_after_remove
+            .prepare_add_account("codex", "acct-alice")
+            .is_some());
+        {
+            let mut reg = restarted_after_remove.account_registry.lock().unwrap();
+            assert!(reg
+                .upsert(
+                    "codex",
+                    "acct-alice",
+                    json_obj! { "email" => "alice@example.com", "token" => "live" },
+                    now_ms(),
+                )
+                .is_some());
+        }
+        drop(restarted_after_remove);
+
+        let restarted_after_restore = QuotaEngine::with_paths(
+            cfg_path,
+            cache_dir,
+            Some(tmp.clone()),
+            Some(Box::new(NoopTokenStorage)),
+        );
+        assert_eq!(
+            restarted_after_restore
+                .visible_snapshot(&visible_snap, None)
+                .get("providers")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(restarted_after_restore
+            .rescan_available_accounts(Some(&visible_snap))
+            .get("accounts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Provider credentials file was never altered or deleted by Usage Watch.
+        assert_eq!(std::fs::read(&auth_path).unwrap(), original_auth_bytes);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rescan_handles_removed_provider_hidden_account_preferences_and_expired_or_cached_sessions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_rescan_edges_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let cfg_path = tmp.join("config.json");
+        let cache_dir = tmp.join("cache");
+        let future_sec = (now_ms() / 1000) + 7200;
+        let past_sec = (now_ms() / 1000) - 7200;
+        let future_ms = now_ms() + 3_600_000;
+        let past_ms = now_ms() - 3_600_000;
+
+        // 1. Codex: two live accounts (alice + bob) via ~/.codex and ~/.codex-accounts/bob
+        write_codex_auth(&tmp, "acct-alice", "alice@work.com", future_sec);
+        let bob_dir = tmp.join(".codex-accounts").join("bob");
+        std::fs::create_dir_all(&bob_dir).unwrap();
+        crate::utils::write_json_safe(
+            &bob_dir.join("auth.json"),
+            &json_obj! {
+                "tokens" => json_obj! {
+                    "access_token" => make_jwt(&json_obj! { "email" => "bob@home.com", "exp" => future_sec }),
+                    "account_id" => "acct-bob",
+                },
+            },
+        );
+        // 2. Expired Codex account must be ignored
+        let exp_dir = tmp.join(".codex-accounts").join("expired");
+        std::fs::create_dir_all(&exp_dir).unwrap();
+        crate::utils::write_json_safe(
+            &exp_dir.join("auth.json"),
+            &json_obj! {
+                "tokens" => json_obj! {
+                    "access_token" => make_jwt(&json_obj! { "email" => "expired@old.com", "exp" => past_sec }),
+                    "account_id" => "acct-expired",
+                },
+            },
+        );
+        // 3. Antigravity: one valid T3 account + one expired T3 account
+        write_t3_antigravity(&tmp, "p1", "ag-live@gmail.com", "2099-01-01T00:00:00Z");
+        write_t3_antigravity(&tmp, "p2", "ag-expired@gmail.com", "2020-01-01T00:00:00Z");
+        // 4. Claude: expired credentials + stale usage cache must be ignored
+        write_claude_auth(&tmp, "stale@claude.ai", past_ms);
+        crate::utils::write_json_safe(
+            &cache_dir.join("claude_usage.json"),
+            &json_obj! { "fetchedAt" => now_ms(), "data" => json_obj! { "five_hour" => json_obj! { "utilization" => 10 } } },
+        );
+        // 5. Copilot: cached usage only (no hosts.json) must be ignored
+        crate::utils::write_json_safe(
+            &cache_dir.join("copilot_usage.json"),
+            &json_obj! { "fetchedAt" => now_ms(), "data" => json_obj! { "copilot_plan" => "pro" } },
+        );
+        // 6. Cursor: cached usage only (no state.vscdb) must be ignored
+        crate::utils::write_json_safe(
+            &cache_dir.join("cursor_usage.json"),
+            &json_obj! { "fetchedAt" => now_ms(), "data" => json_obj! { "numFastRequests" => 10, "maxFastRequests" => 500 } },
+        );
+
+        // Configure: remove codex provider, keep antigravity enabled with ag-live hidden,
+        // and store preferences (billing date, tint, order) that must survive rescan + add.
+        update_config(
+            &json_obj! {
+                "ui" => json_obj! {
+                    "providerOrder" => vec![Json::from("codex"), Json::from("antigravity")],
+                    "accountOrder" => json_obj! {
+                        "codex" => vec![Json::from("acct-bob"), Json::from("acct-alice")],
+                    },
+                    "hiddenAccounts" => vec![Json::from("antigravity:ag-live@gmail.com")],
+                    "removedProviders" => vec![Json::from("codex"), Json::from("cursor")],
+                },
+                "providers" => json_obj! {
+                    "codex" => json_obj! { "enabled" => false, "tint" => "#F59E0B" },
+                    "cursor" => json_obj! { "enabled" => false },
+                },
+                "accountSubscriptions" => json_obj! {
+                    "codex:acct-alice" => json_obj! {
+                        "dueDate" => "2027-02-15",
+                        "cycle" => "monthly",
+                        "autoRenew" => true,
+                    },
+                },
+            },
+            Some(&cfg_path),
+        );
+
+        let engine = QuotaEngine::with_paths(
+            cfg_path.clone(),
+            cache_dir.clone(),
+            Some(tmp.clone()),
+            Some(Box::new(NoopTokenStorage)),
+        );
+        // Register ag-live so it is already known & hidden on enabled antigravity provider.
+        {
+            let mut reg = engine.account_registry.lock().unwrap();
+            reg.upsert(
+                "antigravity",
+                "ag-live@gmail.com",
+                json_obj! { "email" => "ag-live@gmail.com" },
+                now_ms(),
+            );
+        }
+
+        let snap = json_obj! { "providers" => Json::array() };
+        let rescan = engine.rescan_available_accounts(Some(&snap));
+        let found = rescan.get("accounts").unwrap().as_array().unwrap();
+        let keys: Vec<(&str, &str, &str)> = found
+            .iter()
+            .map(|a| {
+                (
+                    a.get_str("providerType").unwrap_or(""),
+                    a.get_str("accountKey").unwrap_or(""),
+                    a.get_str("reason").unwrap_or(""),
+                )
+            })
+            .collect();
+
+        // Only the two valid Codex accounts on the removed provider appear:
+        // - expired Codex/Antigravity/Claude accounts excluded
+        // - cached-only Copilot/Cursor excluded
+        // - hidden ag-live on enabled Antigravity excluded (not re-enabled or duplicated)
+        assert_eq!(found.len(), 2, "unexpected rescan results: {:?}", keys);
+        assert!(keys.contains(&("codex", "acct-alice", "provider_removed")));
+        assert!(keys.contains(&("codex", "acct-bob", "provider_removed")));
+
+        // Rescan must not mutate config (removedProviders, hiddenAccounts, billing dates, tint).
+        let cfg_after_rescan = engine.get_config();
+        assert!(!provider_enabled(&cfg_after_rescan, "codex"));
+        assert_eq!(
+            cfg_after_rescan
+                .get("ui")
+                .and_then(|u| u.get("hiddenAccounts"))
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Now add ONLY acct-alice from removed provider codex:
+        // - codex is re-enabled and removed from removedProviders
+        // - cursor stays removed
+        // - acct-bob stays excluded via hiddenAccounts (not shown without permission)
+        // - tint, billing date, accountOrder, providerOrder, and antigravity hiddenAccount preserved!
+        let (cfg_after_add, changed) = engine
+            .prepare_add_account("codex", "acct-alice")
+            .unwrap();
+        assert!(changed);
+        assert!(provider_enabled(&cfg_after_add, "codex"));
+        assert!(!provider_enabled(&cfg_after_add, "cursor"));
+        let rem_provs: Vec<&str> = cfg_after_add
+            .get("ui")
+            .and_then(|u| u.get("removedProviders"))
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(rem_provs, vec!["cursor"]);
+        let hidden: Vec<&str> = cfg_after_add
+            .get("ui")
+            .and_then(|u| u.get("hiddenAccounts"))
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert!(hidden.contains(&"antigravity:ag-live@gmail.com"));
+        assert!(hidden.contains(&"codex:acct-bob"));
+        assert!(!hidden.contains(&"codex:acct-alice"));
+        assert_eq!(
+            cfg_after_add
+                .get("providers")
+                .and_then(|p| p.get("codex"))
+                .and_then(|c| c.get_str("tint")),
+            Some("#F59E0B")
+        );
+        assert_eq!(
+            cfg_after_add
+                .get("accountSubscriptions")
+                .and_then(|s| s.get("codex:acct-alice"))
+                .and_then(|c| c.get_str("dueDate")),
+            Some("2027-02-15")
+        );
+        assert_eq!(
+            cfg_after_add
+                .get("ui")
+                .and_then(|u| u.get("accountOrder"))
+                .and_then(|o| o.get("codex"))
+                .and_then(|a| a.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>(),
+            vec!["acct-bob", "acct-alice"]
+        );
+
+        // Now give Claude a valid unexpired credential -> rescan discovers Claude cleanly offline.
+        write_claude_auth(&tmp, "live@claude.ai", future_ms);
+        let r_claude = engine.rescan_available_accounts(Some(&snap));
+        let claude_items: Vec<&Json> = r_claude
+            .get("accounts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a.get_str("providerType") == Some("claude"))
+            .collect();
+        assert_eq!(claude_items.len(), 1);
+        assert_eq!(claude_items[0].get_str("email"), Some("live@claude.ai"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

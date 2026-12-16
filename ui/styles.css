@@ -602,4 +602,51 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 @media (max-width:315px) {
   .va-row:has(.va-ident) { flex-wrap:wrap }
   .va-row .va-actions { margin-left:auto }
+  .avail-row { padding:6px 7px }
+  .rescan-status { max-width:118px }
+  .btn-add-account { padding:3px 6px }
 }
+
+.settings-head-actions { display:flex; align-items:center; gap:6px; min-width:0 }
+.rescan-status { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:155px }
+.rescan-status.is-ok { color:var(--accent) }
+.rescan-status.is-error { color:var(--crit) }
+.btn-rescan { padding:4px 8px; gap:4px; font-size:11px; flex:none }
+.btn-rescan .glyph { width:12px; height:12px }
+.btn-rescan.is-loading .glyph { animation:spin .8s linear infinite }
+.available-accounts { margin-top:8px }
+.available-accounts-summary {
+  display:flex; align-items:center; justify-content:space-between; gap:6px;
+  padding:5px 8px; border-radius:8px; border:1px solid var(--line);
+  background:var(--surface); color:var(--secondary); font-size:11.5px; font-weight:560;
+  cursor:pointer; list-style:none;
+}
+.available-accounts-summary::-webkit-details-marker { display:none }
+.available-accounts-summary::before {
+  content:""; width:5px; height:5px; border-right:1.5px solid var(--muted);
+  border-bottom:1.5px solid var(--muted); transform:rotate(-45deg);
+  transition:transform 150ms var(--ease); flex:none; margin:0 2px;
+}
+.available-accounts[open] > .available-accounts-summary::before { transform:rotate(45deg) }
+.available-accounts-summary:hover { background:var(--hover); color:var(--text) }
+.available-accounts-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.available-accounts-count { font-size:11px; color:var(--muted); font-weight:500; flex:none }
+.available-accounts-list { margin-top:5px }
+.available-agents { margin:0; border-top:1px solid var(--line); padding:6px 8px }
+.available-agents > .available-accounts-summary { border:0; background:transparent; padding:3px 2px }
+.available-agents > .available-accounts-list { border-top:1px solid var(--line); margin-top:4px; padding-top:4px }
+.avail-row { display:flex; align-items:center; justify-content:space-between; gap:7px; padding:6px 10px; min-height:36px }
+.avail-row + .avail-row { border-top:1px solid var(--line) }
+.avail-left { display:flex; align-items:center; gap:7px; min-width:0; flex:1 }
+.avail-left .provider-logo { width:15px; height:15px; flex:none }
+.avail-ident { min-width:0; flex:1 }
+.avail-top { display:flex; align-items:center; gap:5px; min-width:0 }
+.avail-label { font-weight:560; font-size:11.5px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.avail-provider { font-size:10.5px; color:var(--muted); white-space:nowrap; flex:none }
+.avail-sub { display:block; font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.btn-add-account {
+  padding:4px 8px; gap:3px; font-size:11px; flex:none;
+  color:var(--accent); border-color:color-mix(in srgb, var(--accent) 28%, var(--edge)); background:var(--wash);
+}
+.btn-add-account .glyph { width:12px; height:12px }
+.btn-add-account:enabled:hover { background:var(--accent); color:var(--on-accent); box-shadow:none }

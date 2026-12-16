@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::core::account_registry::AccountRegistry;
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{now_ms, to_iso_string_json, to_timestamp_ms_json, to_timestamp_ms_str};
@@ -941,10 +942,12 @@ pub struct AntigravityProvider {
     pub cache_dir: PathBuf,
     pub home_dir: PathBuf,
     pub t3_root: PathBuf,
+    custom_home: bool,
 }
 
 impl AntigravityProvider {
     pub fn new(cache_dir: PathBuf, home_dir: Option<PathBuf>) -> Self {
+        let custom_home = home_dir.is_some();
         let home = home_dir.unwrap_or_else(crate::utils::home_dir);
         let t3_root = home
             .join(".t3")
@@ -955,6 +958,7 @@ impl AntigravityProvider {
             cache_dir,
             home_dir: home,
             t3_root,
+            custom_home,
         }
     }
 
@@ -2272,6 +2276,168 @@ impl AntigravityProvider {
             live_order.push(key.clone());
         }
         live_cards_by_key.insert(key, card);
+    }
+
+    /// Discover currently authenticated local Antigravity accounts for manual rescanning.
+    /// Inspects live IDE hubs and unexpired T3 Code tokens without reading cached snapshots
+    /// or filtering out dismissed accounts.
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_key: HashMap<String, DiscoveredLocalAccount> = HashMap::new();
+
+        let t3_accounts = self.discover_t3_antigravity_tokens();
+        let valid_t3_emails: HashSet<String> = t3_accounts
+            .iter()
+            .filter(|a| a.exp_ms == 0 || a.exp_ms > now)
+            .map(|a| a.email.clone())
+            .collect();
+
+        let push_hit = |hit: &FetchHit,
+                        order: &mut Vec<String>,
+                        by_key: &mut HashMap<String, DiscoveredLocalAccount>| {
+            let user_status = hit.user.get("userStatus");
+            let raw_email = user_status
+                .and_then(|u| non_empty_str(u.get_str("email")))
+                .map(|e| e.to_ascii_lowercase());
+            let raw_name = user_status.and_then(|u| non_empty_str(u.get_str("name")));
+            let key = raw_email.clone().unwrap_or_else(|| "default".to_string());
+            if by_key.contains_key(&key) {
+                return;
+            }
+            let in_t3 = key != "default" && valid_t3_emails.contains(&key);
+            let source_label = if in_t3 {
+                "IDE + T3"
+            } else if hit.source == "headless_rpc" {
+                "Headless"
+            } else {
+                "IDE"
+            };
+            let label = format_account_handle(raw_email.as_deref(), raw_name, "Google");
+            order.push(key.clone());
+            by_key.insert(
+                key.clone(),
+                DiscoveredLocalAccount {
+                    provider_type: "antigravity".to_string(),
+                    account_key: key,
+                    email: raw_email,
+                    label,
+                    source_label: source_label.to_string(),
+                },
+            );
+        };
+
+        if !self.custom_home {
+            let live_hubs = self.find_live_daemon_hubs();
+            if !live_hubs.is_empty() {
+                let hubs_slice = &live_hubs[..live_hubs.len().min(8)];
+                let results: Vec<Option<FetchHit>> = thread::scope(|s| {
+                    let handles: Vec<_> = hubs_slice
+                        .iter()
+                        .map(|h| s.spawn(move || Self::query_hub(h, false)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().ok().flatten())
+                        .collect()
+                });
+                for hit in results.into_iter().flatten() {
+                    push_hit(&hit, &mut order, &mut by_key);
+                }
+            }
+
+            if by_key.is_empty() {
+                for p in self.find_running_process_fallback() {
+                    if p.http_port.is_some() {
+                        if let Some(hit) = Self::query_hub(&p, false) {
+                            push_hit(&hit, &mut order, &mut by_key);
+                        }
+                    }
+                }
+            }
+
+            if by_key.is_empty()
+                && valid_t3_emails.is_empty()
+                && (!self.get_daemon_dirs().is_empty()
+                    || self.find_language_server_binary().is_some())
+            {
+                if let Some(headless) = self.fetch_headless() {
+                    push_hit(&headless, &mut order, &mut by_key);
+                }
+            }
+        }
+
+        // Also inspect standalone Antigravity CLI OAuth token if present and unexpired.
+        let cli_tok_path = self
+            .home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        if let Some(parsed) = read_json_safe(&cli_tok_path) {
+            let email = parsed
+                .get_str("id_token_email")
+                .or_else(|| parsed.get_str("email"))
+                .map(str::trim)
+                .filter(|s| s.contains('@'))
+                .map(|s| s.to_ascii_lowercase());
+            let access_token = parsed
+                .get("token")
+                .and_then(|t| t.get_str("access_token"))
+                .or_else(|| parsed.get_str("access_token"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let exp_ms = parsed
+                .get("token")
+                .and_then(|t| t.get("expiry").or_else(|| t.get("expiry_date")))
+                .and_then(to_timestamp_ms_json)
+                .unwrap_or(0);
+            if let (Some(norm_email), Some(_)) = (email, access_token) {
+                if (exp_ms == 0 || exp_ms > now) && !by_key.contains_key(&norm_email) {
+                    let source_label = if valid_t3_emails.contains(&norm_email) {
+                        "CLI + T3"
+                    } else {
+                        "CLI"
+                    };
+                    let label = format_account_handle(Some(&norm_email), None, "Google");
+                    order.push(norm_email.clone());
+                    by_key.insert(
+                        norm_email.clone(),
+                        DiscoveredLocalAccount {
+                            provider_type: "antigravity".to_string(),
+                            account_key: norm_email.clone(),
+                            email: Some(norm_email),
+                            label,
+                            source_label: source_label.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
+        for acct in &t3_accounts {
+            if acct.exp_ms > 0 && acct.exp_ms <= now {
+                continue;
+            }
+            if by_key.contains_key(&acct.email) {
+                continue;
+            }
+            let label = format_account_handle(Some(&acct.email), None, "Google");
+            order.push(acct.email.clone());
+            by_key.insert(
+                acct.email.clone(),
+                DiscoveredLocalAccount {
+                    provider_type: "antigravity".to_string(),
+                    account_key: acct.email.clone(),
+                    email: Some(acct.email.clone()),
+                    label,
+                    source_label: "T3 Code".to_string(),
+                },
+            );
+        }
+
+        order
+            .into_iter()
+            .filter_map(|k| by_key.remove(&k))
+            .collect()
     }
 
     pub fn fetch_all(

@@ -77,6 +77,28 @@
       check(els.settingsBody.clientHeight > 230, 'clipped controls');
       check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'horizontal overflow ' + tab.textContent);
       await capture(tab.dataset.settingsTab);
+      if (tab.dataset.settingsTab === 'accounts') {
+        const rescanBtn = document.getElementById('btn-account-rescan');
+        const availBox = document.getElementById('available-accounts');
+        check(rescanBtn && rescanBtn.offsetWidth > 0, 'accounts rescan button');
+        check(availBox.hidden, 'available accounts hidden before scan');
+        rescanBtn.click();
+        for (let t = 0; state.rescanning && t < 50; t++) await sleep(25);
+        await sleep(80);
+        check(!availBox.hidden && availBox.open, 'available accounts revealed after scan');
+        check(document.getElementById('rescan-status').textContent.includes('1 account found'), 'rescan inline status');
+        check(availBox.querySelectorAll('.avail-row').length === 1, 'available account row');
+        check(availBox.querySelector('.acct-email-blur'), 'available account privacy masking');
+        // Second rescan must never duplicate rows.
+        rescanBtn.click();
+        for (let t = 0; state.rescanning && t < 50; t++) await sleep(25);
+        await sleep(80);
+        check(availBox.querySelectorAll('.avail-row').length === 1, 'rescan deduplication');
+        // Clear mock available state before proceeding to height checks.
+        state.availableAccounts = [];
+        renderAvailableAccounts();
+        showRescanStatus('');
+      }
       if (tab.dataset.settingsTab === 'about') {
         check(els.checkUpdates.closest('#tab-pane-about'), 'update preferences in About');
         const notes = document.getElementById('release-notes');
@@ -125,6 +147,22 @@
     document.getElementById('btn-settings-close').click();
     await waitForHeight(compact);
     check(Math.abs(innerHeight - compact) <= 2, 'restore compact view ' + compact + ' -> ' + innerHeight);
+    // Verify empty-state recovery when all accounts are removed, plus Rescan -> Add restoration.
+    state.snapshot = { providers: [], accounts: [], removedAccounts: [{ providerType: 'codex', accountKey: 'acct-demo' }] };
+    renderProviders();
+    check(!els.emptyState.hidden && els.emptyState.querySelector('.state-title').textContent === 'No visible accounts', 'empty state removed recovery');
+    check(els.btnEmptyRetry.textContent === 'Rescan', 'empty state rescan cta');
+    els.btnEmptyRetry.click();
+    for (let t = 0; state.rescanning && t < 50; t++) await sleep(25);
+    await sleep(80);
+    check(state.settingsOpen && state.activeSettingsTab === 'accounts', 'empty rescan opens accounts');
+    const addBtn = document.querySelector('#available-accounts-list .btn-add-account');
+    check(addBtn && !document.getElementById('available-accounts').hidden, 'available account add button');
+    addBtn.click();
+    for (let t = 0; state.addingAccountKey && t < 50; t++) await sleep(25);
+    await sleep(120);
+    check(document.getElementById('available-accounts').hidden, 'available accounts collapses after add');
+    check(state.snapshot.providers.some(p => p.accountKey === 'acct-demo'), 'account restored to snapshot');
     report(true, [window.usageWatch.platform, innerWidth, start, expanded, innerHeight]);
   } catch (e) {
     report(false, String(e));

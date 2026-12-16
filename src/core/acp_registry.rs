@@ -659,11 +659,43 @@ impl AcpRegistry {
             }
         }
 
-        let reg_agents = reg
+        let mut reg_agents = reg
             .get("agents")
             .and_then(|a| a.as_array())
             .map(|a| a.to_vec())
             .unwrap_or_default();
+
+        // When offline with no cached registry, fall back to built-in local agent hints
+        // so installed CLI harnesses and removed agents can still be rediscovered.
+        if reg_agents.is_empty() {
+            reg_agents = AGENT_HINTS
+                .iter()
+                .map(|hint| {
+                    let display = hint
+                        .id
+                        .strip_suffix("-acp")
+                        .unwrap_or(hint.id)
+                        .split('-')
+                        .map(|part| {
+                            let mut chars = part.chars();
+                            match chars.next() {
+                                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    json_obj! {
+                        "id" => hint.id,
+                        "name" => display,
+                        "version" => "",
+                        "description" => "",
+                        "icon" => "",
+                        "distribution" => Json::object(),
+                    }
+                })
+                .collect();
+        }
 
         let search_dirs = get_search_dirs();
         let mut detected: Vec<Json> = Vec::new();
@@ -833,6 +865,12 @@ impl AcpRegistry {
             return Vec::new();
         };
         let enabled_map = cfg.get("acp").and_then(|a| a.get("enabledAgents"));
+        let removed_agents: HashSet<&str> = cfg
+            .get("ui")
+            .and_then(|u| u.get("removedAgents"))
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
         let now = now_ms();
         let mut cards = Vec::new();
 
@@ -844,7 +882,7 @@ impl AcpRegistry {
             let Some(id) = agent.get_str("id") else {
                 continue;
             };
-            if enabled_map.and_then(|m| m.get_bool(id)) != Some(true) {
+            if removed_agents.contains(id) || enabled_map.and_then(|m| m.get_bool(id)) != Some(true) {
                 continue;
             }
 
@@ -1060,6 +1098,21 @@ mod tests {
         assert!(detail.contains("Model: anthropic/claude-sonnet"));
         assert!(detail.contains("ACP v1 · 2 caps"));
         assert!(detail.contains("v2.4.4"));
+
+        // Removed ACP agent stays excluded from dashboard cards even if enabledAgents still has true.
+        let cfg_removed = json_obj! {
+            "ui" => json_obj! {
+                "removedAgents" => vec![Json::from("opencode")],
+            },
+            "acp" => json_obj! {
+                "enabledAgents" => json_obj! {
+                    "opencode" => true,
+                },
+            },
+        };
+        assert!(reg
+            .build_discovered_provider_cards(&cfg_removed, &mut icons)
+            .is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

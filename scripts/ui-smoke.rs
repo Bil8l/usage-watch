@@ -45,6 +45,35 @@ fn main() {
                             "snapshot" => json_obj! { "providers" => Json::array() }
                         },
                         "analytics:consent" => Json::Bool(true),
+                        "account:rescan" => json_obj! {
+                            "scannedAt" => 1_797_163_200_000i64,
+                            "accounts" => vec![json_obj! {
+                                "providerType" => "codex",
+                                "accountKey" => "acct-demo",
+                                "email" => "demo@example.com",
+                                "label" => "demo",
+                                "alias" => "",
+                                "sourceLabel" => "Codex CLI",
+                                "reason" => "removed",
+                                "providerRemoved" => false,
+                                "providerDisabled" => false,
+                            }],
+                        },
+                        "account:add" | "account:restore" => {
+                            let update = Json::parse(r#"{
+                                "type":"event","channel":"quota:update","data":{"providers":[{
+                                    "id":"codex","providerType":"codex","accountKey":"acct-demo",
+                                    "accountEmail":"demo@example.com","accountLabel":"demo",
+                                    "name":"ChatGPT / Codex","status":"live",
+                                    "sections":[{"id":"usage","buckets":[
+                                        {"label":"5 hours","remainingPct":63,"usedPct":37},
+                                        {"label":"Weekly","remainingPct":82,"usedPct":18}
+                                    ]}]
+                                }],"accounts":[{"providerType":"codex","accountKey":"acct-demo","email":"demo@example.com","alias":"","sourceLabel":"Codex CLI"}]}
+                            }"#).unwrap();
+                            win.post_web_json(&update);
+                            json_obj! { "ok" => true }
+                        }
                         "quota:refresh" => {
                             let update = Json::parse(r#"{
                                 "type":"event","channel":"quota:update","data":{"providers":[{

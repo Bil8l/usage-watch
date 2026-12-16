@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use std::os::windows::process::CommandExt;
 
 use crate::core::account_registry::AccountRegistry;
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::core::subscription::compute_monthly_anniversary_window;
 use crate::json::Json;
 use crate::json_obj;
@@ -32,8 +33,8 @@ use crate::time::{
     format_duration_ms, now_ms, to_iso_string_json, to_timestamp_ms_json, to_timestamp_ms_str,
 };
 use crate::utils::{
-    clamp_pct, clear_backoff, format_account_handle, home_dir, parse_retry_after, read_backoff,
-    read_json_safe, sanitize_https_url, slugify, write_json_safe, BackoffState,
+    clamp_pct, clear_backoff, format_account_handle, home_dir, is_jwt_expired, parse_retry_after,
+    read_backoff, read_json_safe, sanitize_https_url, slugify, write_json_safe, BackoffState,
 };
 use crate::platform::crypto::{
     aes_128_cbc_decrypt, aes_256_gcm_decrypt, base64_decode, pbkdf2_hmac_sha1,
@@ -690,6 +691,76 @@ impl ClaudeProvider {
         })
     }
 
+    fn read_local_oauth_account(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let cfg = read_json_safe(&self.effective_home().join(".claude.json"))?;
+        let acct = cfg.get("oauthAccount").filter(|v| v.is_object())?;
+        let email = non_empty_str(acct.get_str("emailAddress"))
+            .or_else(|| non_empty_str(acct.get_str("email")))
+            .map(String::from);
+        let uuid = non_empty_str(acct.get_str("accountUuid"))
+            .or_else(|| non_empty_str(acct.get_str("uuid")))
+            .map(String::from);
+        let name = non_empty_str(acct.get_str("displayName"))
+            .or_else(|| non_empty_str(acct.get_str("fullName")))
+            .map(String::from);
+        if email.is_none() && uuid.is_none() && name.is_none() {
+            return None;
+        }
+        Some((email, uuid, name))
+    }
+
+    /// Discover currently authenticated local Claude session for manual rescanning.
+    /// Requires a live, non-expired local credential and never mistakes cached usage
+    /// or cached profiles alone for an authenticated session.
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        let Some(auth) = self.resolve_auth() else {
+            return Vec::new();
+        };
+        if auth.expired || is_jwt_expired(&auth.token, now) {
+            return Vec::new();
+        }
+
+        let (mut email, mut uuid, mut name) = self
+            .read_local_oauth_account()
+            .unwrap_or((None, None, None));
+
+        if email.is_none() && uuid.is_none() {
+            if let Some(prof) = read_json_safe(&self.profile_cache_path).and_then(|c| c.get("data").cloned()) {
+                if let Some(acct) = prof.get("account") {
+                    email = non_empty_str(acct.get_str("email")).map(String::from);
+                    uuid = non_empty_str(acct.get_str("uuid")).map(String::from);
+                    if name.is_none() {
+                        name = non_empty_str(acct.get_str("display_name"))
+                            .or_else(|| non_empty_str(acct.get_str("full_name")))
+                            .map(String::from);
+                    }
+                }
+            }
+        }
+
+        let account_key = email
+            .as_deref()
+            .map(|e| e.to_ascii_lowercase())
+            .or_else(|| uuid.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let label = format_account_handle(email.as_deref(), name.as_deref(), "Claude");
+        let source_label = if self.explicit_token.is_some() {
+            "Config"
+        } else if auth.plan == "Desktop" {
+            "Claude Desktop"
+        } else {
+            "Claude CLI"
+        };
+
+        vec![DiscoveredLocalAccount {
+            provider_type: "claude".to_string(),
+            account_key,
+            email,
+            label,
+            source_label: source_label.to_string(),
+        }]
+    }
+
     fn resolve_auth(&self) -> Option<AuthCredential> {
         if let Some(ref tok) = self.explicit_token {
             return Some(AuthCredential {
@@ -1306,6 +1377,22 @@ impl ClaudeProvider {
         card
     }
 
+    fn remember_live_account(registry: &mut AccountRegistry, card: &Json, now: i64) {
+        let Some(account_key) = non_empty_str(card.get_str("accountKey")) else {
+            return;
+        };
+        if account_key == "default" {
+            return;
+        }
+        let patch = json_obj! {
+            "accountId" => card.get("accountId").cloned().unwrap_or(Json::Null),
+            "email" => card.get("accountEmail").cloned().unwrap_or(Json::Null),
+            "sourceLabel" => card.get_str("accountSource").unwrap_or("Claude"),
+            "isActiveNow" => true,
+        };
+        registry.upsert("claude", account_key, patch, now);
+    }
+
     pub fn fetch(&self, registry: &mut AccountRegistry, force: bool) -> Option<Json> {
         let now = now_ms();
         let cached = read_json_safe(&self.cache_path);
@@ -1340,7 +1427,11 @@ impl ClaudeProvider {
                         "source" => non_empty_str(c.get_str("source")).unwrap_or("cli_control"),
                         "alias" => alias,
                     };
-                    return Self::normalize(data, profile_early.as_ref(), &meta, now);
+                    let card = Self::normalize(data, profile_early.as_ref(), &meta, now);
+                    if let Some(ref c) = card {
+                        Self::remember_live_account(registry, c, now);
+                    }
+                    return card;
                 }
             }
         }
@@ -1364,7 +1455,11 @@ impl ClaudeProvider {
                     "source" => "cli_control",
                     "alias" => alias,
                 };
-                return Self::normalize(&cli_res.data, profile_early.as_ref(), &meta, now);
+                let card = Self::normalize(&cli_res.data, profile_early.as_ref(), &meta, now);
+                if let Some(ref c) = card {
+                    Self::remember_live_account(registry, c, now);
+                }
+                return card;
             }
         }
 
@@ -1438,7 +1533,11 @@ impl ClaudeProvider {
                     "source" => "oauth_api",
                     "alias" => alias,
                 };
-                return Self::normalize(&json, profile_early.as_ref(), &meta, now);
+                let card = Self::normalize(&json, profile_early.as_ref(), &meta, now);
+                if let Some(ref c) = card {
+                    Self::remember_live_account(registry, c, now);
+                }
+                return card;
             }
         }
 

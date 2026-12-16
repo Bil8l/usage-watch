@@ -224,6 +224,26 @@ pub fn decode_jwt_payload(token: &str) -> Option<Json> {
     }
 }
 
+/// Returns `true` when `token` is a JWT with a numeric `exp` claim that has
+/// already passed at `now_ms`. Non-JWT tokens or JWTs without `exp` return `false`.
+pub fn is_jwt_expired(token: &str, now_ms: i64) -> bool {
+    let Some(payload) = decode_jwt_payload(token) else {
+        return false;
+    };
+    let Some(exp) = payload.get_f64("exp") else {
+        return false;
+    };
+    if !exp.is_finite() || exp <= 0.0 {
+        return false;
+    }
+    let exp_ms = if exp > 1_000_000_000_000.0 {
+        exp as i64
+    } else {
+        (exp * 1000.0) as i64
+    };
+    exp_ms <= now_ms
+}
+
 pub fn sanitize_https_url(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() || s.len() > 2048 {

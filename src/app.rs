@@ -939,26 +939,70 @@ fn handle_invoke(
             state.send_reply(win, id, true, json_obj! { "ok" => true }, None);
         }
 
-        "account:restore" => {
+        "account:rescan" => {
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let snap = st.latest_snapshot.lock().unwrap().clone();
+                let res = st.engine.rescan_available_accounts(snap.as_ref());
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
+        "account:add" | "account:restore" => {
             let ptype = args.get_str("providerType").unwrap_or("").to_string();
             let akey = args.get_str("accountKey").unwrap_or("").to_string();
-            let ok = state.engine.restore_account(&ptype, &akey);
-            if !ok {
+            let Some((next_cfg, cfg_changed)) = state.engine.prepare_add_account(&ptype, &akey) else {
                 state.send_reply(win, id, true, json_obj! { "ok" => false }, None);
                 return;
+            };
+            if cfg_changed {
+                state.send_event(win, "config:updated", renderer_config(&next_cfg));
             }
             let _ = publish_snapshot(state, win_handle, None);
             let st = state.clone();
             let wh = win_handle.clone();
             std::thread::spawn(move || {
-                let _ = run_poll(
-                    &st,
-                    &wh,
-                    PollOpts {
-                        force: true,
-                        refresh_antigravity: true,
-                    },
-                );
+                let has_snap = st.latest_snapshot.lock().unwrap().is_some();
+                if has_snap {
+                    push_event_async(&st, &wh, "quota:loading", Json::Bool(true));
+                    let new_cards = st.engine.poll_subset(
+                        &[ptype.clone()],
+                        PollOpts {
+                            force: true,
+                            refresh_antigravity: true,
+                        },
+                    );
+                    {
+                        let mut guard = st.latest_snapshot.lock().unwrap();
+                        if let Some(ref mut snap) = *guard {
+                            if let Some(provs) =
+                                snap.get_mut("providers").and_then(|v| v.as_array_mut())
+                            {
+                                provs.retain(|p| {
+                                    let pt = p
+                                        .get_str("providerType")
+                                        .or_else(|| p.get_str("id"))
+                                        .unwrap_or("");
+                                    pt != ptype
+                                });
+                                provs.extend(new_cards);
+                            }
+                            snap.set("updatedAt", Json::from(now_ms()));
+                        }
+                    }
+                    let _ = publish_snapshot(&st, &wh, None);
+                    push_event_async(&st, &wh, "quota:loading", Json::Bool(false));
+                } else {
+                    let _ = run_poll(
+                        &st,
+                        &wh,
+                        PollOpts {
+                            force: true,
+                            refresh_antigravity: true,
+                        },
+                    );
+                }
                 push_reply_async(&st, &wh, id, true, json_obj! { "ok" => true }, None);
             });
         }

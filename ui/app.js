@@ -33,12 +33,17 @@ let state = {
   claimStatus: {}, // { [providerId]: { busy, ok, message, fallbackUrl } }
   probingAgent: null,
   discovering: false,
+  rescanning: false,
+  availableAccounts: [],
+  addingAccountKey: null,
   retrying: false,
   refreshFailed: false,
   loading: false
 };
 
 let savedToastTimer = null;
+let rescanStatusTimer = null;
+let acpScanStatusTimer = null;
 let opacityDebounceTimer = null;
 let autoFitFrame = null;
 let lastFittedHeight = null;
@@ -112,6 +117,11 @@ const els = {
   checkLogin: document.getElementById('check-login'),
   providerToggles: document.getElementById('provider-toggles'),
   providerTintDrawer: document.getElementById('provider-tint-drawer'),
+  btnAccountRescan: document.getElementById('btn-account-rescan'),
+  rescanStatus: document.getElementById('rescan-status'),
+  availableAccounts: document.getElementById('available-accounts'),
+  availableAccountsCount: document.getElementById('available-accounts-count'),
+  availableAccountsList: document.getElementById('available-accounts-list'),
   accountsMatrix: document.getElementById('accounts-matrix'),
   updateBanner: document.getElementById('update-banner'),
   updateBannerText: document.getElementById('update-banner-text'),
@@ -124,8 +134,12 @@ const els = {
   updaterSettingsMsg: document.getElementById('updater-settings-msg'),
   btnSettingsUpdate: document.getElementById('btn-settings-update'),
   btnAcpDiscover: document.getElementById('btn-acp-discover'),
+  acpScanStatus: document.getElementById('acp-scan-status'),
   acpSummary: document.getElementById('acp-summary'),
-  acpList: document.getElementById('acp-list')
+  acpList: document.getElementById('acp-list'),
+  removedAgents: document.getElementById('removed-agents'),
+  removedAgentsCount: document.getElementById('removed-agents-count'),
+  removedAgentsList: document.getElementById('removed-agents-list')
 };
 
 function flashSaved() {
@@ -633,6 +647,235 @@ function wireManagement() {
 }
 
 
+function showRescanStatus(message, tone = '') {
+  if (!els.rescanStatus) return;
+  if (rescanStatusTimer) {
+    clearTimeout(rescanStatusTimer);
+    rescanStatusTimer = null;
+  }
+  els.rescanStatus.classList.remove('is-ok', 'is-error');
+  if (!message) {
+    els.rescanStatus.textContent = '';
+    els.rescanStatus.hidden = true;
+    return;
+  }
+  els.rescanStatus.textContent = message;
+  if (tone === 'ok') els.rescanStatus.classList.add('is-ok');
+  else if (tone === 'error') els.rescanStatus.classList.add('is-error');
+  els.rescanStatus.hidden = false;
+  rescanStatusTimer = setTimeout(() => {
+    rescanStatusTimer = null;
+    if (els.rescanStatus) {
+      els.rescanStatus.hidden = true;
+      els.rescanStatus.textContent = '';
+    }
+  }, 4500);
+}
+
+function showAcpScanStatus(message, tone = '') {
+  if (!els.acpScanStatus) return;
+  if (acpScanStatusTimer) {
+    clearTimeout(acpScanStatusTimer);
+    acpScanStatusTimer = null;
+  }
+  els.acpScanStatus.classList.remove('is-ok', 'is-error');
+  if (!message) {
+    els.acpScanStatus.textContent = '';
+    els.acpScanStatus.hidden = true;
+    return;
+  }
+  els.acpScanStatus.textContent = message;
+  if (tone === 'ok') els.acpScanStatus.classList.add('is-ok');
+  else if (tone === 'error') els.acpScanStatus.classList.add('is-error');
+  els.acpScanStatus.hidden = false;
+  acpScanStatusTimer = setTimeout(() => {
+    acpScanStatusTimer = null;
+    if (els.acpScanStatus) {
+      els.acpScanStatus.hidden = true;
+      els.acpScanStatus.textContent = '';
+    }
+  }, 4500);
+}
+
+function isAccountCurrentlyVisible(providerType, accountKey) {
+  if (!state.config) return false;
+  const removed = new Set(state.config.ui?.removedProviders || []);
+  if (removed.has(providerType) || state.config.providers?.[providerType]?.enabled === false) return false;
+  const hidden = new Set(state.config.ui?.hiddenAccounts || []);
+  if (accountKey && hidden.has(`${providerType}:${accountKey}`)) return false;
+  return (state.snapshot?.providers || []).some(p => {
+    const pt = p.providerType || p.id;
+    if (pt !== providerType) return false;
+    return p.accountKey ? p.accountKey === accountKey : accountKey === 'default';
+  });
+}
+
+function syncRescanButton() {
+  if (!els.btnAccountRescan) return;
+  els.btnAccountRescan.disabled = state.rescanning;
+  els.btnAccountRescan.classList.toggle('is-loading', state.rescanning);
+  els.btnAccountRescan.setAttribute('aria-busy', String(state.rescanning));
+  const label = els.btnAccountRescan.querySelector('span');
+  if (label) label.textContent = state.rescanning ? 'Scanning…' : 'Rescan';
+}
+
+function renderAvailableAccounts() {
+  if (!els.availableAccounts || !els.availableAccountsList) return;
+  const seen = new Set();
+  const filtered = [];
+  for (const item of state.availableAccounts) {
+    if (!item?.providerType || !item?.accountKey) continue;
+    const key = `${item.providerType}:${item.accountKey}`;
+    if (seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
+    seen.add(key);
+    filtered.push(item);
+  }
+  state.availableAccounts = filtered;
+
+  els.availableAccounts.hidden = filtered.length === 0;
+  if (els.availableAccountsCount) {
+    els.availableAccountsCount.textContent = filtered.length ? String(filtered.length) : '';
+  }
+  els.availableAccountsList.textContent = '';
+  if (filtered.length === 0) {
+    els.availableAccounts.open = false;
+    return;
+  }
+
+  for (const item of filtered) {
+    const provDef = AUTO_PROVIDERS.find(p => p.id === item.providerType);
+    const provShort = provDef?.shortLabel || provDef?.label || item.providerType;
+    const provFull = provDef?.label || provShort;
+    const itemKey = `${item.providerType}:${item.accountKey}`;
+    const isAdding = state.addingAccountKey === itemKey;
+
+    const row = document.createElement('div');
+    row.className = 'avail-row';
+    row.dataset.providerType = item.providerType;
+    row.dataset.accountKey = item.accountKey;
+
+    const left = document.createElement('div');
+    left.className = 'avail-left';
+    left.appendChild(providerMark(item.providerType));
+
+    const ident = document.createElement('div');
+    ident.className = 'avail-ident';
+
+    const top = document.createElement('div');
+    top.className = 'avail-top';
+    const primaryText = item.alias || item.label || item.email?.split('@')[0] || provShort;
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'avail-label';
+    labelSpan.textContent = primaryText;
+    top.appendChild(labelSpan);
+
+    const sameAsProvider = primaryText.toLowerCase() === provShort.toLowerCase()
+      || primaryText.toLowerCase() === provFull.toLowerCase();
+    if (!sameAsProvider) {
+      const provSpan = document.createElement('span');
+      provSpan.className = 'avail-provider';
+      provSpan.textContent = provShort;
+      top.appendChild(provSpan);
+    }
+    ident.appendChild(top);
+
+    if (item.email) {
+      const emailSpan = document.createElement('span');
+      emailSpan.className = 'acct-email-blur va-email';
+      emailSpan.textContent = item.email;
+      emailSpan.dataset.tip = 'Hover or click to reveal';
+      emailSpan.addEventListener('click', () => {
+        emailSpan.classList.toggle('is-revealed');
+      });
+      ident.appendChild(emailSpan);
+    } else if (item.sourceLabel && item.sourceLabel.toLowerCase() !== primaryText.toLowerCase()) {
+      const subSpan = document.createElement('span');
+      subSpan.className = 'avail-sub';
+      subSpan.textContent = item.sourceLabel;
+      ident.appendChild(subSpan);
+    }
+
+    left.appendChild(ident);
+    row.appendChild(left);
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn-discover btn-add-account';
+    addBtn.disabled = isAdding;
+    addBtn.setAttribute('aria-label', `Add ${primaryText} (${provFull})`);
+    addBtn.dataset.tip = `Add ${primaryText} to dashboard`;
+    if (isAdding) {
+      addBtn.textContent = 'Adding…';
+    } else {
+      addBtn.append(glyph('plus', 12), document.createTextNode('Add'));
+    }
+    addBtn.addEventListener('click', () => addAvailableAccount(item));
+    row.appendChild(addBtn);
+
+    els.availableAccountsList.appendChild(row);
+  }
+}
+
+async function addAvailableAccount(item) {
+  const key = `${item.providerType}:${item.accountKey}`;
+  if (state.addingAccountKey) return;
+  state.addingAccountKey = key;
+  renderAvailableAccounts();
+  try {
+    const res = await window.usageWatch.addAccount(item.providerType, item.accountKey);
+    if (!res?.ok) throw new Error('Could not restore account');
+    state.availableAccounts = state.availableAccounts.filter(
+      a => !(a.providerType === item.providerType && a.accountKey === item.accountKey)
+    );
+    showRescanStatus('');
+    flashSaved();
+  } catch {
+    showRescanStatus('Could not add account', 'error');
+  } finally {
+    state.addingAccountKey = null;
+    renderAvailableAccounts();
+    if (state.settingsOpen && state.config) {
+      lastSettingsKey = null;
+      applyConfigToDom(state.config);
+      fitSettings();
+    }
+  }
+}
+
+async function runAccountRescan() {
+  if (state.rescanning) return;
+  state.rescanning = true;
+  syncRescanButton();
+  showRescanStatus('');
+  try {
+    const res = await window.usageWatch.rescanAccounts();
+    const raw = Array.isArray(res?.accounts) ? res.accounts : [];
+    const seen = new Set();
+    const next = [];
+    for (const item of raw) {
+      if (!item?.providerType || !item?.accountKey) continue;
+      const key = `${item.providerType}:${item.accountKey}`;
+      if (seen.has(key) || isAccountCurrentlyVisible(item.providerType, item.accountKey)) continue;
+      seen.add(key);
+      next.push(item);
+    }
+    state.availableAccounts = next;
+    renderAvailableAccounts();
+    if (next.length > 0) {
+      if (els.availableAccounts) els.availableAccounts.open = true;
+      showRescanStatus(next.length === 1 ? '1 account found' : `${next.length} accounts found`, 'ok');
+    } else {
+      showRescanStatus('No new accounts found');
+    }
+  } catch {
+    showRescanStatus('Rescan failed', 'error');
+  } finally {
+    state.rescanning = false;
+    syncRescanButton();
+    if (state.settingsOpen) fitSettings();
+  }
+}
+
 function renderAccountsMatrix(cfg) {
   if (!els.accountsMatrix) return;
   els.accountsMatrix.textContent = '';
@@ -665,11 +908,6 @@ function renderAccountsMatrix(cfg) {
     }
     const controls = document.createElement('div');
     controls.className = 'va-actions';
-    if (removedFor(p.id).length) {
-      const restore = actionButton('Reconnect account', 'refresh-cw', 'va-replace',
-        () => openManagement('restore', p));
-      controls.appendChild(restore);
-    }
     if (provAccounts.length) addAccountActions(controls, p);
     if (controls.childElementCount) groupHead.appendChild(controls);
     groupWrap.appendChild(groupHead);
@@ -789,7 +1027,7 @@ function renderAccountsMatrix(cfg) {
       const singleLabel = document.createElement('span');
       singleLabel.className = 'va-single-label';
       singleLabel.textContent = liveProv?.accountLabel || liveProv?.plan ||
-        (liveProv ? 'Connected account' : removedFor(p.id).length ? 'No accounts connected' : 'No session detected');
+        (liveProv ? 'Connected account' : removedFor(p.id).length ? 'No accounts added · click Rescan' : 'No session detected');
       ident.appendChild(singleLabel);
       row.appendChild(ident);
 
@@ -867,8 +1105,51 @@ function renderAcpSection() {
   const all = Array.isArray(disc.detected) ? disc.detected : [];
   const removed = new Set(state.config?.ui?.removedAgents || []);
   const detected = all.filter(agent => !removed.has(agent.id));
-  restoreList('removed-agents', all.filter(agent => removed.has(agent.id)),
-    agent => changeList('removedAgents', agent.id, false));
+  const removedDetected = all.filter(agent => removed.has(agent.id));
+  if (els.removedAgents && els.removedAgentsList) {
+    els.removedAgents.hidden = removedDetected.length === 0;
+    if (els.removedAgentsCount) {
+      els.removedAgentsCount.textContent = removedDetected.length ? String(removedDetected.length) : '';
+    }
+    els.removedAgentsList.textContent = '';
+    if (removedDetected.length === 0) {
+      els.removedAgents.open = false;
+    } else {
+      for (const agent of removedDetected) {
+        const row = document.createElement('div');
+        row.className = 'avail-row';
+        const left = document.createElement('div');
+        left.className = 'avail-left';
+        left.appendChild(providerMark(agent.builtinProviderId || `acp:${agent.id}`));
+        const ident = document.createElement('div');
+        ident.className = 'avail-ident';
+        const lbl = document.createElement('span');
+        lbl.className = 'avail-label';
+        lbl.textContent = agent.name || agent.id;
+        ident.appendChild(lbl);
+        if (agent.localVersion) {
+          const sub = document.createElement('span');
+          sub.className = 'avail-sub';
+          sub.textContent = `v${agent.localVersion}`;
+          ident.appendChild(sub);
+        }
+        left.appendChild(ident);
+        row.appendChild(left);
+
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn-discover btn-add-account';
+        addBtn.setAttribute('aria-label', `Add ${agent.name || agent.id}`);
+        addBtn.append(glyph('plus', 12), document.createTextNode('Add'));
+        addBtn.addEventListener('click', () => {
+          changeList('removedAgents', agent.id, false,
+            agent.builtinProviderId ? {} : providerPatch('acp:' + agent.id, true));
+        });
+        row.appendChild(addBtn);
+        els.removedAgentsList.appendChild(row);
+      }
+    }
+  }
   const regCount = disc.registryCount || 0;
   els.acpSummary.textContent = `${regCount} agents in ACP Registry · ${detected.length} detected locally`;
 
@@ -1099,8 +1380,10 @@ function applyConfigToDom(cfg) {
     }
   }
 
+  renderAvailableAccounts();
   renderAccountsMatrix(cfg);
   renderAcpSection();
+  syncRescanButton();
   if (focusLabel) {
     const target = Array.from(els.settingsView.querySelectorAll('button[aria-label]'))
       .find(btn => btn.getAttribute('aria-label') === focusLabel);
@@ -2304,6 +2587,12 @@ function attachInlineProviderRename(parentEl, nameEl, providerType, defaultName)
   return startProviderRename;
 }
 
+function isEmptyRecoveryMode() {
+  const enabled = AUTO_PROVIDERS.filter(p => state.config?.providers?.[p.id]?.enabled !== false);
+  const hasRemoved = (state.snapshot?.removedAccounts || []).length > 0 || state.availableAccounts.length > 0;
+  return enabled.length === 0 || hasRemoved;
+}
+
 function renderEmptyState() {
   if (state.snapshot?.providers?.length && state.snapshot.providers.every(p =>
     p.accountKey && state.config.ui.hiddenAccounts?.includes((p.providerType || p.id) + ':' + p.accountKey))) {
@@ -2313,17 +2602,37 @@ function renderEmptyState() {
     return;
   }
   const enabled = AUTO_PROVIDERS.filter(p => state.config?.providers?.[p.id]?.enabled !== false);
+  const removedProviders = state.config?.ui?.removedProviders || [];
+  const removedAccounts = state.snapshot?.removedAccounts || [];
   const busy = state.loading || state.retrying;
-  const hidden = !enabled.length;
-  els.emptyState.querySelector('.state-title').textContent = hidden ? 'All providers are hidden'
-    : busy ? 'Checking local sessions…'
+  const allProvidersOff = !enabled.length;
+  const allAccountsRemoved = !allProvidersOff && (removedAccounts.length > 0 || state.availableAccounts.length > 0);
+
+  if (allProvidersOff) {
+    const allRemoved = removedProviders.length >= AUTO_PROVIDERS.length;
+    els.emptyState.querySelector('.state-title').textContent = allRemoved ? 'All providers removed' : 'All providers are hidden';
+    els.emptyState.querySelector('.state-sub').textContent = 'Rescan in Accounts to add local accounts, or enable a provider.';
+    els.btnEmptyRetry.hidden = false;
+    els.btnEmptyRetry.disabled = state.rescanning;
+    els.btnEmptyRetry.textContent = 'Rescan';
+    return;
+  }
+
+  if (allAccountsRemoved) {
+    els.emptyState.querySelector('.state-title').textContent = 'No visible accounts';
+    els.emptyState.querySelector('.state-sub').textContent = 'Rescan in Accounts to add back signed-in local accounts.';
+    els.btnEmptyRetry.hidden = false;
+    els.btnEmptyRetry.disabled = state.rescanning;
+    els.btnEmptyRetry.textContent = 'Rescan';
+    return;
+  }
+
+  els.emptyState.querySelector('.state-title').textContent = busy ? 'Checking local sessions…'
     : state.refreshFailed ? 'Refresh failed' : 'No connected tools found';
-  els.emptyState.querySelector('.state-sub').textContent = hidden
-    ? 'Open Accounts and enable a provider to see its quotas.'
-    : busy ? 'Looking for connected AI tools.'
+  els.emptyState.querySelector('.state-sub').textContent = busy ? 'Looking for connected AI tools.'
     : state.refreshFailed ? 'Check your connection and try refreshing again.'
     : 'Sign in on this computer, then refresh. Enabled tools: ' + enabled.map(p => p.label).join(', ') + '.';
-  els.btnEmptyRetry.hidden = hidden;
+  els.btnEmptyRetry.hidden = false;
   els.btnEmptyRetry.disabled = busy;
   els.btnEmptyRetry.textContent = busy ? 'Checking…' : state.refreshFailed ? 'Try again' : 'Refresh';
 }
@@ -3166,14 +3475,32 @@ function scheduleAutoFit() {
 
 async function runDiscover() {
   if (state.discovering) return;
+  const prevIds = new Set((state.acpDiscovery?.detected || []).map(a => a.id));
   state.discovering = true;
+  showAcpScanStatus('');
   renderAcpSection();
   try {
     const disc = await window.usageWatch.discoverAcp(true);
     state.acpDiscovery = disc;
+    const all = Array.isArray(disc?.detected) ? disc.detected : [];
+    const removed = new Set(state.config?.ui?.removedAgents || []);
+    const removedDetected = all.filter(a => removed.has(a.id));
+    const newlyFound = all.filter(a => !removed.has(a.id) && !prevIds.has(a.id));
+    if (removedDetected.length > 0 && els.removedAgents) {
+      els.removedAgents.open = true;
+    }
+    const availableCount = newlyFound.length + removedDetected.length;
+    if (availableCount > 0) {
+      showAcpScanStatus(availableCount === 1 ? '1 agent found' : `${availableCount} agents found`, 'ok');
+    } else {
+      showAcpScanStatus('No new agents found');
+    }
+  } catch {
+    showAcpScanStatus('Scan failed', 'error');
   } finally {
     state.discovering = false;
     renderAcpSection();
+    if (state.settingsOpen) fitSettings();
   }
 }
 
@@ -3199,6 +3526,10 @@ function setSettingsOpen(open, targetTab = null) {
     lastSettingsKey = null;
     state.openTintPicker = null;
     state.tabScroll[state.activeSettingsTab] = els.settingsBody.scrollTop;
+    if (els.availableAccounts) els.availableAccounts.open = false;
+    if (els.removedAgents) els.removedAgents.open = false;
+    showRescanStatus('');
+    showAcpScanStatus('');
   }
   els.settingsView.hidden = !state.settingsOpen;
   els.mainView.hidden = state.settingsOpen;
@@ -3405,11 +3736,38 @@ function wireEvents() {
     });
   }
 
-  els.btnEmptyRetry.addEventListener('click', refreshQuotas);
+  els.btnEmptyRetry.addEventListener('click', () => {
+    if (isEmptyRecoveryMode()) {
+      setSettingsOpen(true, 'accounts');
+      runAccountRescan();
+      return;
+    }
+    refreshQuotas();
+  });
 
   if (els.btnEmptySettings) {
     els.btnEmptySettings.addEventListener('click', () => {
       setSettingsOpen(true, 'accounts');
+    });
+  }
+
+  if (els.btnAccountRescan) {
+    els.btnAccountRescan.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      await runAccountRescan();
+    });
+  }
+
+  if (els.availableAccounts) {
+    els.availableAccounts.addEventListener('toggle', () => {
+      if (state.settingsOpen) fitSettings();
+    });
+  }
+
+  if (els.removedAgents) {
+    els.removedAgents.addEventListener('toggle', () => {
+      if (state.settingsOpen) fitSettings();
     });
   }
 
@@ -3601,6 +3959,7 @@ function wireEvents() {
     if (newActivity) state.activity = snap.activity;
     renderProviders();
     if (newActivity) applyActivityToDom();
+    if (state.availableAccounts.length > 0) renderAvailableAccounts();
     if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
       applyConfigToDom(state.config);
     }

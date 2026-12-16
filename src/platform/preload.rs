@@ -99,6 +99,9 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
         invoke('account:dismiss', { providerType, accountKey }),
       restoreAccount: (providerType, accountKey) =>
         invoke('account:restore', { providerType, accountKey }),
+      rescanAccounts: () => invoke('account:rescan'),
+      addAccount: (providerType, accountKey) =>
+        invoke('account:add', { providerType, accountKey }),
       renameAccount: (providerType, accountKey, alias) =>
         invoke('account:rename', { providerType, accountKey, alias }),
       openExternal: (url) => invoke('shell:open-external', url),

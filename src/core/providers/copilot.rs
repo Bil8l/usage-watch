@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{
@@ -17,8 +18,8 @@ use crate::time::{
     to_timestamp_ms_str,
 };
 use crate::utils::{
-    clamp_pct, clear_backoff, format_int_commas, home_dir, parse_retry_after, read_backoff,
-    read_json_safe, record_backoff, write_json_safe,
+    clamp_pct, clear_backoff, format_int_commas, home_dir, is_jwt_expired, parse_retry_after,
+    read_backoff, read_json_safe, record_backoff, write_json_safe,
 };
 use crate::platform::http::json_request;
 use crate::platform::paths::{user_config_root, user_local_data_root};
@@ -109,6 +110,87 @@ impl CopilotProvider {
             cache_path,
             backoff_path,
         }
+    }
+
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        let mut found: Option<(String, Option<String>, &'static str)> = None;
+
+        if let Some(ref tok) = self.explicit_token {
+            found = Some((tok.clone(), None, "Config"));
+        }
+
+        if found.is_none() && self.home_dir.is_none() {
+            for var in ["GITHUB_COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+                if let Ok(v) = std::env::var(var) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        found = Some((trimmed.to_string(), None, "Env"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if found.is_none() {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(ref custom_home) = self.home_dir {
+                dirs.push(user_local_data_root(Some(custom_home)).join("github-copilot"));
+                dirs.push(user_config_root(Some(custom_home)).join("github-copilot"));
+                dirs.push(custom_home.join(".config").join("github-copilot"));
+            } else {
+                let home = home_dir();
+                dirs.push(user_local_data_root(None).join("github-copilot"));
+                dirs.push(user_config_root(None).join("github-copilot"));
+                dirs.push(home.join(".config").join("github-copilot"));
+            }
+
+            'outer: for dir in dirs {
+                for file in ["hosts.json", "apps.json"] {
+                    let Some(parsed) = read_json_safe(&dir.join(file)) else {
+                        continue;
+                    };
+                    let Some(entries) = parsed.as_object() else {
+                        continue;
+                    };
+                    for (_, entry) in entries {
+                        if let Some(tok) = entry
+                            .get_str("oauth_token")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let user = non_empty_str(entry.get_str("user")).map(String::from);
+                            found = Some((tok.to_string(), user, "GitHub Copilot"));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        if found.is_none() && self.home_dir.is_none() {
+            let out = run_hidden_cmd(Path::new("gh"), &["auth", "token"], None, &[], 2000, false);
+            if out.ok {
+                let gh_tok = out.stdout.trim();
+                if gh_tok.starts_with("gh") {
+                    found = Some((gh_tok.to_string(), None, "GitHub CLI"));
+                }
+            }
+        }
+
+        let Some((token, user, source)) = found else {
+            return Vec::new();
+        };
+        if is_jwt_expired(&token, now) {
+            return Vec::new();
+        }
+        let label = user.unwrap_or_else(|| "GitHub Copilot".to_string());
+        vec![DiscoveredLocalAccount {
+            provider_type: "copilot".to_string(),
+            account_key: "default".to_string(),
+            email: None,
+            label,
+            source_label: source.to_string(),
+        }]
     }
 
     pub fn resolve_token(&self) -> Option<String> {

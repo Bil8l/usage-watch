@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::account_registry::AccountRegistry;
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{
@@ -22,7 +23,7 @@ use crate::time::{
     to_timestamp_ms_json, to_timestamp_ms_str,
 };
 use crate::utils::{
-    clamp_pct, clear_backoff, decode_jwt_payload, format_account_handle, home_dir,
+    clamp_pct, clear_backoff, decode_jwt_payload, format_account_handle, home_dir, is_jwt_expired,
     make_account_card_id, parse_retry_after, percent_encode_component, read_backoff,
     read_json_safe, record_backoff, short_hash, slugify, write_json_safe,
 };
@@ -826,9 +827,9 @@ impl CodexProvider {
         })
     }
 
-    /// Scan ALL local credential sources for Codex / ChatGPT / T3 Code accounts.
-    /// Deduplicates by accountId (or token hash) so every distinct account is returned.
-    pub fn discover_credentials(&self, registry: &mut AccountRegistry) -> Vec<CodexCredential> {
+    /// Scan local credential sources only (auth files, config, T3 Code instances, and env).
+    /// Does not include remembered `AccountRegistry` tokens and does not filter dismissed accounts.
+    fn scan_local_credentials(&self) -> Vec<(String, CodexCredential)> {
         let mut found: Vec<(String, CodexCredential)> = Vec::new();
         let add_cred = |found: &mut Vec<(String, CodexCredential)>, mut cred: CodexCredential| {
             if cred.token.trim().is_empty() {
@@ -943,13 +944,15 @@ impl CodexProvider {
         };
 
         let mut file_candidates: Vec<(PathBuf, String)> = Vec::new();
-        if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-            let trimmed = codex_home.trim();
-            if !trimmed.is_empty() {
-                file_candidates.push((
-                    PathBuf::from(trimmed).join("auth.json"),
-                    "Codex CLI".to_string(),
-                ));
+        if self.home_dir.is_none() {
+            if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+                let trimmed = codex_home.trim();
+                if !trimmed.is_empty() {
+                    file_candidates.push((
+                        PathBuf::from(trimmed).join("auth.json"),
+                        "Codex CLI".to_string(),
+                    ));
+                }
             }
         }
         file_candidates.extend([
@@ -1050,39 +1053,72 @@ impl CodexProvider {
         }
 
         // Environment variable tokens
-        let env_token = std::env::var("CHATGPT_ACCESS_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CHATGPT_SESSION_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        if let Some(raw_tok) = env_token {
-            let t = raw_tok.trim().to_string();
-            let jwt = decode_jwt_payload(&t);
-            add_cred(
-                &mut found,
-                CodexCredential {
-                    account_key: format!("tok-{}", short_hash(&t, 12)),
-                    token: t,
-                    account_id: None,
-                    email: jwt
-                        .as_ref()
-                        .and_then(|j| non_empty_str(j.get_str("email")))
-                        .map(String::from),
-                    name: jwt
-                        .as_ref()
-                        .and_then(|j| non_empty_str(j.get_str("name")))
-                        .map(String::from),
-                    alias: String::new(),
-                    source_label: "Env".to_string(),
-                    source_path: None,
-                    is_active_account: true,
-                    last_snapshot: None,
-                },
-            );
+        if self.home_dir.is_none() {
+            let env_token = std::env::var("CHATGPT_ACCESS_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("CHATGPT_SESSION_TOKEN")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(raw_tok) = env_token {
+                let t = raw_tok.trim().to_string();
+                let jwt = decode_jwt_payload(&t);
+                add_cred(
+                    &mut found,
+                    CodexCredential {
+                        account_key: format!("tok-{}", short_hash(&t, 12)),
+                        token: t,
+                        account_id: None,
+                        email: jwt
+                            .as_ref()
+                            .and_then(|j| non_empty_str(j.get_str("email")))
+                            .map(String::from),
+                        name: jwt
+                            .as_ref()
+                            .and_then(|j| non_empty_str(j.get_str("name")))
+                            .map(String::from),
+                        alias: String::new(),
+                        source_label: "Env".to_string(),
+                        source_path: None,
+                        is_active_account: true,
+                        last_snapshot: None,
+                    },
+                );
+            }
         }
+
+        found
+    }
+
+    /// Discover currently authenticated local Codex accounts for manual rescanning.
+    /// Excludes expired JWT tokens and never relies on cached snapshots or saved registry tokens.
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        self.scan_local_credentials()
+            .into_iter()
+            .filter(|(_, cred)| !is_jwt_expired(&cred.token, now))
+            .map(|(_, cred)| {
+                let label = format_account_handle(
+                    cred.email.as_deref(),
+                    cred.name.as_deref(),
+                    "Codex",
+                );
+                DiscoveredLocalAccount {
+                    provider_type: "codex".to_string(),
+                    account_key: cred.account_key,
+                    email: cred.email,
+                    label,
+                    source_label: cred.source_label,
+                }
+            })
+            .collect()
+    }
+
+    /// Scan ALL local credential sources for Codex / ChatGPT / T3 Code accounts.
+    /// Deduplicates by accountId (or token hash) so every distinct account is returned.
+    pub fn discover_credentials(&self, registry: &mut AccountRegistry) -> Vec<CodexCredential> {
+        let mut found = self.scan_local_credentials();
 
         // Merge remembered accounts from AccountRegistry
         let remembered = registry.list_by_provider("codex", false);

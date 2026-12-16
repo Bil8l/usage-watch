@@ -10,12 +10,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::core::providers::DiscoveredLocalAccount;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{
     add_utc_months_clamped, now_ms, to_iso_string_json, to_iso_string_ms, to_timestamp_ms_json,
 };
-use crate::utils::{clamp_pct, format_int_commas, read_json_safe, write_json_safe};
+use crate::utils::{
+    clamp_pct, decode_jwt_payload, format_account_handle, format_int_commas, is_jwt_expired,
+    read_json_safe, write_json_safe,
+};
 use crate::platform::http::json_request;
 use crate::platform::paths::{user_config_root, user_local_data_root};
 use crate::platform::sqlite::SqliteDb;
@@ -118,6 +122,19 @@ pub fn extract_token_from_sqlite(db_path: &Path) -> Option<String> {
     None
 }
 
+pub fn extract_cached_email_from_sqlite(db_path: &Path) -> Option<String> {
+    let db = SqliteDb::open_readonly(db_path)?;
+    let sql = "SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail' LIMIT 1";
+    let rows = db.query_rows(sql, &[]).ok()?;
+    let row = rows.first()?;
+    let val = SqliteDb::row_get(row, "value")?.as_str()?.trim();
+    if val.contains('@') && !val.is_empty() {
+        Some(val.to_string())
+    } else {
+        None
+    }
+}
+
 pub struct CursorProvider {
     pub id: &'static str,
     pub cache_dir: PathBuf,
@@ -155,6 +172,58 @@ impl CursorProvider {
             .join("globalStorage")
             .join("state.vscdb");
         vec![cfg_root.join(&suffix), local_root.join(&suffix)]
+    }
+
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        let mut token_and_email: Option<(String, Option<String>, &'static str)> = None;
+
+        if let Some(ref tok) = self.explicit_token {
+            token_and_email = Some((tok.clone(), None, "Config"));
+        }
+
+        if token_and_email.is_none() && self.home_dir.is_none() {
+            for var in ["CURSOR_TOKEN", "CURSOR_SESSION_TOKEN"] {
+                if let Ok(v) = std::env::var(var) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        token_and_email = Some((trimmed.to_string(), None, "Env"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if token_and_email.is_none() {
+            for db_path in self.get_db_candidates() {
+                if !db_path.exists() {
+                    continue;
+                }
+                if let Some(tok) = extract_token_from_sqlite(&db_path) {
+                    let email = extract_cached_email_from_sqlite(&db_path);
+                    token_and_email = Some((tok, email, "Cursor IDE"));
+                    break;
+                }
+            }
+        }
+
+        let Some((token, mut email, source)) = token_and_email else {
+            return Vec::new();
+        };
+        if is_jwt_expired(&token, now) {
+            return Vec::new();
+        }
+        if email.is_none() {
+            email = decode_jwt_payload(&token)
+                .and_then(|j| non_empty_str(j.get_str("email")).map(String::from));
+        }
+        let label = format_account_handle(email.as_deref(), None, "Cursor");
+        vec![DiscoveredLocalAccount {
+            provider_type: "cursor".to_string(),
+            account_key: "default".to_string(),
+            email,
+            label,
+            source_label: source.to_string(),
+        }]
     }
 
     pub fn resolve_token(&self) -> Option<String> {
