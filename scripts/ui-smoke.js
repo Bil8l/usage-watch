@@ -138,11 +138,15 @@
         els.whatsNewBody.scrollTop = els.whatsNewBody.scrollHeight;
         check(els.whatsNewBody.scrollTop > 0, 'release history scrolls');
         els.whatsNewBody.scrollTop = 0;
-        for (const kind of ['feature', 'improvement']) {
-          check(els.whatsNewList.querySelector(`[data-whats-new-kind="${kind}"]`), 'whats new category ' + kind);
-        }
-        check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="improvement"]').length === 1, 'single overall improvements item');
-        check(els.whatsNewList.querySelector('[data-whats-new-kind="improvement"] .whats-new-item-title').textContent === 'Update controls', 'current improvement label');
+        const [currentVersion, currentNotes] = RELEASE_HISTORY[0];
+        check(els.whatsNewVersion.textContent === 'v' + currentVersion, 'current release version');
+        const renderedNotes = els.whatsNewList.querySelectorAll('[data-whats-new-kind]');
+        check(currentNotes.length > 0 && renderedNotes.length === currentNotes.length, 'current release item count');
+        currentNotes.forEach(({ kind, title }, index) => {
+          const item = renderedNotes[index];
+          check(item.dataset.whatsNewKind === kind, 'current release category ' + kind);
+          check(item.querySelector('.whats-new-item-title').textContent === title, 'current release title ' + title);
+        });
         for (const icon of els.whatsNewView.querySelectorAll('.glyph use')) {
           if (icon.closest('[hidden]')) continue;
           check(icon.getBBox().width > 0, 'missing whats new icon ' + icon.getAttribute('href'));
@@ -151,14 +155,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.2',
+          latestVersion: '1.6.3',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.2',
-          releaseNotes: '## v1.6.2\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.3',
+          releaseNotes: '## v1.6.3\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.2', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.3', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
@@ -323,18 +327,18 @@
     const savedPlat = state.platform;
     const savedUpd = state.updater;
     const macDmgUpdater = {
-      currentVersion: '1.6.1',
+      currentVersion: '1.6.2',
       status: 'available',
-      latestVersion: '1.6.2',
+      latestVersion: '1.6.3',
       canAutoUpdate: false,
       assetKind: 'dmg',
       assetName: 'UsageWatch-macOS.dmg',
-      releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.2',
-      releaseNotes: '## v1.6.2\n\n### Features\n- **In-app What\'s New:** Curated highlights with icons.\n\n### Fixes\n- **macOS updates:** Cleaner DMG update guidance.\n\n### Improvements\n- Removed Cached badge and refined spacing.'
+      releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.3',
+      releaseNotes: '## v1.6.3\n\n### Features\n- **In-app What\'s New:** Curated highlights with icons.\n\n### Fixes\n- **macOS updates:** Cleaner DMG update guidance.\n\n### Improvements\n- Removed Cached badge and refined spacing.'
     };
     state.platform = 'win32';
     state.updater = macDmgUpdater;
-    state.macDmgRequestedVersion = '1.6.2';
+    state.macDmgRequestedVersion = '1.6.3';
     renderUpdaterUi();
     check(els.aboutMacDmgGuide.hidden && els.whatsNewMacDmgGuide.hidden, 'mac dmg guide hidden on windows');
     state.platform = 'darwin';
@@ -351,7 +355,7 @@
     renderUpdaterUi();
     const macPill = document.getElementById('release-pill');
     const macPillBtn = document.getElementById('pill-update');
-    check(!macPill.hidden && macPillBtn.textContent === 'Update · v1.6.2', 'mac update pill before click');
+    check(!macPill.hidden && macPillBtn.textContent === 'Update · v1.6.3', 'mac update pill before click');
     check(els.aboutMacDmgGuide.hidden && els.whatsNewMacDmgGuide.hidden, 'mac dmg guide hidden before click');
     macPillBtn.click();
     await sleep(120);
