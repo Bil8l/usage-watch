@@ -1659,7 +1659,10 @@ function animateRefillSpace(footer, opening, done) {
 
 function showNextRefill() {
   if (!refillQueue.length || state.settingsOpen || document.hidden) return;
-  const {provider, window: period} = refillQueue.shift();
+  showRefillTicket(refillQueue.shift());
+}
+
+function showRefillTicket({provider, window: period}) {
   const gift = document.createElement('div');
   gift.className = 'refill-gift';
   gift.setAttribute('role', 'status');
@@ -3490,7 +3493,7 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
-  ['1.6.3', [
+  ['1.6.4', [
     { kind:'feature', title:'Reset alerts', detail:'A small ticket appears below your accounts at reset time. Windows also plays a chime and shows a notification without your account name.' },
     { kind:'fix', title:'Saved countdowns', detail:'Known reset times keep counting down when you switch accounts. Reset ~ marks an estimated refill until the next sync.' },
     { kind:'improvement', title:'Account layout', detail:'Compare aligned percentages, check days until renewal, and hover over the calendar for the exact date.' },

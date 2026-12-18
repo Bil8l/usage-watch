@@ -350,8 +350,8 @@ pub fn temporary_mac_copy(path: &Path) -> bool {
 fn mac_login_uses_installed_copy() {
     for path in [
         "/Volumes/Usage Watch",
-        "/Volumes/Usage Watch 1.6.3 Installer",
-        "/Volumes/Usage Watch 1.6.3 Installer 1",
+        "/Volumes/Usage Watch 1.6.4 Installer",
+        "/Volumes/Usage Watch 1.6.4 Installer 1",
         "/private/var/folders/x/AppTranslocation/id/d",
     ] {
         assert!(temporary_mac_copy(&Path::new(path).join("UsageWatch.app/Contents/MacOS/UsageWatch")));

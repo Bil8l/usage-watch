@@ -54,7 +54,13 @@
       remainingPct:51, lastVerifiedAt:1000, resetAt:18001000}]}, 'remaining', false, 2000);
     check(saved.querySelector('.bucket-reset').textContent === '5h 00m', 'saved timer visible');
     celebrateRefill([{provider:'codex', key:'b', label:'Andy', window:'5h'}]);
+    // WKWebView can still be hidden while the native window opens.
+    if (document.hidden) {
+      check(refillQueue.length === 1 && !refillFooter, 'hidden window queues the reset');
+      showRefillTicket(refillQueue.shift());
+    }
     const gift = document.querySelector('.refill-gift');
+    check(gift && !refillQueue.length, 'reset ticket rendered once');
     check(gift.querySelector('.provider-logo') && gift.textContent === '5h reset – 100%', 'private refill ticket');
     check(gift.closest('.refill-footer') === els.shell.lastElementChild && !els.providerList.contains(gift), 'ticket has a separate footer');
     closeRefill();
@@ -169,14 +175,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.4',
+          latestVersion: '1.6.5',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.4',
-          releaseNotes: '## v1.6.4\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.5',
+          releaseNotes: '## v1.6.5\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.4', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.5', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
