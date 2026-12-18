@@ -48,7 +48,11 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 2. In **Settings → Accounts**, select a provider to show or hide it. Select its dot to change the color. Use **Rescan** to find a missing account.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
 
-**Saved** marks the last known reading. **N/A** means the current window has no verified reading yet. Switch to that account in the provider’s app and refresh.
+### [New in v1.6.3](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.3)
+
+- **Reset alerts.** Keep Usage Watch running to get a ticket below the account list when a known window resets. Windows also plays a chime and shows a notification, even with the widget hidden. Neither alert includes your account name.
+- **Saved readings.** Muted bars show the last reading after you switch accounts. The timer keeps counting down from the saved deadline. **Reset ~** means the displayed refill to 100% is an estimate until the provider confirms your balance. **N/A** means no reading is available. Sign in to that account and refresh to check.
+- **Billing reminders.** Hover over the calendar for the exact date. The day count turns amber with five days left and red with one day left.
 
 Press **Ctrl+R** to refresh or **Ctrl+P** to pin the widget. On Mac, use **⌘R** and **⌘P**. Find updates and release history in **Settings → About**. On v1.5.7, updates are under **Preferences**.
 

@@ -23,7 +23,6 @@ let state = {
   activity: {},
   updater: null,
   platform: (window.usageWatch && window.usageWatch.platform) || 'win32',
-  macDmgRequestedVersion: null,
   acpDiscovery: null,
   settingsOpen: false,
   whatsNewOpen: false,
@@ -65,10 +64,21 @@ const billingFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'n
 
 const fullBillingDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
 
+function billingDaysLeft(iso, now) {
+  return (Date.parse(iso.slice(0, 10)) - calendarDay(now)) / 86400000;
+}
+
 function billingCountdown(iso, now) {
-  const days = (Date.parse(iso.slice(0, 10)) - calendarDay(now)) / 86400000;
+  const days = billingDaysLeft(iso, now);
   if (!Number.isFinite(days) || days < 0) return '';
-  return days === 0 ? 'Today' : days === 1 ? '1 day' : days + 'd';
+  return days === 0 ? 'Today' : days + 'd';
+}
+
+function updateBillingCountdown(node, now) {
+  const iso = node.dataset.subEndsAt;
+  const days = billingDaysLeft(iso, now);
+  setText(node, billingCountdown(iso, now));
+  node.dataset.urgency = days <= 1 ? 'urgent' : days <= 5 ? 'soon' : 'normal';
 }
 
 function billingDate(iso) {
@@ -137,9 +147,6 @@ const els = {
   btnCheckUpdates: document.getElementById('btn-check-updates'),
   updaterSettingsMsg: document.getElementById('updater-settings-msg'),
   btnSettingsUpdate: document.getElementById('btn-settings-update'),
-  aboutMacDmgGuide: document.getElementById('about-mac-dmg-guide'),
-  btnAboutMacPrivacy: document.getElementById('btn-about-mac-privacy'),
-  btnAboutMacRedownload: document.getElementById('btn-about-mac-redownload'),
   whatsNewView: document.getElementById('whats-new-view'),
   whatsNewHeader: document.getElementById('whats-new-header'),
   whatsNewBody: document.getElementById('whats-new-body'),
@@ -151,9 +158,6 @@ const els = {
   btnWhatsNewUpdate: document.getElementById('btn-whats-new-update'),
   whatsNewProgress: document.getElementById('whats-new-progress'),
   whatsNewProgressFill: document.getElementById('whats-new-progress-fill'),
-  whatsNewMacDmgGuide: document.getElementById('whats-new-mac-dmg-guide'),
-  btnWhatsNewMacPrivacy: document.getElementById('btn-whats-new-mac-privacy'),
-  btnWhatsNewMacRedownload: document.getElementById('btn-whats-new-mac-redownload'),
   whatsNewList: document.getElementById('whats-new-list'),
   btnWhatsNewGithub: document.getElementById('btn-whats-new-github'),
   whatsNewLinkError: document.getElementById('whats-new-link-error'),
@@ -205,15 +209,16 @@ function formatCountdown(resetIso, now = Date.now()) {
   if (!Number.isFinite(target)) return '';
   const diffMs = target - now;
   if (diffMs <= 0) return 'Now';
-  const totalSec = Math.ceil(diffMs / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const totalMin = Math.floor(totalSec / 60);
-  const days = Math.floor(totalMin / (24 * 60));
-  const hours = Math.floor((totalMin % (24 * 60)) / 60);
+  if (diffMs < 60000) return '<1m';
+  if (diffMs >= 86400000) {
+    const days = Math.floor(diffMs / 86400000);
+    const hours = Math.floor(diffMs / 3600000) % 24;
+    return hours ? days + 'd ' + hours + 'h' : days + 'd';
+  }
+  const totalMin = Math.ceil(diffMs / 60000);
+  const hours = Math.floor(totalMin / 60);
   const mins = totalMin % 60;
-  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
-  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  return `${mins}m`;
+  return hours ? hours + 'h ' + String(mins).padStart(2, '0') + 'm' : mins + 'm';
 }
 
 function formatClockTarget(resetIso) {
@@ -1511,7 +1516,7 @@ function updateSyncTimestamp(now = Date.now()) {
   const ageSec = Math.floor(ageMs / 1000);
   setText(els.syncMeta, ageSec < 60 ? 'just now' : Math.floor(ageSec / 60) + 'm ago');
   const rem = 60000 - (ageMs % 60000);
-  return rem > 0 ? rem + 50 : 60050;
+  return rem + 50;
 }
 
 function computeLivePacePct(resetIso, windowSec, displayMode, now = Date.now()) {
@@ -1615,7 +1620,84 @@ function rememberNotice(patch) {
   window.usageWatch.updateConfig({ ui: patch });
 }
 
-// A deadline is not a usage reading. Keep the measured amount until the next poll.
+const refillQueue = [];
+let refillFooter = null;
+
+function celebrateRefill(events) {
+  refillQueue.push(...events);
+  if (!refillFooter) showNextRefill();
+}
+
+function resizeRefill(footer, extra) {
+  if (footer.extra === extra) return;
+  footer.extra = extra;
+  window.usageWatch.fitHeight(footer.base + extra, { footerHeight: extra, instant: true });
+}
+
+function closeRefill() {
+  const footer = refillFooter;
+  if (!footer) return;
+  cancelAnimationFrame(footer.frame);
+  clearTimeout(footer.timer);
+  resizeRefill(footer, 0);
+  footer.el.remove();
+  refillFooter = null;
+  scheduleAutoFit();
+}
+
+function animateRefillSpace(footer, opening, done) {
+  const start = performance.now();
+  function frame(now) {
+    const t = reduceMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 300));
+    const progress = t * t * (3 - 2 * t);
+    resizeRefill(footer, Math.round(footer.height * (opening ? progress : 1 - progress)));
+    if (t < 1) footer.frame = requestAnimationFrame(frame);
+    else done();
+  }
+  footer.frame = requestAnimationFrame(frame);
+}
+
+function showNextRefill() {
+  if (!refillQueue.length || state.settingsOpen || document.hidden) return;
+  const {provider, window: period} = refillQueue.shift();
+  const gift = document.createElement('div');
+  gift.className = 'refill-gift';
+  gift.setAttribute('role', 'status');
+  const reward = document.createElement('strong');
+  reward.textContent = '100%';
+  gift.append(providerMark(provider), period ? period + ' reset – ' : 'Reset – ', reward);
+  const opening = !refillFooter;
+  if (opening) {
+    const el = document.createElement('div');
+    el.className = 'refill-footer';
+    el.style.setProperty('--base-height', innerHeight + 'px');
+    els.shell.appendChild(el);
+    refillFooter = { el, base: innerHeight, extra: 0, height: 34 };
+  }
+  const footer = refillFooter;
+  footer.el.replaceChildren(gift);
+  function reveal() {
+    // At the screen height limit, reserve space within the scrollable view.
+    if (innerHeight < footer.base + footer.height - 2) footer.el.classList.add('limited');
+    gift.classList.add('visible');
+    footer.timer = setTimeout(() => {
+      gift.classList.remove('visible');
+      footer.timer = setTimeout(() => {
+        if (refillQueue.length) showNextRefill();
+        else animateRefillSpace(footer, false, () => {
+          closeRefill();
+          showNextRefill();
+        });
+      }, reduceMotion.matches ? 0 : 160);
+    }, 2900);
+  }
+  if (opening) animateRefillSpace(footer, true, () => {
+    footer.frame = requestAnimationFrame(() => { footer.frame = requestAnimationFrame(reveal); });
+  });
+  else reveal();
+}
+
+// Derive the refill from the saved timestamp without overwriting the provider reading.
 function projectQuota(provider, now) {
   if (!provider.sections) return provider;
   return {...provider, sections: provider.sections.map(section => ({
@@ -1623,6 +1705,11 @@ function projectQuota(provider, now) {
       const deadline = new Date(bucket.resetAt ?? NaN).getTime();
       if (deadline > now) nextReset = Math.min(nextReset, deadline);
       if (deadline <= now && !bucket.unlimited) {
+        const sub = provider.subscription;
+        if (sub?.status !== 'expired' && !(sub?.willRenew !== true && new Date(sub?.endsAt ?? NaN).getTime() <= now)) {
+          return {...bucket, resetAt:null, rate:null, remainingPct:100, usedPct:0,
+            pendingSync:false, lastVerifiedAt:null, blockedBy:null, estimatedReset:true, refilledAt:bucket.resetAt, detail:null};
+        }
         const last = bucket.remainingPct;
         const label = typeof last === 'number' ? 'Last window ended with ' + formatPct(last) + ' remaining. ' : '';
         return {...bucket, resetAt:null, rate:null, remainingPct:null, usedPct:null,
@@ -1644,7 +1731,9 @@ function refreshLiveNodeCache() {
   liveNodes.subs = Array.from(els.providerList.querySelectorAll('[data-sub-ends-at]'));
   liveNodes.tickets = Array.from(els.providerList.querySelectorAll('[data-ticket-expires-at]'));
   liveNodes.paces = Array.from(els.providerList.querySelectorAll('[data-pace-reset]'));
-  lastSubDay = calendarDay();
+  const now = Date.now();
+  for (const node of liveNodes.subs) updateBillingCountdown(node, now);
+  lastSubDay = calendarDay(now);
 }
 
 function stopCountdownTimer() {
@@ -1691,21 +1780,23 @@ function tickCountdowns() {
       const targetMs = Number(node.dataset.resetMs);
       if (Number.isFinite(targetMs)) {
         const diffMs = targetMs - now;
-        if (diffMs > 0 && diffMs <= 60000) {
-          nextDelay = Math.min(nextDelay, 1000);
-        } else if (diffMs > 60000) {
+        if (diffMs >= 60000) {
           const rem = diffMs % 60000;
-          nextDelay = Math.min(nextDelay, rem > 0 ? rem + 50 : 60050);
+          nextDelay = Math.min(nextDelay, diffMs === 60000 ? 50 : (rem || 60000) + 50);
         }
       }
     }
 
     const today = calendarDay(now);
+    if (liveNodes.subs.length) {
+      const midnight = new Date(now);
+      midnight.setHours(24, 0, 0, 0);
+      nextDelay = Math.min(nextDelay, midnight.getTime() - now + 50);
+    }
     if (today !== lastSubDay) {
       lastSubDay = today;
       for (const node of liveNodes.subs) {
-        const iso = node.dataset.subEndsAt;
-        if (iso) setText(node, billingCountdown(iso, now));
+        updateBillingCountdown(node, now);
       }
     }
 
@@ -2204,6 +2295,7 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
     const row = document.createElement('div');
     row.dataset.bucketId = b.id || b.label;
     row.className = `bucket-row${showBarTrack ? ' has-bar' : ''}`;
+    row.classList.toggle('is-carried', Boolean(b.pendingSync && hasNumericPct));
 
     const rate = perfectRateEnabled ? b.rate : null;
     if (!isPendingEmpty) {
@@ -2225,21 +2317,23 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
     reset.className = 'bucket-reset';
     if (b.estimatedReset) {
       row.dataset.estimated = 'true';
-      reset.textContent = 'Est.';
-      row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
+      reset.textContent = 'Reset ~';
+      row.dataset.tip = 'Estimated refill at ' + formatClockTarget(b.refilledAt) + '. Sync this account to confirm.';
     } else if (b.expiredWindow) {
       reset.textContent = 'Reset';
-    } else if (b.pendingSync && b.lastVerifiedAt) {
+    } else if (b.pendingSync && b.lastVerifiedAt && !b.resetAt) {
       row.dataset.estimated = 'true';
       reset.textContent = 'Last seen';
     } else if (b.resetAt) {
       reset.dataset.resetAt = b.resetAt;
-      const resetMs = Date.parse(b.resetAt);
+      const resetMs = new Date(b.resetAt).getTime();
       if (Number.isFinite(resetMs)) reset.dataset.resetMs = String(resetMs);
       reset.textContent = formatCountdown(b.resetAt, now);
     } else if (rate && rate.compactEta) {
       reset.classList.add('is-est');
       reset.textContent = rate.compactEta;
+    } else if (isPendingEmpty || b.windowSeconds) {
+      reset.textContent = b.remainingPct === 100 ? 'Ready' : 'Sync';
     }
     right.appendChild(reset);
 
@@ -2357,7 +2451,7 @@ function isAccountWorking(prov, provAct) {
   return prov.isActiveAccount !== false;
 }
 
-function buildHeaderSubBadge(prov, now) {
+function buildHeaderSubBadge(prov) {
   const sub = prov?.subscription;
   const pType = prov?.providerType || (prov?.id?.includes(':') ? prov.id.split(':')[0] : prov?.id);
   const isBuiltin = AUTO_PROVIDERS.some((p) => p.id === pType);
@@ -2368,22 +2462,20 @@ function buildHeaderSubBadge(prov, now) {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = `account-head-sub${isAutoRenew ? ' is-autorenew' : ''}${isCanceling ? ' is-canceling' : ''}${sub.status === 'past_due' ? ' is-overdue' : ''}`;
-  const shortD = sub.endsAt ? billingDate(sub.endsAt) : '';
-  const shortRem = sub.endsAt ? billingCountdown(sub.endsAt, now) : '';
-  let txt = '';
-  if (sub.status === 'past_due') {
-    txt = 'Past due';
-  } else if (sub.status === 'expired') {
-    txt = 'Ended';
-  } else if (isCanceling) {
-    txt = shortRem ? `Ends ${shortD} · ${shortRem}` : `Ends ${shortD}`;
-  } else if (isAutoRenew) {
-    txt = shortRem ? `Renews ${shortD} · ${shortRem}` : `Renews ${shortD}`;
-  } else {
-    txt = shortRem ? `${shortD} · ${shortRem}` : shortD;
+  const ended = sub.status === 'expired';
+  const icon = ended || isCanceling ? 'billing-end' : isAutoRenew ? 'billing-renew' : 'calendar-days';
+  btn.appendChild(glyph(icon, 14));
+  if ((isAutoRenew || isCanceling) && !ended && sub.status !== 'past_due' && sub.endsAt) {
+    const days = document.createElement('span');
+    days.className = 'billing-days';
+    days.dataset.subEndsAt = sub.endsAt;
+    updateBillingCountdown(days, Date.now());
+    btn.appendChild(days);
   }
-  btn.textContent = txt.split(' · ')[0] || 'Billing';
+  btn.classList.toggle('is-overdue', ended || sub.status === 'past_due');
   billingTip(btn, sub, isBuiltin);
+  btn.dataset.tipDelay = '160';
+  btn.setAttribute('aria-label', btn.dataset.tip);
   if (isBuiltin) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2399,6 +2491,8 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   const provAct = state.activity?.[pType] || state.activity?.[prov.id];
   const isWorking = isAccountWorking(prov, provAct);
   entity.className = `account-entity${isWorking ? ' is-working' : ''}`;
+  entity.classList.toggle('is-saved', prov.status === 'cached');
+  const inlineBilling = state.config?.ui?.compact || (groupHasMultiple && acctLayoutMode === 'stack');
   entity.dataset.accountCardId = prov.id;
   entity.dataset.accountKey = prov.accountKey || prov.id;
   entity.dataset.providerType = pType;
@@ -2505,9 +2599,9 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     if (ticketBtn) accRight.appendChild(ticketBtn);
 
     // In stacked multi-account layout (Options 04 & 05), show compact renewal/end badge right in the header row
-    const useInlineHeaderSub = subscriptionDueEnabled && acctLayoutMode === 'stack' && Boolean(prov.subscription);
+    const useInlineHeaderSub = subscriptionDueEnabled && inlineBilling && Boolean(prov.subscription);
     if (useInlineHeaderSub) {
-      const headSub = buildHeaderSubBadge(prov, now);
+      const headSub = buildHeaderSubBadge(prov);
       if (headSub) accRight.appendChild(headSub);
     } else if (!prov.subscription && AUTO_PROVIDERS.some((p) => p.id === pType) && prov.plan !== 'Free') {
       const calBtn = document.createElement('button');
@@ -2523,10 +2617,10 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
       accRight.appendChild(calBtn);
     }
 
-    if (prov.status && prov.status !== 'live') {
+    if (prov.status && prov.status !== 'live' && prov.status !== 'cached') {
       const status = document.createElement('span');
       status.className = `provider-status ${prov.status === 'error' ? 'is-error' : ''}`;
-      status.textContent = prov.status === 'cached' ? 'Saved' : prov.status === 'rate_limited' ? 'Rate limit' : 'Offline';
+      status.textContent = prov.status === 'rate_limited' ? 'Rate limit' : 'Offline';
       if (prov.statusDetail) status.dataset.tip = prov.statusDetail;
       accRight.appendChild(status);
     }
@@ -2554,7 +2648,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     note.className = prov.plan === 'Free' ? 'provider-free-note' : 'provider-error-note';
     note.textContent = prov.statusDetail || (prov.plan === 'Free' ? 'Free plan · no active usage quota' : 'No quota data returned');
     entity.appendChild(note);
-    if (subscriptionDueEnabled) {
+    if (subscriptionDueEnabled && !inlineBilling) {
       const subStrip = buildSubscriptionStrip(prov, now);
       if (subStrip) entity.appendChild(subStrip);
     }
@@ -2628,8 +2722,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   });
 
   entity.appendChild(sectionsWrap);
-  const renderedInlineSub = groupHasMultiple && acctLayoutMode === 'stack' && Boolean(prov.subscription);
-  if (subscriptionDueEnabled && !renderedInlineSub) {
+  if (subscriptionDueEnabled && !inlineBilling) {
     const subStrip = buildSubscriptionStrip(prov, now);
     if (subStrip) {
       entity.appendChild(subStrip);
@@ -2666,7 +2759,7 @@ function accountView(p) {
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map(s => [s.id, s.label, s.buckets?.map(b => [
       b.id, b.label, b.remainingPct, b.usedPct, b.blockedBy, b.detail, b.unlimited, b.pendingSync, b.pendingSync && b.lastVerifiedAt,
-      b.resetAt, b.estimatedReset, b.expiredWindow, b.rate && [b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
+      b.resetAt, b.refilledAt, b.estimatedReset, b.expiredWindow, b.rate && [b.rate.compactEta, b.rate.mode, b.rate.paceStatus,
         b.rate.windowSeconds, b.rate.divisions, b.rate.shortNote]
     ])])];
 }
@@ -2719,6 +2812,7 @@ function patchCardInPlace(card, grp, displayMode, perfectRateEnabled, now) {
       for (let bi = 0; bi < buckets.length; bi++) {
         const b = buckets[bi];
         const row = rows[bi];
+        row.classList.toggle('is-carried', Boolean(b.pendingSync && b.remainingPct != null));
         const hasNumericPct = b.remainingPct !== null && b.remainingPct !== undefined;
         const isPendingEmpty = b.pendingSync === true && !hasNumericPct;
         const rate = perfectRateEnabled ? b.rate : null;
@@ -2738,23 +2832,23 @@ function patchCardInPlace(card, grp, displayMode, perfectRateEnabled, now) {
         reset.classList.remove('is-est');
         if (b.estimatedReset) {
           row.dataset.estimated = 'true';
-          setText(reset, 'Est.');
-          row.dataset.tip = 'Estimated from the last reset time. Sync this account to confirm.';
+          setText(reset, 'Reset ~');
+          row.dataset.tip = 'Estimated refill at ' + formatClockTarget(b.refilledAt) + '. Sync this account to confirm.';
         } else if (b.expiredWindow) {
           setText(reset, 'Reset');
-        } else if (b.pendingSync && b.lastVerifiedAt) {
+        } else if (b.pendingSync && b.lastVerifiedAt && !b.resetAt) {
           row.dataset.estimated = 'true';
           setText(reset, 'Last seen');
         } else if (b.resetAt) {
           reset.dataset.resetAt = b.resetAt;
-          const resetMs = Date.parse(b.resetAt);
+          const resetMs = new Date(b.resetAt).getTime();
           if (Number.isFinite(resetMs)) reset.dataset.resetMs = String(resetMs);
           setText(reset, formatCountdown(b.resetAt, now));
         } else if (rate && rate.compactEta) {
           reset.classList.add('is-est');
           setText(reset, rate.compactEta);
         } else {
-          setText(reset, '');
+          setText(reset, isPendingEmpty || b.windowSeconds ? (b.remainingPct === 100 ? 'Ready' : 'Sync') : '');
         }
 
         const pctEl = row.querySelector('.bucket-pct');
@@ -3084,7 +3178,7 @@ function renderProviders() {
     const adviceHidden = state.config?.ui?.dismissedAdvice?.includes(grp.providerType) || false;
     const advice = !adviceHidden && computeSwitchAdvice(grp.accounts);
     const provLabel = state.config?.ui?.providerLabels?.[grp.providerType] || '';
-    const sharedMeta = [acctLayoutMode, provTint, provLabel, displayMode, adviceHidden,
+    const sharedMeta = [state.config?.ui?.compact, acctLayoutMode, provTint, provLabel, displayMode, adviceHidden,
       advice ? [advice.urgent, advice.text] : null,
       perfectRateEnabled, subscriptionDueEnabled, groups.length > 1,
       providerMarks[grp.providerType] ? null : grp.iconSvg];
@@ -3241,7 +3335,9 @@ function renderProviders() {
       const ticketBtn = buildResetTicketButton(first, now);
       if (ticketBtn) headRight.appendChild(ticketBtn);
 
-      if (!first.subscription && AUTO_PROVIDERS.some((p) => p.id === grp.providerType)) {
+      if (subscriptionDueEnabled && state.config?.ui?.compact && first.subscription) {
+        headRight.appendChild(buildHeaderSubBadge(first));
+      } else if (!first.subscription && AUTO_PROVIDERS.some((p) => p.id === grp.providerType)) {
         const calBtn = document.createElement('button');
         calBtn.type = 'button';
         calBtn.className = 'account-date-btn';
@@ -3255,10 +3351,10 @@ function renderProviders() {
         headRight.appendChild(calBtn);
       }
 
-      if (first.status && first.status !== 'live') {
+      if (first.status && first.status !== 'live' && first.status !== 'cached') {
         const status = document.createElement('span');
         status.className = `provider-status ${first.status === 'error' ? 'is-error' : ''}`;
-        status.textContent = first.status === 'cached' ? 'Saved' : first.status === 'rate_limited' ? 'Rate limit' : 'Offline';
+        status.textContent = first.status === 'rate_limited' ? 'Rate limit' : 'Offline';
         if (first.statusDetail) status.dataset.tip = first.statusDetail;
         headRight.appendChild(status);
       }
@@ -3394,6 +3490,13 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.3', [
+    { kind:'feature', title:'Reset alerts', detail:'A small ticket appears below your accounts at reset time. Windows also plays a chime and shows a notification without your account name.' },
+    { kind:'fix', title:'Saved countdowns', detail:'Known reset times keep counting down when you switch accounts. Reset ~ marks an estimated refill until the next sync.' },
+    { kind:'improvement', title:'Account layout', detail:'Compare aligned percentages, check days until renewal, and hover over the calendar for the exact date.' },
+    { kind:'improvement', title:'Mac installation', detail:'Drag Usage Watch to Applications or choose Install when opening it from the disk image.' },
+    { kind:'fix', title:'Settings', detail:'The About page keeps update controls together. Settings adjusts its height after opening.' }
+  ]],
   ['1.6.2', [
     { kind:'fix', title:'Account emails', detail:'Emails are blurred again. Hover to reveal or click to keep them visible.' },
     { kind:'fix', title:'Windows updates', detail:'Future updates run cleanup without opening a command window.' }
@@ -3570,7 +3673,6 @@ function parseReleaseNotes(raw) {
 }
 
 const MAC_DMG_URL = 'https://github.com/Bil8l/usage-watch/releases/latest/download/UsageWatch-macOS.dmg';
-const MAC_PRIVACY_URL = 'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension';
 
 function isMacPlatform() {
   return (state.platform || window.usageWatch?.platform) === 'darwin';
@@ -3590,14 +3692,6 @@ function updateActionLabel(u) {
   return isMacDmgUpdate(u) || u.assetKind === 'dmg' ? 'Download' : 'GitHub';
 }
 
-function isMacDmgGuideVisible(u) {
-  return Boolean(
-    isMacPlatform() && state.macDmgRequestedVersion &&
-    state.macDmgRequestedVersion === (u.latestVersion || 'latest') &&
-    !['updated', 'up-to-date'].includes(u.status)
-  );
-}
-
 async function openMacExternal(url, errorNode) {
   try {
     const ok = await window.usageWatch.openExternal(url);
@@ -3614,8 +3708,6 @@ function renderWhatsNewPage() {
   if (!els.whatsNewList || !els.whatsNewVersion || !els.whatsNewStatus) return;
   const u = state.updater || {};
   const macDmg = isMacDmgUpdate(u);
-  const showMacGuide = isMacDmgGuideVisible(u);
-  const guideWasHidden = els.whatsNewMacDmgGuide ? els.whatsNewMacDmgGuide.hidden : true;
   const hasUpcoming = Boolean(
     u.latestVersion && (['available', 'downloading', 'verifying', 'applying'].includes(u.status) || u.status === 'error')
   );
@@ -3630,12 +3722,11 @@ function renderWhatsNewPage() {
     els.btnWhatsNewUpdate.disabled = false;
   }
   if (els.whatsNewProgress) els.whatsNewProgress.hidden = true;
-  if (els.whatsNewMacDmgGuide) els.whatsNewMacDmgGuide.hidden = !showMacGuide;
 
   if (u.status === 'available') {
-    setText(els.whatsNewStatus, showMacGuide ? 'Replace in Applications' : macDmg ? 'Update available' : 'Ready to install');
+    setText(els.whatsNewStatus, macDmg ? 'Update available' : 'Ready to install');
     els.whatsNewStatus.classList.add('is-ok');
-    if (els.btnWhatsNewUpdate && !showMacGuide) {
+    if (els.btnWhatsNewUpdate) {
       els.btnWhatsNewUpdate.hidden = false;
       els.btnWhatsNewUpdate.textContent = updateActionLabel(u);
     }
@@ -3663,11 +3754,11 @@ function renderWhatsNewPage() {
       els.whatsNewProgressFill.style.width = '100%';
     }
   } else if (u.status === 'error' && hasUpcoming) {
-    setText(els.whatsNewStatus, showMacGuide ? 'Replace in Applications' : macDmg ? 'Update failed' : u.error || 'Update failed.');
-    if (!showMacGuide) els.whatsNewStatus.classList.add('is-error');
+    setText(els.whatsNewStatus, macDmg ? 'Update failed' : u.error || 'Update failed.');
+    els.whatsNewStatus.classList.add('is-error');
     if (els.btnWhatsNewUpdate) {
       els.btnWhatsNewUpdate.hidden = false;
-      els.btnWhatsNewUpdate.hidden = showMacGuide;
+      els.btnWhatsNewUpdate.hidden = false;
       els.btnWhatsNewUpdate.textContent = macDmg ? 'Download' : 'Retry';
     }
   } else if (u.status === 'updated' || u.status === 'up-to-date') {
@@ -3686,9 +3777,6 @@ function renderWhatsNewPage() {
     RELEASE_HISTORY.find(([v]) => v === version)?.[1] || [];
   const key = JSON.stringify([hasUpcoming, version, items]);
   if (key === lastWhatsNewKey) {
-    if (state.whatsNewOpen && guideWasHidden !== (els.whatsNewMacDmgGuide ? els.whatsNewMacDmgGuide.hidden : true)) {
-      fitSettings();
-    }
     return;
   }
   lastWhatsNewKey = key;
@@ -3793,20 +3881,7 @@ function renderUpdaterUi() {
   const u = state.updater;
   if (!u) return;
 
-  if (state.macDmgRequestedVersion && !isMacDmgGuideVisible(u)) {
-    state.macDmgRequestedVersion = null;
-  }
   const macDmg = isMacDmgUpdate(u);
-  const showMacGuide = isMacDmgGuideVisible(u);
-  document.getElementById('mac-manual-update').hidden = u.sparkleLab || !isMacPlatform() || showMacGuide ||
-    !(u.status === 'error' && !macDmg);
-  const aboutGuideWasHidden = els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true;
-  if (els.aboutMacDmgGuide) {
-    const macRecovery = isMacPlatform() && !u.sparkleLab && u.status === 'error';
-    els.aboutMacDmgGuide.hidden = !showMacGuide && !macRecovery;
-    els.btnAboutMacRedownload.hidden = !showMacGuide;
-  }
-
   if (els.appVersion && u.currentVersion) {
     els.appVersion.textContent = `v${u.currentVersion}`;
   }
@@ -3816,7 +3891,8 @@ function renderUpdaterUi() {
     els.btnCheckUpdates.disabled = busy;
     els.btnCheckUpdates.hidden = ['available', 'downloading', 'verifying', 'applying'].includes(u.status) ||
       (u.status === 'error' && Boolean(u.latestVersion));
-    els.btnCheckUpdates.textContent = u.status === 'checking' ? 'Checking…' : 'Check for updates';
+    els.btnCheckUpdates.textContent = u.status === 'checking' ? 'Checking…' : u.status === 'error' ? 'Retry' : 'Check for updates';
+    els.btnCheckUpdates.setAttribute('aria-label', els.btnCheckUpdates.textContent);
   }
 
   // Settings panel status & button
@@ -3833,14 +3909,9 @@ function renderUpdaterUi() {
       els.updaterSettingsMsg.textContent = 'Up to date';
       els.updaterSettingsMsg.classList.add('is-ok');
     } else if (u.status === 'available') {
-      if (showMacGuide) {
-        els.updaterSettingsMsg.textContent = 'Replace in Applications';
-        els.updaterSettingsMsg.classList.add('is-ok');
-      } else {
-        els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
-        els.btnSettingsUpdate.hidden = false;
-        els.btnSettingsUpdate.textContent = updateActionLabel(u);
-      }
+      els.updaterSettingsMsg.textContent = `v${u.latestVersion} is available`;
+      els.btnSettingsUpdate.hidden = false;
+      els.btnSettingsUpdate.textContent = updateActionLabel(u);
     } else if (u.status === 'downloading') {
       const pct = u.progress?.percent || 0;
       els.updaterSettingsMsg.textContent = `Downloading · ${pct}%`;
@@ -3854,12 +3925,11 @@ function renderUpdaterUi() {
     } else if (u.status === 'applying') {
       els.updaterSettingsMsg.textContent = `Restarting with v${u.latestVersion}…`;
     } else if (u.status === 'error') {
-      els.updaterSettingsMsg.textContent = showMacGuide ? 'Replace in Applications' : macDmg ? 'Update failed' : u.error || 'Update check failed.';
+      els.updaterSettingsMsg.textContent = macDmg ? 'Update failed' : u.error || 'Update check failed.';
       els.updaterSettingsMsg.dataset.tip = u.error || '';
-      if (!showMacGuide) els.updaterSettingsMsg.classList.add('is-error');
+      els.updaterSettingsMsg.classList.add('is-error');
       if (u.latestVersion) {
         els.btnSettingsUpdate.hidden = false;
-        els.btnSettingsUpdate.hidden = showMacGuide;
         els.btnSettingsUpdate.textContent = macDmg ? 'Download' : 'Retry';
       }
     } else {
@@ -3937,9 +4007,6 @@ function renderUpdaterUi() {
     updateSpaceAwareLayout();
     scheduleAutoFit();
   }
-  if (state.settingsOpen && aboutGuideWasHidden !== (els.aboutMacDmgGuide ? els.aboutMacDmgGuide.hidden : true)) {
-    fitSettings();
-  }
 }
 
 async function downloadMacInstaller() {
@@ -3953,11 +4020,7 @@ async function downloadMacInstaller() {
     setSettingsOpen(true, 'about');
   }
   const errorNode = state.whatsNewOpen ? els.whatsNewLinkError : document.getElementById('link-error');
-  if (await openMacExternal(url, errorNode)) {
-    state.macDmgRequestedVersion = target;
-    renderUpdaterUi();
-    fitSettings();
-  }
+  await openMacExternal(url, errorNode);
 }
 
 async function handlePrimaryUpdateAction() {
@@ -4271,6 +4334,7 @@ function fitInitialAccounts() {
 }
 
 function requestFitHeight(auto = false, instant = false) {
+  if (refillFooter) return;
   if (!els.subOverlay.hidden) return;
   if (auto && (state.settingsOpen || state.config?.ui?.autoFit === false || !state.snapshot)) return;
   // setSecondaryOpen has already fitted the final layout. A simultaneous quota
@@ -4336,15 +4400,20 @@ function fitSettings() {
   }
 }
 
+let settingsOpenRefit = null;
 function setSettingsOpen(open, targetTab = null) {
   const changingView = Boolean(open) !== state.settingsOpen;
-  if (changingView && open) widgetHeightBeforeSettings = window.innerHeight;
+  if (changingView && open) {
+    widgetHeightBeforeSettings = refillFooter?.base ?? window.innerHeight;
+    closeRefill();
+  }
   if (open) {
     for (const body of els.providerList.querySelectorAll('.secondary-body')) {
       for (const animation of body.getAnimations()) animation.cancel();
     }
   }
   state.settingsOpen = Boolean(open);
+  if (!open && !refillFooter) showNextRefill();
   if (!state.settingsOpen || targetTab) {
     state.whatsNewOpen = false;
     if (els.whatsNewView) els.whatsNewView.hidden = true;
@@ -4380,8 +4449,12 @@ function setSettingsOpen(open, targetTab = null) {
   renderSubOverlay();
   renderUpdaterUi();
   updateSpaceAwareLayout();
+  if (changingView) clearTimeout(settingsOpenRefit);
   if (changingView && open) {
     fitSettings();
+    // Recheck once after the compact header expands, even if the WebView
+    // delayed ResizeObserver while another window covered the widget.
+    settingsOpenRefit = setTimeout(fitSettings, 300);
   } else if (changingView && !open && widgetHeightBeforeSettings !== null) {
     const previous = widgetHeightBeforeSettings;
     widgetHeightBeforeSettings = null;
@@ -4416,7 +4489,8 @@ function wireTips() {
   function show(node) {
     if (!node.isConnected || !node.getClientRects().length || node.closest('[inert]')) return hide();
     const [label, shortcut] = node.dataset.tip.split(/\s+\(((?:Ctrl\+|⌘).+|Esc)\)$/);
-    heading.textContent = label;
+    const saved = node.closest('.bucket-row')?.closest('.is-saved');
+    heading.textContent = saved ? 'Saved reading · ' + label : label;
     hint.textContent = node.dataset.hint || shortcut || '';
     hint.hidden = !hint.textContent;
     tip.classList.toggle('has-shortcut', Boolean(shortcut));
@@ -4469,7 +4543,7 @@ function billingTip(node, sub, editable = true) {
     : sub.status === 'expired' ? 'Subscription ended'
       : sub.status === 'canceling' || sub.willRenew === false ? 'Ends'
         : sub.willRenew ? 'Renews' : 'Billing date';
-  node.dataset.tip = date && !['past_due', 'expired'].includes(sub.status) ? label + ' ' + date : label;
+  node.dataset.tip = date ? label + ' ' + date : label;
   const cycle = { weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly', once: 'One-time' }[sub.billingPeriod];
   node.dataset.hint = [sub.estimated ? 'Estimated' : cycle, editable && 'Click to edit'].filter(Boolean).join(' · ');
 }
@@ -4619,10 +4693,12 @@ function wireEvents() {
     document.documentElement.classList.toggle('is-hidden', document.hidden);
     syncFocusClock();
     if (document.hidden) {
+      closeRefill();
       stopCountdownTimer();
       return;
     }
     flushPendingWhenVisible();
+    if (!refillFooter) showNextRefill();
     tickCountdowns();
     if (initialFitPending) scheduleAutoFit();
   });
@@ -4741,16 +4817,6 @@ function wireEvents() {
   }
   if (els.btnWhatsNewUpdate) {
     els.btnWhatsNewUpdate.addEventListener('click', () => handlePrimaryUpdateAction());
-  }
-  for (const [btn, errNode] of [
-    [els.btnAboutMacPrivacy, document.getElementById('link-error')],
-    [els.btnWhatsNewMacPrivacy, els.whatsNewLinkError]
-  ]) {
-    if (btn) btn.addEventListener('click', () => openMacExternal(MAC_PRIVACY_URL, errNode));
-  }
-  for (const btn of [els.btnAboutMacRedownload, els.btnWhatsNewMacRedownload,
-    document.getElementById('mac-manual-update')]) {
-    btn?.addEventListener('click', downloadMacInstaller);
   }
   if (els.btnWhatsNewGithub) {
     els.btnWhatsNewGithub.addEventListener('click', async () => {
@@ -4983,6 +5049,7 @@ function wireEvents() {
     renderAcpSection();
   });
 
+  window.usageWatch.onRefill?.(celebrateRefill);
   window.usageWatch.onLoadingState((loading) => {
     state.loading = Boolean(loading);
     if (document.hidden) {
@@ -5096,7 +5163,6 @@ async function init() {
   const initial = await window.usageWatch.getState();
   if (plat === 'darwin') {
     if (initial.temporaryMacCopy) {
-      document.getElementById('mac-install-note').hidden = false;
       els.checkLogin.disabled = true;
       loginLabel.textContent = 'Move to Applications to enable login';
     }

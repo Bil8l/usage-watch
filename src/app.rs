@@ -227,12 +227,92 @@ fn compute_tray_appearance(snapshot: Option<&Json>) -> (&'static str, String) {
     let tooltip = if parts.is_empty() {
         "Usage Watch".to_string()
     } else {
-        format!("Usage Watch: {}", parts.join(" · "))
+        format!("Usage Watch: {}", parts.join(" Â· "))
     };
     (accent, tooltip)
 }
 
+#[cfg(windows)]
+fn play_refill_chime() {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
+    }
+    const SND_ASYNC: u32 = 1;
+    const SND_MEMORY: u32 = 4;
+    const SND_SYSTEM: u32 = 0x0020_0000;
+    // The embedded WAV remains valid until asynchronous playback finishes.
+    let sound = include_bytes!("../assets/refill.wav");
+    unsafe {
+        PlaySoundW(sound.as_ptr().cast(), 0, SND_ASYNC | SND_MEMORY | SND_SYSTEM);
+    }
+}
+
+type ResetDeadline = (i64, Json);
+
+fn refill_event(p: &Json, b: &Json) -> Json {
+    let id = p.get_str("id").unwrap_or_default();
+    let window = match b.get_i64("windowSeconds") {
+        Some(604800) => "Weekly".to_owned(),
+        Some(86400) => "Daily".to_owned(),
+        Some(n) if n > 0 && n % 3600 == 0 => format!("{}h", n / 3600),
+        _ => match b.get_str("label").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "weekly" | "weekly limit" => "Weekly",
+            "monthly" | "monthly limit" => "Monthly",
+            "5h" | "5h window" => "5h",
+            _ => "",
+        }.to_owned(),
+    };
+    json_obj! {
+        "provider" => p.get_str("providerType").unwrap_or(id),
+        "window" => window,
+    }
+}
+
+fn notify_refill(st: &Arc<SharedState>, wh: &Arc<UiWindowHandle>, due: Vec<Json>, preview: bool) {
+    if due.is_empty() { return; }
+    let mut messages = Vec::new();
+    for event in &due {
+        let message = match event.get_str("window").unwrap_or_default() {
+            "" => "Reset – 100%".to_owned(),
+            window => format!("{window} reset – 100%"),
+        };
+        if !messages.contains(&message) { messages.push(message); }
+    }
+    let content = messages.join("\n");
+    let title = if preview { "Usage Watch · Preview" } else { "Usage Watch" };
+    push_event_async(st, wh, "quota:refill", Json::Arr(due));
+    let handle = wh.clone();
+    st.post_ui(move || handle.with_window(|w| {
+        w.borrow().show_balloon(title, &content);
+        #[cfg(windows)]
+        play_refill_chime();
+    }));
+}
+
+fn reset_schedule(snapshot: &Json) -> Vec<ResetDeadline> {
+    let now = now_ms();
+    let mut times = Vec::new();
+    for p in snapshot.get("providers").and_then(Json::as_array).unwrap_or_default() {
+        let sub = p.get("subscription");
+        if sub.and_then(|s| s.get_str("status")) == Some("expired") { continue; }
+        let end = sub.filter(|s| s.get_bool("willRenew") != Some(true)).and_then(|s| s.get("endsAt")).and_then(crate::time::to_timestamp_ms_json);
+        for section in p.get("sections").and_then(Json::as_array).unwrap_or_default() {
+            for b in section.get("buckets").and_then(Json::as_array).unwrap_or_default() {
+                if b.get_bool("unlimited") == Some(true) { continue; }
+                if let Some(at) = b.get("resetAt").and_then(crate::time::to_timestamp_ms_json) {
+                    if at > now && end.is_none_or(|e| at < e) {
+                        times.push((at, refill_event(p, b)));
+                    }
+                }
+            }
+        }
+    }
+    times
+}
+
 struct SharedState {
+    resets: std::sync::mpsc::Sender<Vec<ResetDeadline>>,
     analytics: Arc<crate::core::analytics::Analytics>,
     engine: Arc<QuotaEngine>,
     updater: Arc<AppUpdater>,
@@ -387,6 +467,7 @@ fn publish_snapshot(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
+    let _ = state.resets.send(reset_schedule(&visible));
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
 
     let tray_changed = {
@@ -448,6 +529,7 @@ fn publish_snapshot_sync(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
+    let _ = state.resets.send(reset_schedule(&visible));
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
     {
         let mut prev_tray = state.last_tray_appearance.lock().unwrap();
@@ -1411,6 +1493,12 @@ fn handle_invoke(
             state.send_reply(win, id, true, Json::Null, None);
         }
 
+        #[cfg(windows)]
+        "window:fit-height" if args.get_i64("footerHeight").is_some() => {
+            let extra = args.get_i64("footerHeight").unwrap_or(0).clamp(0, 64);
+            win.borrow().set_footer_height(extra as i32);
+            state.send_reply(win, id, true, Json::Null, None);
+        }
         "window:fit-height" => {
             let cfg = state.engine.get_config();
             let auto_fit_enabled = ui_auto_fit(&cfg);
@@ -1467,6 +1555,17 @@ pub fn entry() {
         attach_parent_console();
         let code = run_cli_probe(&args);
         std::process::exit(code);
+    }
+
+    #[cfg(all(uw_sparkle, not(uw_sparkle_lab)))]
+    if std::env::current_exe()
+        .is_ok_and(|path| crate::platform::unix::process::temporary_mac_copy(&path))
+    {
+        extern "C" {
+            fn uw_offer_install();
+        }
+        unsafe { uw_offer_install() };
+        return;
     }
 
     // Single-instance lock
@@ -1547,7 +1646,9 @@ pub fn entry() {
         }),
     ));
 
+    let (resets, schedule) = std::sync::mpsc::channel::<Vec<ResetDeadline>>();
     let state = Arc::new(SharedState {
+        resets,
         analytics,
         engine: engine.clone(),
         updater: updater.clone(),
@@ -1980,6 +2081,49 @@ pub fn entry() {
         let wh = win_handle.clone();
         std::thread::spawn(move || {
             let _ = run_poll(&st, &wh, PollOpts::default());
+        });
+    }
+
+    // A one-shot preview never touches the account registry or scheduled deadlines.
+    if args.iter().any(|arg| arg == "--test-reset") {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            for _ in 0..30 {
+                let snapshot = st.latest_snapshot.lock().unwrap().clone();
+                if let Some(raw) = snapshot.filter(|_| st.is_visible.load(Ordering::Acquire)) {
+                    let visible = st.engine.visible_snapshot(&raw, Some(&st.engine.get_config()));
+                    let schedule = reset_schedule(&visible);
+                    if let Some((_, event)) = schedule.iter().find(|(_, e)| e.get_str("window") == Some("5h"))
+                        .or_else(|| schedule.first()) {
+                        notify_refill(&st, &wh, vec![event.clone()], true);
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    // Keep local deadlines armed even while hidden polling is parked.
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            let mut times = Vec::<ResetDeadline>::new();
+            while !st.is_quitting.load(Ordering::Acquire) {
+                let delay = times.iter().map(|t| t.0).min().map_or(60000, |t| (t - now_ms()).clamp(0, 60000));
+                let update = schedule.recv_timeout(Duration::from_millis(delay as u64));
+                let now = now_ms();
+                let mut due = Vec::new();
+                for (_, event) in times.iter().filter(|t| t.0 <= now) {
+                    if !due.contains(event) { due.push(event.clone()); }
+                }
+                if let Ok(next) = update { times = next; }
+                times.retain(|t| t.0 > now);
+                notify_refill(&st, &wh, due, false);
+            }
         });
     }
 

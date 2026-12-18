@@ -113,6 +113,7 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
       onQuotaUpdate: (cb) => subscribe('quota:update', cb),
       onConfigUpdate: (cb) => subscribe('config:updated', cb),
       onAcpUpdate: (cb) => subscribe('acp:updated', cb),
+      onRefill: (cb) => subscribe('quota:refill', cb),
       onLoadingState: (cb) => subscribe('quota:loading', cb),
       onActivityUpdate: (cb) => subscribe('activity:update', cb),
       checkForUpdates: () => invoke('updater:check'),

@@ -156,18 +156,19 @@ fi
 rm -rf "$check_dir"
 
 # 2. Create drag-to-Applications DMG installer
-DMG_STAGE="$(mktemp -d)"
-cp -R "$APP_DIR" "$DMG_STAGE/UsageWatch.app"
-ln -s /Applications "$DMG_STAGE/Applications"
-
-rm -f dist/UsageWatch-macOS.dmg
-hdiutil create \
-  -volname "Usage Watch" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  dist/UsageWatch-macOS.dmg
-rm -rf "$DMG_STAGE"
+(
+  stage="$(mktemp -d)"
+  trap 'rm -rf "$stage"' EXIT
+  python3 -m venv "$stage/env"
+  "$stage/env/bin/python" -m pip install --quiet 'dmgbuild==1.6.7' 'Pillow==12.0.0'
+  "$stage/env/bin/python" scripts/macos-dmg.py "$stage/art.png" 1
+  "$stage/env/bin/python" scripts/macos-dmg.py "$stage/art@2x.png" 2
+  tiffutil -cathidpicheck "$stage/art.png" "$stage/art@2x.png" -out "$stage/art.tiff"
+  "$stage/env/bin/dmgbuild" -s scripts/macos-dmg.py -D art="$stage/art.tiff" \
+    "Usage Watch $VERSION Installer" "$stage/installer.dmg"
+  hdiutil verify "$stage/installer.dmg"
+  mv -f "$stage/installer.dmg" dist/UsageWatch-macOS.dmg
+)
 
 if [[ "${SIGN_MACOS:-false}" == true ]]; then
   dmg=dist/UsageWatch-macOS.dmg

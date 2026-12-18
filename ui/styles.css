@@ -167,14 +167,36 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .account-edit-btn { order: 1; width: 20px; height: 20px; opacity: 0; pointer-events: none }
 .hud-inline-nick ~ .account-edit-btn { visibility: hidden }
 :is(.account-ident,.provider-ident):is(:hover,:focus-within) .account-edit-btn { opacity: 1; pointer-events: auto }
-.account-head:not(:has(.account-ident:is(:hover,:focus-within))) .account-edit-btn,
 .provider-head:not(:has(.provider-ident:is(:hover,:focus-within))) .account-edit-btn { opacity: 0 }
 .account-entity + .account-entity { border-top: 1px solid var(--line); padding-top: 8px }
 @container (min-width: 304px) {
-  .account-list.is-grid { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px 22px }
+  .account-list.is-grid { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px 22px }
   .is-grid .account-entity + .account-entity { border: 0; padding: 0 }
+  .is-grid .account-entity:nth-child(2n+3)::before {
+    content: "";
+    position: absolute;
+    top: -8px;
+    left: 0;
+    width: calc(200% + 22px);
+    height: 1px;
+    background: var(--line);
+  }
   .is-grid .account-entity:nth-child(even)::before { content: ""; position: absolute; left: -11px; top: 2px; bottom: 0; width: 1px; background: var(--line) }
-  .is-grid .account-ident .provider-plan { padding-inline: 4px }
+  .is-grid .account-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; position: relative }
+  .is-grid .account-head-right { justify-self: end; min-height: 21px }
+  .is-grid .account-ident .account-edit-btn { opacity: .62; pointer-events: auto; flex: none }
+  .is-grid .account-ident .provider-plan {
+    position: absolute;
+    left: 0;
+    bottom: 3px;
+    max-width: calc(100% - 96px);
+    padding-inline: 4px;
+    font-size: 10px;
+  }
+  .is-grid .account-head:has(.provider-status, .reset-ticket) .provider-plan { display: none }
+  .is-grid .account-entity { gap: 4px }
+  .is-grid .bucket-list { gap: 6px }
+  .is-grid .bucket-label { font-size: 10.5px; font-weight: 460; color: var(--muted) }
 }
 .provider-free-note, .provider-error-note, .bucket-detail { overflow-wrap: anywhere }
 .provider-status.is-error, .provider-error-note, .is-overdue { color: var(--crit) }
@@ -184,17 +206,21 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .bucket-label { font-size: 11.5px; font-weight: 510; color: var(--secondary) }
 .bucket-right { gap: 7px; flex: none }
 .bucket-reset { font-size: 11px; color: var(--muted); letter-spacing: -.02em }
-.bucket-pct { font-weight: 660; font-size: 12px; color: var(--ink); letter-spacing: -.015em }
+.bucket-pct { font-weight: 440; font-size: 11px; color: var(--ink); letter-spacing: -.015em }
 .lvl-warn, .is-expiring, .is-warn { color: var(--warn) }
 .lvl-crit, .is-expiring-urgent, .is-error { color: var(--crit) }
 .lvl-neutral { color: var(--muted) }
-.meter-track { position: relative; height: 5px }
+.meter-track { position: relative; height: 4px }
+:is(.is-saved, .is-carried) .meter-fill {
+  background: color-mix(in srgb, currentColor 64%, var(--track));
+  box-shadow: none;
+}
 .meter-clip { position: absolute; inset: 0; overflow: hidden; border-radius: 4px; background: var(--track) }
 .meter-fill { height: 100%; box-shadow: inset 0 1px #ffffff28; border-radius: inherit; background: linear-gradient(90deg, color-mix(in srgb,currentColor 78%,transparent),currentColor); transform-origin: left; position: relative; overflow: hidden }
 .meter-fill.lvl-ok { color: var(--meter) }
 .meter-fill.is-gated { opacity: .5 }
 .meter-tick { position: absolute; top: 0; bottom: 0; width: 2px; transform: translateX(-1px); background: var(--surface) }
-.meter-pace { position: absolute; top: -1px; bottom: -1px; width: 2px; border-radius: 2px; transform: translateX(-1px); background: var(--text); box-shadow: 0 0 0 1px #0003 }
+.meter-pace { position: absolute; z-index: 2; top: -2px; bottom: -2px; width: 2px; border-radius: 2px; transform: translateX(-1px); background: var(--text); box-shadow: 0 0 0 1px #0003 }
 .meter-pace.is-fast { background: var(--warn) }
 .meter-track.is-pending { border-radius: 4px; cursor: help }
 .meter-track.is-pending::before { content: ""; position: absolute; inset: -4px -2px }
@@ -209,13 +235,72 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .meter-track.is-pending:focus-visible { outline-offset: 3px }
 .bucket-pct.is-pending { cursor: help; transition: color 130ms }
 .bucket-pct.is-pending:hover { color: var(--secondary) }
-.account-entity.is-working .meter-fill { box-shadow: inset 0 1px #ffffff45 }
+@media (prefers-reduced-motion: no-preference) {
+  .account-entity.is-working { --sweep-count: infinite }
+  .account-entity:not(.is-saved):is(.is-working, :hover) .bucket-row:not(.is-carried) .meter-fill:not(.is-gated)::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(105deg, transparent 30%, #ffffffa6 50%, transparent 70%);
+    animation: meter-sweep 2.8s ease-in-out var(--sweep-count, 1);
+    pointer-events: none;
+  }
+  [data-display-mode="used"] { --sweep-start: -75%; --sweep-end: 75% }
+  @keyframes meter-sweep {
+    0% { transform: translateX(var(--sweep-start, 75%)) }
+    65%, 100% { transform: translateX(var(--sweep-end, -75%)) }
+  }
+}
+/* Stacked accounts share a baseline for each quota row. */
+.is-compact .has-multi-accounts:has(.is-stack) .provider-head {
+  min-height: 30px;
+  padding-block: 4px;
+}
+.is-compact .account-list.is-stack {
+  gap: 6px;
+  padding-block: 7px 8px;
+}
+.is-compact .is-stack .account-entity { gap: 5px }
+.is-compact .is-stack .account-entity + .account-entity { padding-top: 7px }
+.is-compact .is-stack .account-handle { font-weight: 590; letter-spacing: 0 }
+.is-compact .is-stack .account-ident { gap: 4px }
+.is-compact .is-stack .account-drag-handle { margin: 0 -2px 0 -6px; padding-block: 4px }
+.is-compact .is-stack .account-ident .account-edit-btn {
+  opacity: .62;
+  pointer-events: auto;
+  flex: none;
+  margin-left: -2px;
+}
+.is-compact .is-stack .account-ident .account-edit-btn:is(:hover, :focus-visible) { opacity: 1 }
+.account-head-right :is(.account-head-sub, .account-date-btn) { margin-right: -4px }
+.account-head-right .working-dot { order: -1; width: 8px; height: 8px; flex: none; margin: 0 4px }
+.account-head-right .working-dot[hidden] { display: block !important; visibility: hidden }
+.is-compact .is-stack .provider-plan { font-size: 10px; font-weight: 500 }
+.is-compact .is-stack .provider-status:not(.is-error) { font-size: 10.5px; font-weight: 450 }
+.is-compact .has-multi-accounts .provider-name { font-weight: 650; letter-spacing: -.015em }
 @container (min-width: 262px) {
-  .is-compact .account-list:not(.is-grid) .has-bar { grid-template-columns: minmax(48px, .7fr) 1.5fr 58px 44px; column-gap: 6px }
+  .is-compact .is-stack .bucket-list { gap: 3px }
+  .is-compact .account-list:not(.is-grid) {
+    --quota-gap: 10px;
+    --percent-width: 40px;
+    --timer-width: 60px;
+  }
+  .is-compact .account-list:not(.is-grid) .has-bar .bucket-label {
+    text-align: right;
+    font-size: 10.5px;
+    font-weight: 460;
+    color: var(--muted);
+  }
+  .is-compact .is-stack .bucket-reset { letter-spacing: 0 }
+  .is-compact .is-stack .bucket-pct { letter-spacing: 0 }
+
+  .is-compact .account-list:not(.is-grid) .has-bar { grid-template-columns: clamp(38px, 11cqi, 59px) minmax(0, 1fr) var(--percent-width) var(--timer-width); column-gap: var(--quota-gap) }
   .is-compact .account-list:not(.is-grid) .has-bar :is(.bucket-top,.bucket-right) { display: contents }
+  .is-compact .account-list:not(.is-grid) .bucket-pct { grid-area: 1 / 3 }
   .is-compact .account-list:not(.is-grid) .meter-track { grid-area: 1 / 2 }
+  .is-compact .account-list:not(.is-grid) .bucket-reset { grid-area: 1 / 4 }
   .is-compact .account-list:not(.is-grid) .meter-track.is-pending::before { inset: -6px -2px }
-  .is-compact .account-list:not(.is-grid) :is(.bucket-reset,.bucket-pct) { text-align: right }
+  .is-compact .account-list:not(.is-grid) :is(.bucket-reset,.bucket-pct) { text-align: left }
   .bucket-detail { grid-column: 1/-1 }
 }
 .secondary-toggle { width: 100%; padding: 4px 6px; background: var(--hover); font-size: 11px; color: var(--secondary); margin-top: 8px; font-weight: 500 }
@@ -230,7 +315,12 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .secondary-body-inner .bucket-list { padding: 7px 0 2px }
 .sub-strip, .account-head-sub { font-size: 11px; color: var(--muted); gap: 4px }
 .sub-strip { margin-top: auto; padding-top: 6px; border-top: 1px solid var(--line) }
-.account-head-sub { padding: 2px 4px; border-radius: 5px; white-space: nowrap }
+.account-head-sub { min-width: 21px; height: 21px; padding: 0; gap: 3px; border-radius: 5px; flex: none; display: inline-flex; align-items: center; justify-content: center }
+.account-head-sub .glyph { stroke-width: 2.2 }
+.billing-days { width: 27px; text-align: left; color: var(--muted); font-size: 10px; font-weight: 520; font-variant-numeric: tabular-nums; white-space: nowrap }
+[data-sub-ends-at][data-urgency="soon"] { color: var(--warn) }
+[data-sub-ends-at][data-urgency="urgent"] { color: var(--crit) }
+.account-head-right :is(.account-date-btn, .account-head-sub:not(:has(.billing-days))) { width: 44px; justify-content: flex-start }
 .sub-left { gap: 4px }
 .sub-right { flex: none; font-weight: 520 }
 .is-autorenew .glyph, .is-ok, .acp-badge { color: var(--accent) }
@@ -423,50 +513,10 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 #release-notes:hover { color:var(--text); background-color:transparent }
 #release-notes:hover .glyph { color:var(--accent); transform:translateX(2px) }
 .auto-check { flex-basis:100%; border-top:1px solid var(--line); padding-top:8px; display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; font-size:11.5px }
+.about-updates .pref-update-left { flex: 1 1 0 }
 .about-updates .pref-update-status { color:var(--text); font-size:12px; font-weight:560 }
 .about-updates .pref-update-status.is-ok { color:var(--accent) }
 .about-updates .pref-update-status.is-error { color:var(--crit) }
-.mac-dmg-guide {
-  flex-basis: 100%;
-  display: grid;
-  gap: 8px;
-  border-top: 1px solid var(--line);
-  padding-top: 9px;
-  margin-top: 2px;
-  animation: rise 150ms var(--ease);
-}
-.mac-dmg-card {
-  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
-  padding: 10px 11px;
-  margin-top: 0;
-  box-shadow: var(--shadow);
-}
-.mac-dmg-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-}
-.mac-privacy-btn {
-  padding: 5px 9px;
-  font-size: 11.5px;
-  font-weight: 500;
-  gap: 5px;
-}
-.mac-privacy-btn .glyph { width: 13px; height: 13px; color: currentColor }
-.about-updates .mac-privacy-btn .glyph { color: currentColor }
-.mac-privacy-btn .mac-ext-glyph { width: 12px; height: 12px; transition: transform 150ms var(--ease) }
-.mac-privacy-btn:hover .mac-ext-glyph { transform: translate(1px, -1px) }
-.mac-redownload-btn {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--muted);
-  padding: 4px 6px;
-  border-radius: 6px;
-}
-.mac-redownload-btn:hover { color: var(--text) }
 .update-progress { height: 3px; margin-top: 4px; border-radius: 8px; background: var(--track); overflow: hidden }
 .update-progress-fill { height: 100%; background: var(--accent); transition: width 150ms }
 .overflow-bar { flex: none; padding: 5px 10px; background: var(--surface); border-top: 1px solid var(--line) }
@@ -583,7 +633,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 }
 .switch-advice-banner { display:flex; align-items:center; justify-content:space-between; gap:6px; padding-block:1px }
 .switch-advice-banner button, #close-help { font-size:17px; width:26px; height:24px; color:var(--secondary) }
-.account-head-sub:not(.is-overdue, :hover), .sub-strip:not(.is-overdue) { color:var(--muted); font-size:10px; font-weight:400 }
+.sub-strip:not(.is-overdue) { color:var(--muted); font-size:10px; font-weight:400 }
 #help section button { text-align:left; padding:5px; font-size:12px; color:var(--secondary) }
 #help section button:hover, #close-help:hover { color:var(--accent) }
 #help { width:min(390px,94vw); max-height:94vh; margin:auto; padding:0; border:1px solid var(--edge); background:var(--surface); border-radius:12px; color:var(--text); font-size:12px; line-height:1.45; overflow:hidden }
@@ -948,4 +998,45 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 
 #version-history h3 { font-size:13px; font-weight:610; margin:19px 2px 8px; color:var(--text) }
 #version-history .whats-new-list { margin-top:0 }
-#mac-manual-update { color:var(--accent); padding:2px 0 }
+
+.refill-footer {
+  flex: none;
+  height: clamp(0px, calc(100vh - var(--base-height)), 34px);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  overflow: hidden;
+  background: var(--bg);
+}
+.refill-footer.limited { height: 34px }
+.refill-gift {
+  opacity: 0;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  background: #a0f1ce;
+  color: #093b30;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  mask: radial-gradient(circle at 0 50%, transparent 2px, black 2.8px),
+        radial-gradient(circle at 100% 50%, transparent 2px, black 2.8px);
+  mask-composite: intersect;
+}
+.refill-gift .provider-logo { width: 14px; height: 14px }
+.refill-gift strong { padding-left: 6px; border-left: 1px dashed #17604980; font-weight: 720 }
+.refill-gift.visible { opacity: 1 }
+@media (prefers-reduced-motion: no-preference) {
+  .refill-gift {
+    transform: translateY(3px) scale(.97);
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+  .refill-gift.visible {
+    transform: none;
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(.22, 1, .36, 1);
+  }
+}

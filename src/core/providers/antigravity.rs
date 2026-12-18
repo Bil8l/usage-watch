@@ -1829,9 +1829,10 @@ impl AntigravityProvider {
         force: bool,
         now: i64,
     ) {
-        if card.get_bool("paidPlan") != Some(true) || card.get_str("source") != Some("t3_oauth") {
+        if card.get_bool("paidPlan") != Some(true) {
             return;
         }
+        let card_source_oauth = card.get_str("source") == Some("t3_oauth");
         let Some(buckets) = card.get_mut("sections").and_then(Json::as_array_mut)
             .and_then(|sections| sections.iter_mut().find(|s| s.get_str("id") == Some("gemini-models")))
             .and_then(|section| section.get_mut("buckets")).and_then(Json::as_array_mut)
@@ -1839,13 +1840,13 @@ impl AntigravityProvider {
         if buckets.iter().any(|b| b.get_i64("windowSeconds") == Some(18000)) {
             return;
         }
-        if cli_active && !cli_already_fetched {
+        if cli_active && !cli_already_fetched && card_source_oauth {
             let _ = self.fetch_agy_cli_account(email, force, now);
         }
         let path = self.cache_dir.join(format!("ag_cli_{}.json", short_hash(email, 10)));
         let saved = read_json_safe(&path).and_then(|cache| {
             let at = cache.get_i64("fetchedAt")?;
-            if at > now || now - at >= 5 * 3600 * 1000 {
+            if at > now {
                 return None;
             }
             let user = cache.get("user")?;
@@ -1857,10 +1858,10 @@ impl AntigravityProvider {
                 .find(|s| s.get_str("id") == Some("gemini-models"))?.get("buckets")?.as_array()?;
             let mut row = rows.iter().find(|b| b.get_str("id") == Some("gemini-5h"))?.clone();
             let reset = to_timestamp_ms_json(row.get("resetAt")?)?;
-            if reset <= now || reset > at + 5 * 3600 * 1000 + 60000 || row.get_f64("remainingPct").is_none() {
+            if reset <= at || reset > at + 5 * 3600 * 1000 + 60000 || row.get_f64("remainingPct").is_none() {
                 return None;
             }
-            if !cli_active || now - at >= T3_OAUTH_CACHE_MS {
+            if reset <= now || !cli_active || now - at >= T3_OAUTH_CACHE_MS {
                 row.set("pendingSync", Json::from(true));
                 row.set("lastVerifiedAt", Json::from(at));
             }
@@ -3004,6 +3005,11 @@ impl AntigravityProvider {
                 force,
                 now,
             );
+            if let Some(entry) = registry.get("antigravity", key) {
+                if let Some(old) = entry.get("lastSnapshot") {
+                    restore_missing_windows(&mut final_card, old, key);
+                }
+            }
             let card_id = make_account_card_id("antigravity", key, idx == 0);
             final_card.set("id", Json::from(card_id));
 
@@ -3051,6 +3057,7 @@ impl AntigravityProvider {
 
             let mut card = snap.clone();
             self.reconcile_saved_plan(&mut card, &acct_key);
+            self.supplement_session(&mut card, &acct_key, false, true, false, now);
             let card_id = make_account_card_id("antigravity", &acct_key, cards.is_empty());
             let entry_email = non_empty_str(entry.get_str("email"))
                 .or_else(|| non_empty_str(snap.get_str("accountEmail")));
@@ -3077,8 +3084,54 @@ impl AntigravityProvider {
     }
 }
 
+fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
+    if key == "default" || old.get_str("accountKey") != Some(key)
+        || old.get_str("accountEmail").is_some_and(|e| !e.eq_ignore_ascii_case(key))
+        || card.get_bool("paidPlan") != Some(true) { return; }
+    let Some(previous) = old.get("sections").and_then(Json::as_array) else { return };
+    let Some(sections) = card.get_mut("sections").and_then(Json::as_array_mut) else { return };
+    for section in sections {
+        let Some(rows) = previous.iter().find(|s| s.get_str("id") == section.get_str("id"))
+            .and_then(|s| s.get("buckets")).and_then(Json::as_array) else { continue };
+        let Some(buckets) = section.get_mut("buckets").and_then(Json::as_array_mut) else { continue };
+        for bucket in buckets {
+            if bucket.get_bool("pendingSync") != Some(true) { continue; }
+            let Some(saved) = rows.iter().find(|r| r.get_str("id") == bucket.get_str("id")
+                && r.get_f64("remainingPct").is_some()) else { continue };
+            let verified = saved.get_i64("lastVerifiedAt").or_else(|| old.get_i64("fetchedAt"));
+            if bucket.get_f64("remainingPct").is_some() && bucket.get_i64("lastVerifiedAt") >= verified { continue; }
+            *bucket = saved.clone();
+            bucket.set("pendingSync", Json::from(true));
+            if let Some(at) = verified {
+                bucket.set("lastVerifiedAt", Json::from(at));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_session_survives_partial_poll_only_for_matching_account() {
+        let mut card = json_obj! { "paidPlan" => true, "sections" => vec![json_obj! {
+            "id" => "gemini-models", "buckets" => vec![json_obj! {
+                "id" => "gemini-5h", "pendingSync" => true
+            }]
+        }] };
+        let old = json_obj! { "accountKey" => "alice", "sections" => vec![json_obj! {
+            "id" => "gemini-models", "buckets" => vec![json_obj! {
+                "id" => "gemini-5h", "remainingPct" => 42, "resetAt" => "2026-12-18T00:00:00Z"
+            }]
+        }] };
+        let blank = card.clone();
+        restore_missing_windows(&mut card, &old, "bob");
+        assert_eq!(card, blank);
+        restore_missing_windows(&mut card, &old, "alice");
+        let row = &card.get("sections").unwrap().as_array().unwrap()[0].get("buckets").unwrap().as_array().unwrap()[0];
+        assert_eq!(row.get_i64("remainingPct"), Some(42));
+        assert_eq!(row.get_str("resetAt"), Some("2026-12-18T00:00:00Z"));
+    }
+
     use super::*;
     use crate::time::{format_iso_utc, parse_date_ms};
 

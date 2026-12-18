@@ -630,6 +630,7 @@ pub struct AppWindow {
     is_quitting: Cell<bool>,
     last_visible: Cell<bool>,
     vertical_anchor: Cell<Option<VerticalAnchor>>,
+    footer_origin: Cell<Option<(DipRect, DipRect)>>,
     programmatic_resize_until_ms: Cell<u64>,
     webview: RefCell<Option<Rc<RefCell<WebViewHost>>>>,
     tray: RefCell<Option<TrayIcon>>,
@@ -797,6 +798,7 @@ impl AppWindow {
             is_quitting: Cell::new(false),
             last_visible: Cell::new(false),
             vertical_anchor: Cell::new(None),
+            footer_origin: Cell::new(None),
             programmatic_resize_until_ms: Cell::new(0),
             webview: RefCell::new(None),
             tray: RefCell::new(Some(tray)),
@@ -948,6 +950,7 @@ impl AppWindow {
     }
 
     pub fn hide(&self) {
+        if self.footer_origin.get().is_some() { self.set_footer_height(0); }
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1061,6 +1064,30 @@ impl AppWindow {
         cb(next);
     }
 
+    // Temporary footer frames must never become the user's saved window bounds.
+    pub fn set_footer_height(&self, extra: i32) {
+        let cur = self.current_bounds_dip();
+        let mut base = cur;
+        if let Some((origin, previous)) = self.footer_origin.get() {
+            // Preserve a manual move or resize made while the ticket was visible.
+            base.height = (origin.height + cur.height - previous.height).max(MIN_HEIGHT);
+            base.y = origin.y + cur.y - previous.y;
+        }
+        let mon = monitor_for_dip_rect(base);
+        let wa = mon.work_dip;
+        let height = (base.height + extra.clamp(0, 64)).min(wa.height).max(base.height);
+        let target = DipRect {
+            height,
+            y: base.y.min(wa.y + wa.height - height).max(wa.y),
+            ..base
+        };
+        self.footer_origin.set((extra > 0).then_some((base, target)));
+        if target != cur {
+            self.programmatic_resize_until_ms.set(self.now_ms() + 250);
+            self.apply_bounds_dip_on_mon(target, &mon);
+        }
+    }
+
     pub fn fit_to_height(&self, desired: i32, auto: bool, _instant: bool, auto_fit_enabled: bool) {
         if auto && !auto_fit_enabled {
             return;
@@ -1110,7 +1137,7 @@ impl AppWindow {
     }
 
     fn schedule_save_bounds(&self) {
-        if self.now_ms() < self.programmatic_resize_until_ms.get() {
+        if self.footer_origin.get().is_some() || self.now_ms() < self.programmatic_resize_until_ms.get() {
             return;
         }
         unsafe {
@@ -1122,7 +1149,7 @@ impl AppWindow {
         unsafe {
             KillTimer(self.hwnd, TIMER_SAVE_BOUNDS);
         }
-        if self.now_ms() < self.programmatic_resize_until_ms.get() {
+        if self.footer_origin.get().is_some() || self.now_ms() < self.programmatic_resize_until_ms.get() {
             return;
         }
         let bounds = self.current_bounds_dip();
@@ -1131,7 +1158,7 @@ impl AppWindow {
     }
 
     fn keep_inside_work_area(&self) {
-        if self.now_ms() < self.programmatic_resize_until_ms.get() {
+        if self.footer_origin.get().is_some() || self.now_ms() < self.programmatic_resize_until_ms.get() {
             return;
         }
         let cur = self.current_bounds_dip();

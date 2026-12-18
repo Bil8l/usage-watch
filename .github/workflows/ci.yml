@@ -32,7 +32,25 @@ env:
   UW_SUPPORT_URL: https://ko-fi.com/X8X41GBE8P
 
 jobs:
+  release-check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      duplicate: ${{ steps.tag.outputs.duplicate }}
+    steps:
+      - id: tag
+        name: Check whether a release tag points at this exact commit
+        shell: bash
+        run: |
+          # On a lookup failure, keep the normal builds.
+          if git ls-remote --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" 'refs/tags/v*' |
+             awk -v sha="$GITHUB_SHA" '$1 == sha && $2 ~ /^refs\/tags\/v[0-9]+[.][0-9]+[.][0-9]+$/ { found=1 } END { exit !found }'; then
+            echo "duplicate=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-windows:
+    needs: release-check
+    if: ${{ !cancelled() && needs.release-check.outputs.duplicate != 'true' }}
     name: Windows (x64)
     runs-on: windows-latest
     steps:
@@ -61,6 +79,8 @@ jobs:
             dist/UsageWatch.exe.sha256
 
   build-macos:
+    needs: release-check
+    if: ${{ !cancelled() && needs.release-check.outputs.duplicate != 'true' }}
     name: macOS (Universal arm64 + x86_64)
     runs-on: macos-15-intel
     steps:
@@ -116,6 +136,9 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist/UsageWatch-macOS.dmg
           trap 'hdiutil detach "$mount"' EXIT
           test "$(readlink "$mount/Applications")" = /Applications
+          test -s "$mount/.DS_Store"
+          test -s "$mount/.background.tiff"
+          codesign --verify --deep --strict "$mount/UsageWatch.app"
           cmp "$binary" "$mount/UsageWatch.app/Contents/MacOS/UsageWatch"
           cmp "$app/Contents/Info.plist" "$mount/UsageWatch.app/Contents/Info.plist"
           test ! -e "$mount/Open Privacy & Security.html"
@@ -130,6 +153,8 @@ jobs:
             dist/UsageWatch-macOS-app.zip
 
   build-linux:
+    needs: release-check
+    if: ${{ !cancelled() && needs.release-check.outputs.duplicate != 'true' }}
     name: Linux (${{ matrix.arch }})
     strategy:
       fail-fast: false

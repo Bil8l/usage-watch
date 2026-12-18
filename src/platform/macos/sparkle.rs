@@ -31,9 +31,9 @@ pub extern "C" fn uw_sparkle_status(code: i32) {
         0 => ("idle", ""),
         1 => ("checking", ""),
         2 => ("up-to-date", ""),
-        3 => ("error", "Updater unavailable. Download the installer."),
-        5 => ("error", "Sparkle rejected the update signature or bundle."),
-        _ => ("error", "Update failed. Try again or download the installer."),
+        3 => ("error", "Updater unavailable"),
+        5 => ("error", "Verification failed"),
+        _ => ("error", "Update failed"),
     };
     updater.sparkle_state(state, message);
 }

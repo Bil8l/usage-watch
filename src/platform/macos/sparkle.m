@@ -53,7 +53,9 @@ static SPUUpdater *sparkleUpdater;
 static UWTestDriver *testDriver;
 #endif
 
-void uw_sparkle_start(bool automatic) {
+static bool automaticChecks;
+
+static void startSparkle(bool automatic, bool backgroundCheck) {
     NSCAssert(NSThread.isMainThread, @"Sparkle requires the main thread");
     NSBundle *bundle = NSBundle.mainBundle;
     NSURL *url = [NSURL URLWithString:[bundle objectForInfoDictionaryKey:@"SUFeedURL"] ?: @""];
@@ -98,18 +100,23 @@ void uw_sparkle_start(bool automatic) {
 #ifdef UW_SPARKLE_LAB
     if (testDriver) { [updater checkForUpdates]; return; }
 #endif
-    if (automatic) [updater checkForUpdatesInBackground];
+    if (automatic && backgroundCheck) [updater checkForUpdatesInBackground];
+}
+
+void uw_sparkle_start(bool automatic) {
+    automaticChecks = automatic;
+    startSparkle(automatic, true);
 }
 
 void uw_sparkle_check(void) {
-    if (!sparkleUpdater) {
-        uw_sparkle_status(3);
-    } else if (sparkleUpdater.canCheckForUpdates) {
+    if (!sparkleUpdater) startSparkle(automaticChecks, false);
+    if (sparkleUpdater.canCheckForUpdates) {
         uw_sparkle_status(1);
         [sparkleUpdater checkForUpdates];
     }
 }
 
 void uw_sparkle_set_automatic(bool enabled) {
+    automaticChecks = enabled;
     sparkleUpdater.automaticallyChecksForUpdates = enabled;
 }

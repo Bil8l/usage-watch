@@ -195,6 +195,7 @@ fn build_macos_native_ui(manifest_dir: &Path, out_dir: &Path) {
     if let Some(dir) = lab.or(production) {
         let dir = PathBuf::from(dir).canonicalize().expect("Sparkle lab directory");
         assert!(dir.join("Sparkle.framework/Sparkle").is_file());
+        println!("cargo:rerun-if-changed={}", src.with_file_name("install.m").display());
         let bridge = src.with_file_name("sparkle.m");
         println!("cargo:rerun-if-changed={}", bridge.display());
         println!("cargo:rustc-cfg=uw_sparkle");

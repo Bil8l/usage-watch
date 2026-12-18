@@ -4,6 +4,9 @@
 #import <Cocoa/Cocoa.h>
 #ifdef UW_SPARKLE
 #import "sparkle.m"
+#ifndef UW_SPARKLE_LAB
+#import "install.m"
+#endif
 #endif
 #import <WebKit/WebKit.h>
 #import <CoreServices/CoreServices.h>

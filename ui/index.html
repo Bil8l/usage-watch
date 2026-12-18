@@ -99,9 +99,6 @@
 
     <main class="content" id="main-view">
       <div id="account-prompt" aria-live="polite" hidden></div>
-      <div id="mac-install-note" class="update-banner" hidden>
-        Move UsageWatch to Applications and open it there.
-      </div>
       <div class="state-box" id="loading-state">
         <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
         <p class="state-title">Checking local sessions…</p>
@@ -285,17 +282,6 @@
                     <button type="button" class="btn-update-cta" id="btn-settings-update" hidden>Update</button>
                     <button type="button" class="btn-discover" id="btn-check-updates" aria-label="Check for updates">Check for updates</button>
                   </div>
-                  <div class="mac-dmg-guide" id="about-mac-dmg-guide" hidden>
-                    <div class="mac-dmg-actions">
-                      <button type="button" class="btn-xs mac-privacy-btn" id="btn-about-mac-privacy">
-                        <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#shield"/></svg>
-                        <span>Open Privacy &amp; Security</span>
-                        <svg class="glyph mac-ext-glyph" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg>
-                      </button>
-                      <button type="button" class="mac-redownload-btn" id="btn-about-mac-redownload">Download again</button>
-                    </div>
-                  </div>
-                  <button type="button" id="mac-manual-update" class="mac-redownload-btn" hidden>Download installer ↗</button>
                   <label class="auto-check" for="check-updates">Automatically check for updates
                     <input type="checkbox" id="check-updates" class="toggle-switch" role="switch" />
                   </label>
@@ -369,17 +355,6 @@
             </div>
             <div class="update-progress whats-new-progress" id="whats-new-progress" hidden>
               <div class="update-progress-fill" id="whats-new-progress-fill"></div>
-            </div>
-          </div>
-
-          <div class="mac-dmg-guide mac-dmg-card" id="whats-new-mac-dmg-guide" hidden>
-                    <div class="mac-dmg-actions">
-              <button type="button" class="btn-xs mac-privacy-btn" id="btn-whats-new-mac-privacy">
-                <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#shield"/></svg>
-                <span>Open Privacy &amp; Security</span>
-                <svg class="glyph mac-ext-glyph" aria-hidden="true"><use href="media/icons.svg#arrow-up-right"/></svg>
-              </button>
-              <button type="button" class="mac-redownload-btn" id="btn-whats-new-mac-redownload">Download again</button>
             </div>
           </div>
 

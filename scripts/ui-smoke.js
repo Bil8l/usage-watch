@@ -2,6 +2,7 @@
 (async () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitForHeight(expected) {
+    const caller = new Error().stack;
     // Expanding past the compact breakpoint reveals the header and changes padding.
     const target = () => state.settingsOpen
       ? Math.min(Math.max(state.whatsNewOpen ? 260 : 480, measureDesiredWindowHeight()), screen.availHeight - 28)
@@ -13,7 +14,7 @@
       }
       await sleep(75);
     }
-    throw new Error('window height ' + innerHeight + ', expected ' + target());
+    throw new Error('window height ' + innerHeight + ', expected ' + target() + ' on ' + state.activeSettingsTab + ' ' + caller);
   }
   async function capture(name) {
     if (window.usageWatch.platform !== 'darwin') return;
@@ -36,14 +37,27 @@
       {remainingPct:12, resetAt:9000}
     ]}]};
     const projected = projectQuota(cached, 1000).sections[0].buckets;
-    check(projected[0].remainingPct === null && projected[0].expiredWindow &&
+    check(projected[0].remainingPct === 100 && projected[0].estimatedReset &&
       projected[0].resetAt === null && projected[1].remainingPct === 12 &&
       cached.sections[0].buckets[0].remainingPct === 0, 'cached usage stays measured');
     const offline = {...cached, accountKey:'offline', providerType:'antigravity', isActiveAccount:false};
     const estimate = (sub, now) => projectQuota({...offline, subscription:sub}, now).sections[0].buckets[0];
-    check(estimate(null, 999).remainingPct === 0 && estimate(null, 1000).remainingPct === null, 'expired window is not current usage');
+    check(estimate(null, 999).remainingPct === 0 && estimate(null, 1000).remainingPct === 100, 'offline refill');
     check(!estimate({status:'expired'}, 1000).estimatedReset, 'expired subscription');
     check(!estimate({endsAt:new Date(1000).toISOString()}, 1001).estimatedReset, 'elapsed subscription');
+    check(formatCountdown(203040000, 0) === '2d 8h' &&
+      formatCountdown(86400000, 0) === '1d' &&
+      formatCountdown(82800000, 0) === '23h 00m', 'weekly countdown and final day');
+    check(formatCountdown(18001000, 1000) === '5h 00m' &&
+      formatCountdown(18001000, 61000) === '4h 59m', 'five hour timer advances');
+    const saved = buildSectionBuckets({buckets:[{id:'gemini-5h', label:'5h', pendingSync:true,
+      remainingPct:51, lastVerifiedAt:1000, resetAt:18001000}]}, 'remaining', false, 2000);
+    check(saved.querySelector('.bucket-reset').textContent === '5h 00m', 'saved timer visible');
+    celebrateRefill([{provider:'codex', key:'b', label:'Andy', window:'5h'}]);
+    const gift = document.querySelector('.refill-gift');
+    check(gift.querySelector('.provider-logo') && gift.textContent === '5h reset – 100%', 'private refill ticket');
+    check(gift.closest('.refill-footer') === els.shell.lastElementChild && !els.providerList.contains(gift), 'ticket has a separate footer');
+    closeRefill();
     const weekly = buildSectionBuckets({buckets:[
       {id:'gemini-weekly', label:'Weekly', pendingSync:true},
       {id:'codex-5h', label:'5h', remainingPct:0, usedPct:100, blockedBy:'Limit reached'},
@@ -155,14 +169,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.3',
+          latestVersion: '1.6.4',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.3',
-          releaseNotes: '## v1.6.3\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.4',
+          releaseNotes: '## v1.6.4\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.3', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.4', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
@@ -323,60 +337,32 @@
     livePendingBar.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
     await sleep(40);
     check(tipEl.hidden, 'pending weekly hover tooltip hides on pointerout');
-    // Verify macOS unsigned DMG update + Privacy & Security inline guidance (and hidden on non-Mac / signed builds).
+    // Sparkle errors must never add installation controls to the shared layout.
     const savedPlat = state.platform;
     const savedUpd = state.updater;
-    const macDmgUpdater = {
-      currentVersion: '1.6.2',
-      status: 'available',
-      latestVersion: '1.6.3',
-      canAutoUpdate: false,
-      assetKind: 'dmg',
-      assetName: 'UsageWatch-macOS.dmg',
-      releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.3',
-      releaseNotes: '## v1.6.3\n\n### Features\n- **In-app What\'s New:** Curated highlights with icons.\n\n### Fixes\n- **macOS updates:** Cleaner DMG update guidance.\n\n### Improvements\n- Removed Cached badge and refined spacing.'
-    };
-    state.platform = 'win32';
-    state.updater = macDmgUpdater;
-    state.macDmgRequestedVersion = '1.6.3';
-    renderUpdaterUi();
-    check(els.aboutMacDmgGuide.hidden && els.whatsNewMacDmgGuide.hidden, 'mac dmg guide hidden on windows');
-    state.platform = 'darwin';
-    state.macDmgRequestedVersion = null;
-    state.updater = { ...macDmgUpdater, canAutoUpdate: true };
-    renderUpdaterUi();
-    check(els.aboutMacDmgGuide.hidden && els.whatsNewMacDmgGuide.hidden, 'mac dmg guide hidden on signed builds');
-    state.updater = {...macDmgUpdater, status:'error', canAutoUpdate:true, assetKind:'macos-app-zip',
-      error:'macOS could not verify the update.'};
-    renderUpdaterUi();
-    check(!els.updateBanner.hidden && els.btnUpdateAction.textContent === 'Download', 'failed mac install offers DMG');
-    check(!els.btnSettingsUpdate.hidden && els.btnSettingsUpdate.textContent === 'Download', 'manual fallback in About');
-    state.updater = macDmgUpdater;
-    renderUpdaterUi();
-    const macPill = document.getElementById('release-pill');
-    const macPillBtn = document.getElementById('pill-update');
-    check(!macPill.hidden && macPillBtn.textContent === 'Update · v1.6.3', 'mac update pill before click');
-    check(els.aboutMacDmgGuide.hidden && els.whatsNewMacDmgGuide.hidden, 'mac dmg guide hidden before click');
-    macPillBtn.click();
-    await sleep(120);
-    check(state.settingsOpen && state.activeSettingsTab === 'about', 'mac pill click opens about');
-    check(!els.aboutMacDmgGuide.hidden && els.btnSettingsUpdate.hidden, 'mac dmg guide revealed in about');
-    check(els.updaterSettingsMsg.textContent === 'Replace in Applications', 'mac about status updated');
-    check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'mac about no horizontal overflow');
-    openWhatsNew();
-    await sleep(120);
-    check(!els.whatsNewMacDmgGuide.hidden && els.btnWhatsNewUpdate.hidden, 'mac dmg guide revealed in whats new');
-    for (const icon of els.whatsNewMacDmgGuide.querySelectorAll('.glyph use')) {
-      check(icon.getBBox().width > 0, 'missing mac dmg icon ' + icon.getAttribute('href'));
+    setSettingsOpen(true, 'about');
+    await waitForHeight();
+    for (const status of ['idle', 'checking', 'up-to-date', 'error']) {
+      state.updater = { currentVersion: RELEASE_HISTORY[0][0], status,
+        error: status === 'error' ? 'Updater unavailable' : '' };
+      let windows;
+      for (const platform of ['win32', 'darwin']) {
+        state.platform = platform;
+        renderUpdaterUi();
+        const card = document.querySelector('.about-updates');
+        const buttons = [...card.querySelectorAll('button')].filter(b => !b.hidden);
+        const layout = [card.offsetHeight, ...buttons.map(b => b.textContent.trim())].join('|');
+        if (platform === 'win32') windows = layout;
+        else check(layout === windows, 'Mac/Windows About parity ' + status);
+        check(!card.querySelector('.mac-dmg-guide, #mac-manual-update'), 'no installation controls');
+        check(!els.btnCheckUpdates.hidden && els.btnSettingsUpdate.hidden, 'one update action');
+        check(els.btnCheckUpdates.disabled === (status === 'checking'), 'checking state');
+        if (status === 'error') check(els.btnCheckUpdates.textContent === 'Retry', 'retry check');
+      }
     }
-    check(els.whatsNewStatus.textContent === 'Replace in Applications', 'mac whats new status updated');
-    check(els.whatsNewBody.scrollWidth <= els.whatsNewBody.clientWidth + 1, 'mac whats new no horizontal overflow');
-    els.btnWhatsNewClose.click();
-    await sleep(80);
-    check(!state.whatsNewOpen && state.settingsOpen && state.activeSettingsTab === 'about', 'mac whats new close stays in about');
+    check(!document.querySelector('#mac-install-note, .mac-dmg-guide'), 'no legacy install banners');
     state.platform = savedPlat;
     state.updater = savedUpd;
-    state.macDmgRequestedVersion = null;
     renderUpdaterUi();
     report(true, [window.usageWatch.platform, innerWidth, start, expanded, innerHeight]);
   } catch (e) {

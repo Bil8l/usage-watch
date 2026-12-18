@@ -348,7 +348,12 @@ pub fn temporary_mac_copy(path: &Path) -> bool {
 #[cfg(test)]
 #[test]
 fn mac_login_uses_installed_copy() {
-    for path in ["/Volumes/Usage Watch", "/private/var/folders/x/AppTranslocation/id/d"] {
+    for path in [
+        "/Volumes/Usage Watch",
+        "/Volumes/Usage Watch 1.6.3 Installer",
+        "/Volumes/Usage Watch 1.6.3 Installer 1",
+        "/private/var/folders/x/AppTranslocation/id/d",
+    ] {
         assert!(temporary_mac_copy(&Path::new(path).join("UsageWatch.app/Contents/MacOS/UsageWatch")));
     }
     assert!(temporary_mac_copy(&home_dir().join("Downloads/UsageWatch.app/Contents/MacOS/UsageWatch")));

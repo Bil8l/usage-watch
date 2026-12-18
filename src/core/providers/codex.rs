@@ -679,13 +679,14 @@ impl CodexProvider {
             return None;
         }
 
+        let fetched_at = meta.get_i64("fetchedAt").filter(|&t| t > 0).unwrap_or(now);
         let plan = format_plan_type(data.get_str("plan_type"));
         let mut buckets: Vec<Json> = Vec::new();
 
         if let Some(rl) = data.get("rate_limit").filter(|v| v.is_object()) {
             if let Some(pw) = rl.get("primary_window") {
                 if let Some(mut primary) =
-                    Self::build_window_bucket("codex-primary", pw, None, now)
+                    Self::build_window_bucket("codex-primary", pw, None, fetched_at)
                 {
                     if is_truthy(rl.get("limit_reached")) {
                         primary.set("blockedBy", Json::from("Limit reached"));
@@ -694,7 +695,7 @@ impl CodexProvider {
                 }
             }
             if let Some(sw) = rl.get("secondary_window") {
-                if let Some(secondary) = Self::build_window_bucket("codex-secondary", sw, None, now)
+                if let Some(secondary) = Self::build_window_bucket("codex-secondary", sw, None, fetched_at)
                 {
                     buckets.push(secondary);
                 }
@@ -706,7 +707,7 @@ impl CodexProvider {
             .and_then(|c| c.get("primary_window"))
         {
             if let Some(cr) =
-                Self::build_window_bucket("codex-review", cr_pw, Some("Code Review"), now)
+                Self::build_window_bucket("codex-review", cr_pw, Some("Code Review"), fetched_at)
             {
                 buckets.push(cr);
             }
@@ -727,7 +728,7 @@ impl CodexProvider {
                     .or_else(|| non_empty_str(extra.get_str("metered_feature")))
                     .unwrap_or("Additional Limit");
                 let extra_id = format!("codex-extra-{}", slugify(name));
-                if let Some(b) = Self::build_window_bucket(&extra_id, pw, Some(name), now) {
+                if let Some(b) = Self::build_window_bucket(&extra_id, pw, Some(name), fetched_at) {
                     buckets.push(b);
                 }
             }
@@ -860,7 +861,6 @@ impl CodexProvider {
         let is_active = meta.get_bool("isActiveAccount") != Some(false);
         let status = non_empty_str(meta.get_str("status")).unwrap_or("live");
         let status_detail = meta.get_str("statusDetail").unwrap_or("");
-        let fetched_at = meta.get_i64("fetchedAt").filter(|&t| t > 0).unwrap_or(now);
         let source = non_empty_str(meta.get_str("source")).unwrap_or("oauth_api");
 
         Some(json_obj! {
