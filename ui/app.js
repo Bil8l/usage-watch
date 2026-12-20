@@ -1669,7 +1669,7 @@ function showRefillTicket({provider, window: period, unlocked, account}) {
   const reward = document.createElement('strong');
   reward.textContent = unlocked ? 'Ready again!' : '100%';
   const label = document.createElement('span');
-  label.textContent = unlocked ? (account || provider) + ' · ' + period + ' reset' : (period || 'Usage') + ' reset';
+  label.textContent = unlocked ? (account || provider) + ' · ' + period + ' reset' : (period || 'Usage') + ' reset – ';
   gift.append(providerMark(provider), label, reward);
   if (unlocked) {
     gift.classList.add('unlocked');
@@ -3640,7 +3640,7 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
-  ['1.6.5', [
+  ['1.6.6', [
     { kind:'feature', title:'Limit countdowns', detail:'See which limit you reached and how much time remains. Hover over the badge to see both usage rows.' },
     { kind:'fix', title:'Antigravity accounts', detail:'Partial responses preserve recent readings and no longer turn an unconfirmed plan into Free.' },
     { kind:'improvement', title:'Reset alerts', detail:'Usage Watch waits for a fresh reading after a limit is reached before celebrating restored usage.' },

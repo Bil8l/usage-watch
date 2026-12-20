@@ -1,6 +1,6 @@
 [package]
 name = "usage-watch"
-version = "1.6.5"
+version = "1.6.6"
 edition = "2021"
 description = "Portable native desktop widget for tracking AI usage limits and reset times across accounts on Windows, macOS, and Linux."
 license = "MIT"

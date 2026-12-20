@@ -48,7 +48,7 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 2. In **Settings → Accounts**, select a provider to show or hide it. Select its dot to change the color. Use **Rescan** to find a missing account.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
 
-### [New in v1.6.5](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.5)
+### [New in v1.6.6](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.6)
 
 
 - See whether your five-hour or weekly limit ran out. The ring shows the fraction of that window left. Hover to reveal the underlying usage.

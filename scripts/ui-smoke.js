@@ -64,6 +64,10 @@
     check(gift.querySelector('.provider-logo') && gift.textContent === '5h reset – 100%', 'private refill ticket');
     check(gift.closest('.refill-footer') === els.shell.lastElementChild && !els.providerList.contains(gift), 'ticket has a separate footer');
     closeRefill();
+    showRefillTicket({provider:'codex', account:'Demo', window:'5h', unlocked:true});
+    const unlock = document.querySelector('.refill-gift.unlocked');
+    check(unlock && unlock.textContent.includes('Ready again!'), 'confirmed unlock celebration');
+    closeRefill();
     const weekly = buildSectionBuckets({buckets:[
       {id:'gemini-weekly', label:'Weekly', pendingSync:true},
       {id:'codex-5h', label:'5h', remainingPct:0, usedPct:100, blockedBy:'Limit reached'},
@@ -175,14 +179,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.5',
+          latestVersion: '1.6.7',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.5',
-          releaseNotes: '## v1.6.5\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.7',
+          releaseNotes: '## v1.6.7\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.5', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.7', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
