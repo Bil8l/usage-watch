@@ -269,7 +269,7 @@ function formatTicketExpiry(expiresIso, now = Date.now()) {
 
 function formatPct(value) {
   if (value === null || value === undefined || !Number.isFinite(value)) return '--';
-  return Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
+  return `${Math.round(value)}%`;
 }
 
 function getLevelClass(remainingPct, blockedBy, unlimited) {
@@ -1662,13 +1662,25 @@ function showNextRefill() {
   showRefillTicket(refillQueue.shift());
 }
 
-function showRefillTicket({provider, window: period}) {
+function showRefillTicket({provider, window: period, unlocked, account}) {
   const gift = document.createElement('div');
   gift.className = 'refill-gift';
   gift.setAttribute('role', 'status');
   const reward = document.createElement('strong');
-  reward.textContent = '100%';
-  gift.append(providerMark(provider), period ? period + ' reset – ' : 'Reset – ', reward);
+  reward.textContent = unlocked ? 'Ready again!' : '100%';
+  const label = document.createElement('span');
+  label.textContent = unlocked ? (account || provider) + ' · ' + period + ' reset' : (period || 'Usage') + ' reset';
+  gift.append(providerMark(provider), label, reward);
+  if (unlocked) {
+    gift.classList.add('unlocked');
+    for (let i = 0; i < 18; i++) {
+      const bit = document.createElement('i');
+      bit.style.setProperty('--x', (i % 2 ? 1 : -1) * (15 + (i * 17) % 82) + 'px');
+      bit.style.setProperty('--y', -(8 + (i * 13) % 28) + 'px');
+      bit.style.animationDelay = (i % 5) * 38 + 'ms';
+      gift.appendChild(bit);
+    }
+  }
   const opening = !refillFooter;
   if (opening) {
     const el = document.createElement('div');
@@ -1700,6 +1712,67 @@ function showRefillTicket({provider, window: period}) {
   else reveal();
 }
 
+function pauseWindow(provider) {
+  if (!['antigravity', 'codex'].includes(provider.providerType || provider.id)) return null;
+  // When both windows are spent, the later reset determines access.
+  return (provider.sections?.[0]?.buckets || []).reduce((latest, b) => {
+    // A resumed poll can report a fraction such as 0.1% for a spent window.
+    // Match formatPct without treating missing or last-seen data as zero.
+    const showsZero = Number.isFinite(b.remainingPct) && Math.round(b.remainingPct) === 0;
+    if (b.unlimited || (b.pendingSync && !b.weeklyPaused) || (!showsZero && !b.blockedBy) ||
+        !(Date.parse(b.resetAt) > (latest ? Date.parse(latest.resetAt) : 0))) return latest;
+    return b;
+  }, null);
+}
+
+const pauseStarts = new Map();
+function pauseStart(provider, bucket, now) {
+  const key = JSON.stringify([provider.providerType, provider.accountKey || provider.id, bucket.id]);
+  const storageKey = 'quota.pause.' + key;
+  let saved = pauseStarts.get(key);
+  if (!saved) {
+    try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
+  }
+  const history = Number.isFinite(bucket.exhaustedAt) && bucket.exhaustedAt <= now
+    ? bucket.exhaustedAt : now;
+  if (saved?.reset !== bucket.resetAt || !Number.isFinite(saved.start) || saved.start > history) {
+    saved = {reset:bucket.resetAt, start:history};
+    try { localStorage.setItem(storageKey, JSON.stringify(saved)); } catch {}
+  }
+  pauseStarts.set(key, saved);
+  return saved.start;
+}
+
+function updateResetRing(ring, now) {
+  const end = Number(ring.dataset.deadline);
+  const left = Math.max(0, Math.min(1, (end - now) / Math.max(1, end - Number(ring.dataset.start))));
+  ring.style.strokeDashoffset = String(100 * (1 - left));
+  const notice = ring.closest('.weekly-notice');
+  notice.dataset.stage = left > .75 ? 'red' : left > .5 ? 'orange' : left > .2 ? 'yellow' : 'green';
+  setText(notice.querySelector('time'), formatCountdown(Number(ring.dataset.deadline), now));
+}
+
+function resetIndicator(provider, bucket, now) {
+  const notice = document.createElement('div');
+  const weekly = bucket.windowSeconds === 604800 || /weekly/i.test(bucket.id + ' ' + bucket.label)
+    || (!bucket.windowSeconds && /secondary/i.test(bucket.id));
+  const period = weekly ? 'Weekly' : bucket.windowSeconds && bucket.windowSeconds !== 18000 ? 'Session' : '5-hour';
+  notice.className = 'weekly-notice';
+  notice.innerHTML = '<div class="reset-summary"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">' +
+    '<circle cx="18" cy="18" r="16" opacity=".18"/>' +
+    '<circle class="reset-ring" cx="18" cy="18" r="16" pathLength="100" stroke-dasharray="100" transform="rotate(-90 18 18)"/>' +
+    '</svg><div><strong>' + period + ' limit reached</strong><span>Resets in <time></time></span></div></div>';
+  notice.querySelector('time').dateTime = bucket.resetAt;
+  const ring = notice.querySelector('.reset-ring');
+  ring.dataset.deadline = Date.parse(bucket.resetAt);
+  const windowSeconds = weekly ? 604800 : bucket.windowSeconds || 18000;
+  ring.dataset.start = windowSeconds === 604800 || windowSeconds === 18000
+    ? Number(ring.dataset.deadline) - windowSeconds * 1000
+    : pauseStart(provider, bucket, now);
+  updateResetRing(ring, now);
+  return notice;
+}
+
 // Derive the refill from the saved timestamp without overwriting the provider reading.
 function projectQuota(provider, now) {
   if (!provider.sections) return provider;
@@ -1719,6 +1792,12 @@ function projectQuota(provider, now) {
           pendingSync:true, lastVerifiedAt:null, blockedBy:null, expiredWindow:true,
           detail:label + 'Refresh or sign in to get the current reading.'};
       }
+      // Keep fractional balances in history, but show only usable whole percentages here.
+      if ((provider.providerType || provider.id) === 'antigravity' &&
+          (/weekly/i.test(bucket.id) || bucket.label === 'Weekly') && !bucket.unlimited &&
+          (bucket.weeklyPaused ?? (bucket.remainingPct > 0 && bucket.remainingPct < 1))) {
+        return {...bucket, remainingPct:0, usedPct:100};
+      }
       return bucket;
     })
   }))};
@@ -1730,6 +1809,7 @@ let lastSubDay = calendarDay();
 const liveNodes = { resets: [], subs: [], tickets: [], paces: [] };
 
 function refreshLiveNodeCache() {
+  liveNodes.rings = els.providerList.querySelectorAll('.reset-ring');
   liveNodes.resets = Array.from(els.providerList.querySelectorAll('[data-reset-at]'));
   liveNodes.subs = Array.from(els.providerList.querySelectorAll('[data-sub-ends-at]'));
   liveNodes.tickets = Array.from(els.providerList.querySelectorAll('[data-ticket-expires-at]'));
@@ -1771,6 +1851,10 @@ function tickCountdowns() {
     }
 
     if (now >= nextReset) renderProviders();
+    for (const ring of liveNodes.rings || []) {
+      updateResetRing(ring, now);
+      nextDelay = Math.min(nextDelay, 1000);
+    }
     if (Number.isFinite(nextReset)) {
       nextDelay = Math.min(nextDelay, Math.max(250, nextReset - now + 50));
     }
@@ -2725,6 +2809,12 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   });
 
   entity.appendChild(sectionsWrap);
+  const pause = pauseWindow(prov);
+  if (pause) {
+    entity.classList.add('weekly-paused');
+    if (prov.resetCredits?.available > 0) entity.classList.add('has-ticket');
+    entity.appendChild(resetIndicator(prov, pause, now));
+  }
   if (subscriptionDueEnabled && !inlineBilling) {
     const subStrip = buildSubscriptionStrip(prov, now);
     if (subStrip) {
@@ -2769,7 +2859,8 @@ function accountView(p) {
 
 function accountStructure(p, perfectRateEnabled) {
   const sub = p.subscription;
-  return [p.id, p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
+  const pause = pauseWindow(p);
+  return [p.id, pause && [pause.id, pause.resetAt, pause.windowSeconds, pause.exhaustedAt], p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
     p.isActiveAccount, p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map((s, si) => [s.id || si, s.label, s.buckets?.map(b => {
@@ -3086,6 +3177,61 @@ async function refreshQuotas(manual = true) {
   }
 }
 
+// Remember the deadline across polls: a fresh snapshot may already contain
+// the next window by the time the widget wakes up.
+const hiddenResets = new Map();
+function renderReturnNotices(accounts, hidden, now) {
+  const host = document.getElementById('return-notices');
+  const rows = [];
+  for (const id of hiddenResets.keys()) if (!hidden.has(id)) hiddenResets.delete(id);
+  for (const p of accounts) {
+    const id = (p.providerType || p.id) + ':' + p.accountKey;
+    if (!hidden.has(id)) continue;
+    const tracked = hiddenResets.get(id) || {};
+    hiddenResets.set(id, tracked);
+    const projected = projectQuota(p, now);
+    const pause = pauseWindow(projected);
+    const ticket = p.resetCredits;
+    const expiry = Date.parse(ticket?.expiresAt);
+    const available = ticket?.available > 0 && (!Number.isFinite(expiry) || expiry > now);
+    if (available && expiry > now) nextReset = Math.min(nextReset, expiry);
+    if (pause) {
+      tracked.deadline = Date.parse(pause.resetAt);
+      tracked.bucket = pause.id;
+      tracked.message = null;
+    } else if (tracked.deadline) {
+      const current = projected.sections?.[0]?.buckets?.find(b => b.id === tracked.bucket);
+      if (current?.remainingPct >= 1 && !current.pendingSync && !current.estimatedReset) {
+        tracked.message = 'Usage available again';
+        delete tracked.deadline;
+      } else if (now >= tracked.deadline) {
+        tracked.message = 'Reset due';
+      }
+    }
+    const key = available ? 'ticket-' + ticket.expiresAt + '-' + ticket.available : tracked.message;
+    if (!key) { tracked.dismissed = null; continue; }
+    if (tracked.dismissed === key) continue;
+    const row = document.createElement('div');
+    row.className = 'return-notice';
+    const label = document.createElement('span');
+    label.textContent = (p.accountLabel || accountName(p)) + ' · ' + (available ? 'Reset ticket available' : tracked.message);
+    const show = document.createElement('button');
+    show.textContent = 'Show account';
+    show.onclick = () => {
+      changeList('hiddenAccounts', id, false);
+      renderProviders();
+    };
+    const dismiss = document.createElement('button');
+    dismiss.textContent = '×';
+    dismiss.setAttribute('aria-label', 'Dismiss ' + label.textContent);
+    dismiss.onclick = () => { tracked.dismissed = key; renderProviders(); };
+    row.append(label, show, dismiss);
+    rows.push(row);
+  }
+  host.hidden = !rows.length;
+  host.replaceChildren(...rows);
+}
+
 function renderProviders() {
   const snap = state.snapshot;
   const displayMode = state.config?.ui?.displayMode || 'remaining';
@@ -3102,6 +3248,9 @@ function renderProviders() {
   if (!els.loadingState.hidden) els.loadingState.hidden = true;
   updateSyncTimestamp();
   const hidden = new Set(state.config?.ui?.hiddenAccounts || []);
+  const now = Date.now();
+  nextReset = Infinity;
+  if (snap) renderReturnNotices(snap.providers || [], hidden, now);
   const providers = (snap?.providers || []).filter(p =>
     !p.accountKey || !hidden.has((p.providerType || p.id) + ':' + p.accountKey));
 
@@ -3151,8 +3300,6 @@ function renderProviders() {
   }
 
 
-  const now = Date.now();
-  nextReset = Infinity;
   let patchedAny = false;
   for (const grp of groups) {
     grp.accounts = grp.accounts.map(p => projectQuota(p, now));
@@ -3493,6 +3640,12 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.5', [
+    { kind:'feature', title:'Limit countdowns', detail:'See which limit you reached and how much time remains. Hover over the badge to see both usage rows.' },
+    { kind:'fix', title:'Antigravity accounts', detail:'Partial responses preserve recent readings and no longer turn an unconfirmed plan into Free.' },
+    { kind:'improvement', title:'Reset alerts', detail:'Usage Watch waits for a fresh reading after a limit is reached before celebrating restored usage.' },
+    { kind:'fix', title:'Activity indicator', detail:'Quota refreshes no longer overwrite newer activity updates.' }
+  ]],
   ['1.6.4', [
     { kind:'feature', title:'Reset alerts', detail:'A small ticket appears below your accounts at reset time. Windows also plays a chime and shows a notification without your account name.' },
     { kind:'fix', title:'Saved countdowns', detail:'Known reset times keep counting down when you switch accounts. Reset ~ marks an estimated refill until the next sync.' },
@@ -4308,6 +4461,7 @@ function measureDesiredWindowHeight() {
     bodyH = Math.ceil(els.loadingState.getBoundingClientRect().height);
   }
   if (els.accountPrompt.parentNode === els.mainView) bodyH += els.accountPrompt.offsetHeight;
+  bodyH += document.getElementById('return-notices').offsetHeight;
   const desired = topH + bannerH + bodyH + padH + 4;
   updateOverflowBar();
   return desired;
@@ -4619,6 +4773,7 @@ function wireDialogFocus() {
   }
 }
 
+let lastActivityJson = '';
 function wireEvents() {
   wireTips();
   wireManagement();
@@ -4628,7 +4783,6 @@ function wireEvents() {
     for (const animation of document.getAnimations()) animation.cancel();
     scheduleAutoFit();
   });
-  let lastActivityJson = '';
   const pendingHidden = {
     quota: false,
     activity: false,
@@ -4981,23 +5135,15 @@ function wireEvents() {
   window.usageWatch.onQuotaUpdate((snap) => {
     state.snapshot = snap;
     state.refreshFailed = false;
-    let newActivity = false;
-    if (snap?.activity) {
-      const nextJson = JSON.stringify(snap.activity);
-      if (nextJson !== lastActivityJson) {
-        lastActivityJson = nextJson;
-        state.activity = snap.activity;
-        newActivity = true;
-      }
-    }
+    // Quota snapshots can be replayed after a newer activity event.
+    // Only the initial payload and the live activity channel own the dots.
     if (document.hidden) {
       pendingHidden.quota = true;
-      if (newActivity) pendingHidden.activity = true;
       return;
     }
     renderProviders();
     if (!state.updater?.sparkleLab) checkLocalSessions(45000);
-    if (newActivity) applyActivityToDom();
+    applyActivityToDom();
     if (state.availableAccounts.length > 0) renderAvailableAccounts();
     if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
       applyConfigToDom(state.config);
@@ -5172,7 +5318,7 @@ async function init() {
   }
   state.config = initial.config;
   state.snapshot = initial.snapshot || state.snapshot;
-  state.activity = initial.activity || initial.snapshot?.activity || {};
+  if (!lastActivityJson) state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
   if (state.updater?.sparkleLab) {
     els.checkLogin.disabled = true;

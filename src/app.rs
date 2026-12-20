@@ -248,7 +248,88 @@ fn play_refill_chime() {
     }
 }
 
-type ResetDeadline = (i64, Json);
+#[derive(Default)]
+struct UnlockTracker {
+    // Provider, stable account key, and the exhausted bucket within the primary section.
+    pending: HashMap<(String, String), (String, i64, Json)>,
+}
+
+impl UnlockTracker {
+    fn observe(&mut self, snapshot: &Json, now: i64) -> Vec<Json> {
+        let mut due = Vec::new();
+        for p in snapshot.get("providers").and_then(Json::as_array).unwrap_or_default() {
+            if p.get_str("status") != Some("live") { continue; }
+            let Some(fetched) = p.get_i64("fetchedAt") else { continue };
+            let Some(account) = p.get_str("accountKey").or_else(|| p.get_str("id")) else { continue };
+            let provider = p.get_str("providerType").unwrap_or_default();
+            let key = (provider.to_owned(), account.to_owned());
+            if p.get("subscription").and_then(|s| s.get_str("status")) == Some("expired") {
+                self.pending.remove(&key);
+                continue;
+            }
+            let Some(rows) = p.get("sections").and_then(Json::as_array)
+                .and_then(|s| s.first()).and_then(|s| s.get("buckets")).and_then(Json::as_array)
+            else { continue };
+            let deadline = |b: &Json| b.get("resetAt").and_then(crate::time::to_timestamp_ms_json);
+            let spent = |b: &Json| {
+                b.get_bool("unlimited") != Some(true) && (b.get_bool("weeklyPaused") == Some(true)
+                    || (b.get_bool("pendingSync") != Some(true) &&
+                        (b.get_f64("remainingPct").is_some_and(|r| r.round() == 0.0)
+                        || b.get_str("blockedBy").is_some_and(|v| !v.is_empty()))))
+            };
+            if let Some(b) = rows.iter().filter(|b| spent(b)).max_by_key(|b| deadline(b)) {
+                if let (Some(id), Some(at)) = (b.get_str("id"), deadline(b)) {
+                    if at > fetched {
+                        let mut event = refill_event(p, b);
+                        event.set("unlocked", Json::from(true));
+                        event.set("account", Json::from(p.get_str("accountLabel")
+                            .or_else(|| p.get_str("name")).unwrap_or("Account")));
+                        self.pending.insert(key, (id.to_owned(), at, event));
+                    }
+                }
+                continue;
+            }
+            let Some((id, at, event)) = self.pending.get(&key) else { continue };
+            if now < *at || fetched < *at { continue; }
+            let Some(row) = rows.iter().find(|b| b.get_str("id") == Some(id.as_str())) else { continue };
+            if row.get_bool("pendingSync") == Some(true) || row.get_bool("estimatedReset") == Some(true)
+                || deadline(row).is_some_and(|t| t <= *at)
+                || !row.get_f64("remainingPct").is_some_and(|r| r >= 1.0) { continue; }
+            due.push(event.clone());
+            self.pending.remove(&key);
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_confirmed_unlocks_celebrate_once() {
+    let mut tracker = UnlockTracker::default();
+    let end = 1797715200000i64;
+    let sample = |t: i64, rem: f64, reset: i64, status: &str| json_obj! {
+        "providers" => vec![json_obj! {
+            "providerType" => "antigravity", "accountKey" => "a", "status" => status,
+            "fetchedAt" => t, "sections" => vec![json_obj! {
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h", "remainingPct" => rem, "resetAt" => reset,
+                    "windowSeconds" => 18000,
+                }],
+            }],
+        }],
+    };
+    let next = end + 18000000;
+    let full = sample(end + 1, 100.0, next, "live");
+    for rem in [86.0, 8.0, 1.0] {
+        assert!(tracker.observe(&sample(end - 1, rem, end, "live"), end - 1).is_empty());
+        assert!(tracker.observe(&full, end + 1).is_empty());
+    }
+    assert!(tracker.observe(&sample(end - 1, 0.1, end, "live"), end - 1).is_empty());
+    assert!(tracker.observe(&sample(end + 1, 100.0, next, "cached"), end + 1).is_empty());
+    assert!(tracker.observe(&sample(end + 1, 0.0, end, "live"), end + 1).is_empty());
+    assert_eq!(tracker.observe(&full, end + 1).len(), 1);
+    assert!(tracker.observe(&full, end + 2).is_empty());
+}
 
 fn refill_event(p: &Json, b: &Json) -> Json {
     let id = p.get_str("id").unwrap_or_default();
@@ -273,10 +354,15 @@ fn notify_refill(st: &Arc<SharedState>, wh: &Arc<UiWindowHandle>, due: Vec<Json>
     if due.is_empty() { return; }
     let mut messages = Vec::new();
     for event in &due {
-        let message = match event.get_str("window").unwrap_or_default() {
+        let mut message = match event.get_str("window").unwrap_or_default() {
             "" => "Reset – 100%".to_owned(),
             window => format!("{window} reset – 100%"),
         };
+        if event.get_bool("unlocked") == Some(true) {
+            let account = event.get_str("provider").unwrap_or("Account");
+            let period = event.get_str("window").unwrap_or("Usage");
+            message = format!("{account} is ready again! {period} limit reset.");
+        }
         if !messages.contains(&message) { messages.push(message); }
     }
     let content = messages.join("\n");
@@ -290,29 +376,8 @@ fn notify_refill(st: &Arc<SharedState>, wh: &Arc<UiWindowHandle>, due: Vec<Json>
     }));
 }
 
-fn reset_schedule(snapshot: &Json) -> Vec<ResetDeadline> {
-    let now = now_ms();
-    let mut times = Vec::new();
-    for p in snapshot.get("providers").and_then(Json::as_array).unwrap_or_default() {
-        let sub = p.get("subscription");
-        if sub.and_then(|s| s.get_str("status")) == Some("expired") { continue; }
-        let end = sub.filter(|s| s.get_bool("willRenew") != Some(true)).and_then(|s| s.get("endsAt")).and_then(crate::time::to_timestamp_ms_json);
-        for section in p.get("sections").and_then(Json::as_array).unwrap_or_default() {
-            for b in section.get("buckets").and_then(Json::as_array).unwrap_or_default() {
-                if b.get_bool("unlimited") == Some(true) { continue; }
-                if let Some(at) = b.get("resetAt").and_then(crate::time::to_timestamp_ms_json) {
-                    if at > now && end.is_none_or(|e| at < e) {
-                        times.push((at, refill_event(p, b)));
-                    }
-                }
-            }
-        }
-    }
-    times
-}
-
 struct SharedState {
-    resets: std::sync::mpsc::Sender<Vec<ResetDeadline>>,
+    unlocks: Mutex<UnlockTracker>,
     analytics: Arc<crate::core::analytics::Analytics>,
     engine: Arc<QuotaEngine>,
     updater: Arc<AppUpdater>,
@@ -467,7 +532,8 @@ fn publish_snapshot(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
-    let _ = state.resets.send(reset_schedule(&visible));
+    let due = state.unlocks.lock().unwrap().observe(&visible, now_ms());
+    notify_refill(state, win_handle, due, false);
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
 
     let tray_changed = {
@@ -529,7 +595,6 @@ fn publish_snapshot_sync(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
-    let _ = state.resets.send(reset_schedule(&visible));
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
     {
         let mut prev_tray = state.last_tray_appearance.lock().unwrap();
@@ -1646,9 +1711,8 @@ pub fn entry() {
         }),
     ));
 
-    let (resets, schedule) = std::sync::mpsc::channel::<Vec<ResetDeadline>>();
     let state = Arc::new(SharedState {
-        resets,
+        unlocks: Mutex::default(),
         analytics,
         engine: engine.clone(),
         updater: updater.clone(),
@@ -2094,35 +2158,15 @@ pub fn entry() {
                 let snapshot = st.latest_snapshot.lock().unwrap().clone();
                 if let Some(raw) = snapshot.filter(|_| st.is_visible.load(Ordering::Acquire)) {
                     let visible = st.engine.visible_snapshot(&raw, Some(&st.engine.get_config()));
-                    let schedule = reset_schedule(&visible);
-                    if let Some((_, event)) = schedule.iter().find(|(_, e)| e.get_str("window") == Some("5h"))
-                        .or_else(|| schedule.first()) {
-                        notify_refill(&st, &wh, vec![event.clone()], true);
+                    if let Some(provider) = visible.get("providers").and_then(Json::as_array).and_then(|ps| ps.first()) {
+                        let mut preview = refill_event(provider, &json_obj! { "windowSeconds" => 18000 });
+                        preview.set("unlocked", Json::from(true));
+                        preview.set("account", Json::from("Preview"));
+                        notify_refill(&st, &wh, vec![preview], true);
                         return;
                     }
                 }
                 std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-    }
-
-    // Keep local deadlines armed even while hidden polling is parked.
-    {
-        let st = state.clone();
-        let wh = win_handle.clone();
-        std::thread::spawn(move || {
-            let mut times = Vec::<ResetDeadline>::new();
-            while !st.is_quitting.load(Ordering::Acquire) {
-                let delay = times.iter().map(|t| t.0).min().map_or(60000, |t| (t - now_ms()).clamp(0, 60000));
-                let update = schedule.recv_timeout(Duration::from_millis(delay as u64));
-                let now = now_ms();
-                let mut due = Vec::new();
-                for (_, event) in times.iter().filter(|t| t.0 <= now) {
-                    if !due.contains(event) { due.push(event.clone()); }
-                }
-                if let Ok(next) = update { times = next; }
-                times.retain(|t| t.0 > now);
-                notify_refill(&st, &wh, due, false);
             }
         });
     }

@@ -266,7 +266,15 @@ pub(crate) fn classify_load_code_assist_tier(load_json: &Json) -> LoadAssistTier
             } else if inel.get_str("reasonCode") == Some("VALIDATION_REQUIRED") {
                 "Free plan · Verify your account to continue".to_string()
             } else {
-                "Free plan · not eligible for Antigravity".to_string()
+                // An excluded tier says nothing about the active subscription.
+                // Still query quota, including zero remaining at a weekly reset.
+                return LoadAssistTier {
+                    plan_name: "Unknown".to_string(),
+                    tier_id: String::new(),
+                    is_paid: false,
+                    eligible: true,
+                    status_detail: None,
+                };
             }
         } else {
             "Free plan · no active usage quota".to_string()
@@ -456,6 +464,36 @@ pub(crate) fn assemble_t3_oauth_groups(
     }
 
     groups
+}
+
+// A partial summary can contain only Claude/GPT while Gemini is exhausted.
+fn restore_gemini_weekly(groups: &mut Vec<Json>, cache: &Json, email: &str, now: i64) {
+    let owner = cache.get("user").and_then(|u| u.get("userStatus"))
+        .and_then(|s| s.get_str("email"));
+    if !owner.is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+        return;
+    }
+    let gemini = |g: &Json| g.get_str("displayName").is_some_and(is_gemini_group_name);
+    let Some(old) = cache.get("summary").and_then(|s| s.get("groups"))
+        .and_then(|g| g.as_array()).and_then(|gs| gs.iter().find(|g| gemini(g)))
+        .and_then(|g| g.get("buckets")).and_then(|b| b.as_array())
+        .and_then(|bs| bs.iter().find(|b| is_weekly_bucket(b)
+            && b.get_f64("remainingFraction").is_some_and(|v| (0.0..=1.0).contains(&v))
+            && b.get("resetTime").and_then(to_timestamp_ms_json)
+                .is_some_and(|t| t > now && t - now <= 7 * 86400000)))
+    else { return };
+    if let Some(group) = groups.iter_mut().find(|g| gemini(g)) {
+        if let Some(bs) = group.get_mut("buckets").and_then(|b| b.as_array_mut()) {
+            if !bs.iter().any(is_weekly_bucket) {
+                bs.push(old.clone());
+            }
+        }
+    } else {
+        groups.insert(0, json_obj! {
+            "displayName" => "Gemini Models",
+            "buckets" => vec![old.clone()],
+        });
+    }
 }
 
 fn default_rpc_body() -> Json {
@@ -1436,14 +1474,18 @@ impl AntigravityProvider {
                 .unwrap_or("aicode-consumers")
                 .to_string();
             if let Ok(mut g) = la_cache.lock() {
-                g.insert(
-                    acct.email.clone(),
-                    CachedLoadAssist {
-                        fetched_at: now,
-                        tier: tier.clone(),
-                        project: project.clone(),
-                    },
+                if tier.plan_name == "Unknown" {
+                    g.remove(&acct.email);
+                } else {
+                        g.insert(
+                        acct.email.clone(),
+                        CachedLoadAssist {
+                            fetched_at: now,
+                            tier: tier.clone(),
+                            project: project.clone(),
+                        },
                 );
+                }
             }
             (tier, project)
         };
@@ -1527,7 +1569,7 @@ impl AntigravityProvider {
         );
 
         if groups.is_empty() {
-            if !tier.is_paid {
+            if tier.plan_name == "Free" {
                 let summary = json_obj! { "groups" => Json::array() };
                 let detail = Some("Free plan · no active usage quota".to_string());
                 let cache_obj = json_obj! {
@@ -1583,6 +1625,11 @@ impl AntigravityProvider {
             }
         }
 
+        if tier.is_paid {
+            if let Some(cache) = read_json_safe(&cache_file) {
+                restore_gemini_weekly(&mut groups, &cache, &acct.email, now);
+            }
+        }
         let summary = json_obj! { "groups" => groups };
 
         let cache_obj = json_obj! {
@@ -1866,6 +1913,28 @@ impl AntigravityProvider {
                 row.set("lastVerifiedAt", Json::from(at));
             }
             Some(row)
+        });
+        // Partial responses can outlive the CLI cache. History has no reset
+        // timestamp, so show only a recent observation, explicitly as last seen.
+        let saved = saved.or_else(|| {
+            if !buckets.iter().any(|b| is_weekly_bucket(b)
+                && b.get_f64("remainingPct").is_some_and(|v| v < 1.0)
+                && b.get("resetAt").and_then(to_timestamp_ms_json).is_some_and(|t| t > now)) {
+                return None;
+            }
+            let history = read_json_safe(&self.cache_dir.join("usage_history.json"))?;
+            let key = format!("antigravity:{}:gemini-5h", short_hash(email, 8));
+            let last = history.get("buckets")?.get(&key)?.as_array()?.last()?;
+            let at = last.get_i64("t")?;
+            let rem = last.get_f64("rem")?;
+            if !(0..18000000).contains(&(now - at)) || !(0.0..=100.0).contains(&rem) {
+                return None;
+            }
+            Some(json_obj! {
+                "id" => "gemini-5h", "label" => "5h", "remainingPct" => rem,
+                "usedPct" => 100.0 - rem, "pendingSync" => true,
+                "lastVerifiedAt" => at, "windowSeconds" => 18000,
+            })
         });
         buckets.insert(0, saved.unwrap_or_else(|| json_obj! {
             "id" => "gemini-5h",
@@ -2588,6 +2657,7 @@ impl AntigravityProvider {
             "name" => "Antigravity",
             "plan" => plan_name,
             "paidPlan" => paid_plan,
+            "aiCreditBalance" => ai_credit_entry.map(|_| ai_credits),
             "verifiedTier" => tier_id,
             "accountId" => account_email.map(|e| e.to_ascii_lowercase()),
             "accountKey" => account_key,
@@ -2663,6 +2733,17 @@ impl AntigravityProvider {
         };
 
         let previous = reg_entry.as_ref().and_then(|e| e.get("lastSnapshot"));
+        if card.get_str("plan") == Some("Unknown") {
+            if let Some(old) = previous.filter(|old| {
+                old.get_bool("paidPlan") == Some(true)
+                    && old.get_str("accountKey") == Some(key.as_str())
+            }) {
+                if let Some(plan) = old.get_str("plan") {
+                    card.set("plan", Json::from(plan));
+                    card.set("paidPlan", Json::from(true));
+                }
+            }
+        }
         apply_verified_weekly_carry_forward(
             &mut card,
             &key,
@@ -3008,6 +3089,7 @@ impl AntigravityProvider {
             if let Some(entry) = registry.get("antigravity", key) {
                 if let Some(old) = entry.get("lastSnapshot") {
                     restore_missing_windows(&mut final_card, old, key);
+                    self.track_weekly_pause(&mut final_card, old, key, now);
                 }
             }
             let card_id = make_account_card_id("antigravity", key, idx == 0);
@@ -3068,11 +3150,12 @@ impl AntigravityProvider {
 
             card.set("id", Json::from(card_id));
             card.set("providerType", Json::from("antigravity"));
-            card.set("accountKey", Json::from(acct_key));
+            card.set("accountKey", Json::from(acct_key.as_str()));
             card.set("accountEmail", Json::from(entry_email));
             card.set("accountLabel", Json::from(label));
             card.set("isActiveAccount", Json::from(false));
             card.set("status", Json::from("cached"));
+            self.track_weekly_pause(&mut card, snap, &acct_key, now);
             card.set(
                 "statusDetail",
                 Json::from("Inactive · switch account in IDE to refresh"),
@@ -3082,6 +3165,67 @@ impl AntigravityProvider {
 
         (cards, t3_profiles_map, cli_email)
     }
+
+    fn track_weekly_pause(&self, card: &mut Json, old: &Json, key: &str, now: i64) {
+        if key == "default" || old.get_str("accountKey") != Some(key)
+            || card.get_str("accountKey") != Some(key) { return; }
+        let Some(previous) = gemini_week(old) else { return };
+        let Some(current) = gemini_week(card) else { return };
+        let Some(reset) = current.get("resetAt").and_then(to_timestamp_ms_json) else { return };
+        if reset <= now || previous.get("resetAt").and_then(to_timestamp_ms_json) != Some(reset) {
+            return;
+        }
+        let Some(rem) = current.get_f64("remainingPct") else { return };
+        let prior = previous.get_f64("remainingPct").unwrap_or(100.0);
+        let mut paused = previous.get_bool("weeklyPaused").unwrap_or(prior < 1.0);
+        // Upgrade older snapshots without treating every account at 1% as exhausted.
+        if !paused && previous.get_bool("weeklyPaused").is_none() && rem < 2.0 {
+            let id = format!("antigravity:{}:gemini-weekly", short_hash(key, 8));
+            paused = read_json_safe(&self.cache_dir.join("usage_history.json"))
+                .as_ref().and_then(|h| h.get("buckets")).and_then(|b| b.get(&id))
+                .and_then(Json::as_array).is_some_and(|samples| {
+                    samples.iter().rev().take_while(|s| {
+                        s.get_i64("t").is_some_and(|t| t <= now && t > reset - 604800000)
+                            && s.get_f64("rem").is_some_and(|r| r < 2.0)
+                    }).any(|s| s.get_f64("rem").is_some_and(|r| r < 1.0))
+                });
+        }
+        let credits_added = card.get_i64("aiCreditBalance").zip(old.get_i64("aiCreditBalance"))
+            .is_some_and(|(new, old)| new > old);
+        let live_session = card.get("sections").and_then(Json::as_array)
+            .and_then(|ss| ss.iter().find(|s| s.get_str("id") == Some("gemini-models")))
+            .and_then(|s| s.get("buckets")).and_then(Json::as_array)
+            .is_some_and(|rows| rows.iter().any(|b| is_5h_bucket(b)
+                && b.get_bool("pendingSync") != Some(true)
+                && b.get_f64("remainingPct").is_some_and(|v| v > 0.0)
+                && b.get("resetAt").and_then(to_timestamp_ms_json).is_some_and(|t| t > now)));
+        let replenished = card.get_str("status") == Some("live")
+            && (credits_added || rem == 100.0 || (live_session && rem >= 2.0 && rem > prior));
+        // Google sometimes omits the spent weekly window and returns only
+        // an idle 5h window. The carried percentage predates that response.
+        let missing_week = current.get_bool("pendingSync") == Some(true)
+            && rem.round() == 1.0 && !live_session
+            && card.get("sections").and_then(Json::as_array)
+                .and_then(|ss| ss.iter().find(|s| s.get_str("id") == Some("gemini-models")))
+                .and_then(|s| s.get("buckets")).and_then(Json::as_array)
+                .is_some_and(|rows| rows.iter().any(|b| is_5h_bucket(b)
+                    && b.get_bool("pendingSync") != Some(true)
+                    && b.get_f64("remainingPct") == Some(100.0)
+                    && b.get("resetAt").and_then(to_timestamp_ms_json).is_none()));
+        let hold = !replenished && (paused || missing_week ||
+            (rem < 1.0 && (prior >= 1.0 || rem < prior)));
+        if let Some(row) = card.get_mut("sections").and_then(Json::as_array_mut)
+            .and_then(|ss| ss.iter_mut().find(|s| s.get_str("id") == Some("gemini-models")))
+            .and_then(|s| s.get_mut("buckets")).and_then(Json::as_array_mut)
+            .and_then(|bs| bs.iter_mut().find(|b| is_weekly_bucket(b))) {
+            row.set("weeklyPaused", Json::from(hold));
+        }
+    }
+}
+
+fn gemini_week(card: &Json) -> Option<&Json> {
+    card.get("sections")?.as_array()?.iter().find(|s| s.get_str("id") == Some("gemini-models"))?
+        .get("buckets")?.as_array()?.iter().find(|b| is_weekly_bucket(b))
 }
 
 fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
@@ -3111,6 +3255,82 @@ fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_week_near_one_percent_needs_idle_session() {
+        let provider = AntigravityProvider::new(PathBuf::new(), None);
+        let now = 1797696000000i64;
+        for (pending, session, expected) in [(true, 100, true), (false, 100, false), (true, 70, false)] {
+            let mut card = json_obj! {
+                "accountKey" => "test", "status" => "live",
+                "sections" => vec![json_obj! {
+                    "id" => "gemini-models",
+                    "buckets" => vec![
+                        json_obj! { "id" => "gemini-5h", "remainingPct" => session },
+                        json_obj! { "id" => "gemini-weekly", "remainingPct" => 1.1,
+                            "resetAt" => now + 60000, "pendingSync" => pending, "weeklyPaused" => false }
+                    ],
+                }],
+            };
+            let old = card.clone();
+            provider.track_weekly_pause(&mut card, &old, "test", now);
+            assert_eq!(gemini_week(&card).unwrap().get_bool("weeklyPaused"), Some(expected));
+        }
+    }
+
+    #[test]
+    fn weekly_pause_survives_noise_but_not_refill_or_new_window() {
+        let now = 1797696000000i64;
+        let provider = AntigravityProvider::new(PathBuf::new(), None);
+        let key = "test@example.org";
+        let sample = |rem: f64, reset: i64, credits: i64| json_obj! {
+            "accountKey" => key, "status" => "live", "aiCreditBalance" => credits,
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-weekly", "remainingPct" => rem, "resetAt" => reset,
+                }],
+            }],
+        };
+        let reset = now + 60000;
+        let mut old = sample(0.3, reset, 0);
+        for rem in [0.7, 1.0, 1.1, 0.9, 1.0] {
+            let mut card = sample(rem, reset, 0);
+            provider.track_weekly_pause(&mut card, &old, key, now);
+            let row = gemini_week(&card).unwrap();
+            assert_eq!(row.get_bool("weeklyPaused"), Some(true));
+            assert_eq!(row.get_f64("remainingPct"), Some(rem));
+            old = card;
+        }
+        for mut card in [sample(1.0, reset, 20), sample(100.0, reset, 0),
+                         sample(70.0, reset + 604800000, 0)] {
+            provider.track_weekly_pause(&mut card, &old, key, now);
+            assert_ne!(gemini_week(&card).unwrap().get_bool("weeklyPaused"), Some(true));
+        }
+    }
+
+    #[test]
+    fn partial_summary_keeps_only_matching_unexpired_weekly() {
+        let now = 1797696000000i64;
+        let cache = json_obj! {
+            "user" => json_obj! { "userStatus" => json_obj! { "email" => "a@example.org" } },
+            "summary" => json_obj! { "groups" => vec![json_obj! {
+                "displayName" => "Gemini Models",
+                "buckets" => vec![json_obj! {
+                    "bucketId" => "gemini-weekly", "remainingFraction" => 0.003,
+                    "resetTime" => now + 60000,
+                }],
+            }] },
+        };
+        let mut groups = vec![json_obj! { "displayName" => "Claude and GPT models" }];
+        restore_gemini_weekly(&mut groups, &cache, "b@example.org", now);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now + 60000);
+        assert_eq!(groups.len(), 1);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].get("buckets").unwrap().as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn saved_session_survives_partial_poll_only_for_matching_account() {
         let mut card = json_obj! { "paidPlan" => true, "sections" => vec![json_obj! {
@@ -3557,6 +3777,12 @@ mod tests {
             t_inel.status_detail.as_deref(),
             Some("Free plan · Verify your account to continue")
         );
+        let excluded = classify_load_code_assist_tier(&json_obj! {
+            "ineligibleTiers" => vec![json_obj! { "tierId" => "free-tier" }]
+        });
+        assert!(excluded.eligible);
+        assert!(excluded.tier_id.is_empty());
+        assert_eq!(excluded.plan_name, "Unknown");
 
         // Empty loadCodeAssist payload must never default to Pro
         let empty_load = json_obj! { "isWorkspaceUser" => false };
