@@ -214,7 +214,23 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
 .weekly-paused:has(> .account-head) .reset-summary { padding-block: 3px }
 .is-grid .reset-summary { padding-inline: 5px; gap: 4px }
 .is-grid .reset-summary svg { width: 16px; height: 16px }
-.weekly-paused > .account-head { opacity: .72 }
+.account-entity.weekly-paused > .account-head { opacity: 1; filter: none }
+.account-entity.weekly-paused:not(:hover, :focus-within) > .account-head > .account-head-right { opacity: .72 }
+.account-entity.weekly-paused > .account-head .account-ident .account-handle,
+.provider-card:has(.account-entity.weekly-paused):not(:has(.account-entity:not(.weekly-paused))) > .provider-head .provider-ident :is(.provider-name, .provider-head-handle, .provider-head-sep, .provider-logo) {
+  color: var(--crit);
+}
+:is(.account-entity.weekly-paused > .mini-identity, .account-entity.weekly-paused > .account-head .account-ident, .provider-card:has(.account-entity.weekly-paused):not(:has(.account-entity:not(.weekly-paused))) > .provider-head .provider-ident) .provider-logo:not(:has(> svg)) {
+  color: var(--crit);
+  background-image: none !important;
+  background-color: var(--crit) !important;
+}
+:is(.account-entity.weekly-paused > .mini-identity, .account-entity.weekly-paused > .account-head .account-ident, .provider-card:has(.account-entity.weekly-paused):not(:has(.account-entity:not(.weekly-paused))) > .provider-head .provider-ident) .provider-logo svg [fill]:not([fill="none"]) {
+  fill: currentColor !important;
+}
+:is(.account-entity.weekly-paused > .mini-identity, .account-entity.weekly-paused > .account-head .account-ident, .provider-card:has(.account-entity.weekly-paused):not(:has(.account-entity:not(.weekly-paused))) > .provider-head .provider-ident) .provider-logo svg [stroke]:not([stroke="none"]) {
+  stroke: currentColor !important;
+}
 .reset-summary strong { display: block; font-weight: 600; color: var(--text) }
 .reset-summary time { font-variant-numeric: tabular-nums; color: var(--text) }
 @media (prefers-reduced-motion: no-preference) {
@@ -1367,7 +1383,7 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
   .mini-identity > :first-child:not(:last-child) { width: 14px; height: 14px; flex: none }
   .mini-identity > :last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
   .is-saved .mini-identity { color: var(--muted) }
-  .weekly-paused > .mini-identity { opacity: 1; filter: none }
+  .account-entity.weekly-paused > .mini-identity { color: var(--crit); opacity: 1; filter: none }
   .weekly-paused:not(:hover, :focus-within) > .provider-sections { opacity: 0 }
   .weekly-notice {
     grid-area: 1 / 2;

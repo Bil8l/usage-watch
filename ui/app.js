@@ -324,8 +324,10 @@ function providerMark(id, fallback) {
   mark.setAttribute('aria-hidden', 'true');
   if (file) {
     const url = 'url("media/' + file + '.svg")';
-    if (file.endsWith('-color')) mark.style.backgroundImage = url;
-    else {
+    if (file.endsWith('-color')) {
+      mark.style.backgroundImage = url;
+      mark.style.maskImage = url;
+    } else {
       mark.style.maskImage = url;
       mark.style.backgroundColor = 'currentColor';
     }

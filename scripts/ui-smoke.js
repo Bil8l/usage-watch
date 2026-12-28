@@ -539,6 +539,81 @@
     state.snapshot.providers = pingSamples;
     renderProviders();
     await waitForHeight(measureDesiredWindowHeight());
+    // Verify paused/exhausted (.weekly-paused) turns account name and logo --crit red in normal and mini views.
+    const probeCrit = document.createElement('span');
+    probeCrit.style.color = 'var(--crit)';
+    document.body.appendChild(probeCrit);
+    const critRgb = getComputedStyle(probeCrit).color;
+    probeCrit.remove();
+    const futureReset = new Date(Date.now() + 3600 * 1000).toISOString();
+    const pausedBase = pingSamples.map(p => JSON.parse(JSON.stringify(p)));
+    const makePaused = (p) => {
+      const copy = JSON.parse(JSON.stringify(p));
+      const b = copy.sections[0].buckets[0];
+      b.remainingPct = 0; b.usedPct = 100; b.resetAt = futureReset;
+      return copy;
+    };
+    // Partial multi-account pause: only paused account handle/icon turn red; card header stays normal.
+    state.snapshot.providers = pausedBase.map(p =>
+      (p.id === 'antigravity:a1' || p.id === 'codex') ? makePaused(p) : p
+    );
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    const agCard = els.providerList.querySelector('[data-provider-id="antigravity"]');
+    const agA1 = agCard.querySelector('[data-account-card-id="antigravity:a1"]');
+    const agA2 = agCard.querySelector('[data-account-card-id="antigravity:a2"]');
+    check(agA1.classList.contains('weekly-paused') && !agA2.classList.contains('weekly-paused'), 'partial pause marks only exhausted account');
+    check(getComputedStyle(agA1.querySelector('.account-handle')).color === critRgb, 'paused multi-account handle is crit red');
+    check(getComputedStyle(agA1.querySelector('.account-ident .provider-plan')).color !== critRgb, 'paused multi-account plan pill stays untouched');
+    check(getComputedStyle(agA1.querySelector('.account-head')).filter === 'none', 'paused account head is not desaturated');
+    check(getComputedStyle(agA1.querySelector('.weekly-notice .reset-summary strong')).color !== critRgb, 'paused limit-reached title stays untouched');
+    check(getComputedStyle(agA2.querySelector('.account-handle')).color !== critRgb, 'healthy sibling handle stays normal');
+    check(getComputedStyle(agCard.querySelector('.provider-head .provider-name')).color !== critRgb, 'partial-pause provider name stays normal');
+    // Single-account paused card: provider logo, name, and handle turn crit red; plan pill stays untouched.
+    const codexPausedCard = els.providerList.querySelector('[data-provider-id="codex"]');
+    const codexPausedLogo = codexPausedCard.querySelector('.provider-head .provider-logo');
+    check(getComputedStyle(codexPausedCard.querySelector('.provider-head .provider-name')).color === critRgb, 'single paused provider name is crit red');
+    check(getComputedStyle(codexPausedCard.querySelector('.provider-head .provider-head-handle')).color === critRgb, 'single paused account handle is crit red');
+    check(getComputedStyle(codexPausedCard.querySelector('.provider-head .provider-plan')).color !== critRgb, 'single paused plan pill stays untouched');
+    check(getComputedStyle(codexPausedLogo).backgroundColor === critRgb && getComputedStyle(codexPausedLogo).backgroundImage === 'none', 'single paused logo is solid crit red');
+    // All-accounts-paused multi-account card (incl. multicolor Antigravity SVG): header logo & title turn solid crit red.
+    const allPausedProviders = pausedBase.map(p => p.providerType === 'antigravity' ? makePaused(p) : p);
+    state.snapshot.providers = allPausedProviders;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    const agAllCard = els.providerList.querySelector('[data-provider-id="antigravity"]');
+    const agAllLogo = agAllCard.querySelector('.provider-head .provider-logo');
+    check(getComputedStyle(agAllCard.querySelector('.provider-head .provider-name')).color === critRgb, 'all-paused provider name is crit red');
+    check(getComputedStyle(agAllLogo).backgroundColor === critRgb && getComputedStyle(agAllLogo).backgroundImage === 'none', 'all-paused multicolor antigravity logo is solid crit red');
+    check(getComputedStyle(agAllLogo).maskImage.includes('antigravity-color.svg'), 'all-paused antigravity logo keeps SVG mask');
+    // Mini view: paused account turns entire .mini-identity (name + multicolor logo) crit red with zero height impact.
+    const miniPausedSample = [...allPausedProviders, ...['extra3', 'extra4'].map(id => ({
+      ...allPausedProviders[0], id, accountKey: id, accountLabel: 'acct.' + id
+    }))];
+    state.snapshot.providers = miniPausedSample;
+    renderProviders();
+    miniToggle.click();
+    await sleep(450);
+    await waitForHeight(measureDesiredWindowHeight());
+    const miniPausedEntity = els.providerList.querySelector('[data-account-card-id="antigravity:a1"]');
+    const miniPausedIdentity = miniPausedEntity.querySelector('.mini-identity');
+    const miniPausedLogo = miniPausedIdentity.querySelector('.provider-logo');
+    const miniHealthyIdentity = els.providerList.querySelector('[data-account-card-id="codex"] .mini-identity');
+    check(getComputedStyle(miniPausedIdentity).color === critRgb, 'mini paused name is crit red');
+    check(getComputedStyle(miniPausedLogo).backgroundColor === critRgb && getComputedStyle(miniPausedLogo).backgroundImage === 'none', 'mini paused multicolor logo is solid crit red');
+    check(getComputedStyle(miniPausedLogo).maskImage.includes('antigravity-color.svg'), 'mini paused logo preserves SVG mask');
+    check(getComputedStyle(miniHealthyIdentity).color !== critRgb, 'mini healthy account stays normal');
+    check(innerHeight < 200, 'mini six-account height with paused red styling ' + innerHeight);
+    miniToggle.click();
+    await sleep(450);
+    // Recovery: removing .weekly-paused restores normal colors and multicolor logo immediately.
+    state.snapshot.providers = pingSamples;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    const agRestoredCard = els.providerList.querySelector('[data-provider-id="antigravity"]');
+    const agRestoredLogo = agRestoredCard.querySelector('.provider-head .provider-logo');
+    check(getComputedStyle(agRestoredCard.querySelector('.provider-head .provider-name')).color !== critRgb, 'recovered provider name restores normal color');
+    check(getComputedStyle(agRestoredLogo).backgroundImage.includes('antigravity-color.svg'), 'recovered antigravity logo restores multicolor image');
     const dismissPingBtn = els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback-close');
     check(dismissPingBtn, 'ping feedback close button');
     dismissPingBtn.click();
