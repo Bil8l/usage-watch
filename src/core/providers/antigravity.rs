@@ -3955,7 +3955,13 @@ fn reconcile_session(card: &mut Json, saved: Option<&Json>, now: i64) {
         let prev_reset = prev.get("resetAt").and_then(to_timestamp_ms_json);
         let live_new_window = is_live && reset.is_some() && reset != prev_reset;
         if !live_new_window && (pct.is_none() || (full && (inactive || reset.is_none() || reset == prev_reset))) {
+            let existing_exhausted_at = row.get("exhaustedAt").cloned();
             *row = prev.clone();
+            if row.get("exhaustedAt").is_none() {
+                if let Some(ex) = existing_exhausted_at {
+                    row.set("exhaustedAt", ex);
+                }
+            }
             row.set("pendingSync", Json::from(true));
             return;
         }
@@ -4153,6 +4159,45 @@ mod tests {
         reconcile_session(&mut expired, Some(&saved), now + 60000);
         let row = session_row(&expired).unwrap();
         assert_eq!(row.get_str("resetAt"), saved.get_str("resetAt"));
+        assert_eq!(row.get_bool("pendingSync"), Some(true));
+    }
+
+    #[test]
+    fn logout_preserves_near_zero_exhausted_session_and_exhausted_at() {
+        let now = 1_800_000_000_000_i64;
+        let reset_iso = format_iso_utc(now + (2 * 3_600 + 21 * 60) * 1_000);
+        let exhausted_at = now - 30 * 60 * 1_000;
+        let saved = json_obj! {
+            "id" => "gemini-5h",
+            "windowSeconds" => 18000,
+            "remainingPct" => 0.3,
+            "usedPct" => 99.7,
+            "resetAt" => reset_iso.clone(),
+        };
+        let mut card = json_obj! {
+            "accountKey" => "alice@example.com",
+            "accountEmail" => "alice@example.com",
+            "paidPlan" => true,
+            "status" => "live",
+            "hasPersistentSession" => true,
+            "isActiveAccount" => false,
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h",
+                    "windowSeconds" => 18000,
+                    "remainingPct" => 100.0,
+                    "usedPct" => 0.0,
+                    "resetAt" => Json::Null,
+                    "exhaustedAt" => exhausted_at,
+                }],
+            }],
+        };
+        reconcile_session(&mut card, Some(&saved), now);
+        let row = session_row(&card).expect("5h row");
+        assert_eq!(row.get_f64("remainingPct"), Some(0.3));
+        assert_eq!(row.get_str("resetAt"), Some(reset_iso.as_str()));
+        assert_eq!(row.get_i64("exhaustedAt"), Some(exhausted_at));
         assert_eq!(row.get_bool("pendingSync"), Some(true));
     }
 

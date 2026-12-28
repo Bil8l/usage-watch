@@ -688,19 +688,17 @@ impl RateTracker {
                 };
 
                 for bucket in buckets.iter_mut() {
-                    if !bucket.is_object()
-                        || is_truthy(bucket.get("unlimited"))
-                        || is_truthy(bucket.get("pendingSync"))
-                    {
+                    if !bucket.is_object() || is_truthy(bucket.get("unlimited")) {
                         continue;
                     }
+                    let pending_sync = is_truthy(bucket.get("pendingSync"));
                     let Some(rem_pct) = bucket.get("remainingPct").and_then(json_to_f64) else {
                         continue;
                     };
                     let bucket_id = bucket.get_str("id").unwrap_or("").to_string();
                     let key = format!("{}:{}", prov_id, bucket_id);
 
-                    let samples = if should_record {
+                    let samples = if should_record && !pending_sync {
                         let (s, is_dirty) = self.record_sample_inner(&key, rem_pct, now);
                         if is_dirty {
                             dirty = true;
@@ -733,7 +731,7 @@ impl RateTracker {
                             }
                         }
                     }
-                    if cached { continue; }
+                    if cached || pending_sync { continue; }
                     let rate = compute_perfect_rate(bucket, &samples, now);
                     bucket.set("rate", Json::from(rate));
                 }

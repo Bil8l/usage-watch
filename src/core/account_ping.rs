@@ -148,6 +148,10 @@ fn is_future_five_hour_reset(t: i64, now: i64) -> bool {
     t > now && t - now <= MAX_FIVE_HOUR_REMAINING_MS
 }
 
+fn is_exhausted_pct(rem: Option<f64>) -> bool {
+    rem.is_some_and(|v| v.is_finite() && (v <= 0.0 || v.round() <= 0.0))
+}
+
 /// A live card with a 5h bucket whose reset is missing or already past explicitly shows
 /// that no timer is running, which overrides any persisted `last_ping` snapshot.
 fn card_shows_reset_window(before: &TimerProbe, now: i64) -> bool {
@@ -155,7 +159,8 @@ fn card_shows_reset_window(before: &TimerProbe, now: i64) -> bool {
 }
 
 /// Returns the active 5h timer already running for this account, if any, based on the
-/// live `before` probe or the persisted `last_ping.after` snapshot.
+/// live `before` probe (including carried/cached `pendingSync` readings with an unexpired
+/// future reset or exhausted 0% balance) or the persisted `last_ping.after` snapshot.
 fn active_five_hour_timer(
     vault: &SessionVault,
     provider_type: &str,
@@ -165,6 +170,21 @@ fn active_five_hour_timer(
 ) -> Option<TimerProbe> {
     if before.timer_active {
         return Some(before.clone());
+    }
+    if before
+        .reset_at_ms
+        .is_some_and(|t| is_future_five_hour_reset(t, now))
+    {
+        return Some(TimerProbe {
+            timer_active: true,
+            ..before.clone()
+        });
+    }
+    if is_exhausted_pct(before.remaining_pct) && before.reset_at_ms.map_or(true, |t| t > now) {
+        return Some(TimerProbe {
+            timer_active: true,
+            ..before.clone()
+        });
     }
     if card_shows_reset_window(before, now) {
         return None;
@@ -1391,9 +1411,19 @@ where
         {
             let countdown = active
                 .reset_at_ms
-                .map(|t| format_duration_ms((t - now).max(1000)))
-                .unwrap_or_else(|| "5h".to_string());
-            let msg = format!("5h timer already running ({} left)", countdown);
+                .filter(|&t| t > now)
+                .map(|t| format_duration_ms((t - now).max(1000)));
+            let msg = if is_exhausted_pct(active.remaining_pct) {
+                match countdown {
+                    Some(c) => format!("5h limit reached ({} left)", c),
+                    None => "5h limit reached".to_string(),
+                }
+            } else {
+                format!(
+                    "5h timer already running ({} left)",
+                    countdown.unwrap_or_else(|| "5h".to_string())
+                )
+            };
             let mut res = build_ping_result_json(
                 provider_type,
                 account_key,
@@ -2148,6 +2178,121 @@ mod tests {
         // After 60s a retry is allowed again.
         let r61 = run(now + 61_000, true);
         assert_eq!(r61.get_str("verificationState"), Some("pending_delay"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carried_pending_sync_and_exhausted_five_hour_block_ping_until_reset() {
+        let dir = temp_dir("uw_ping_guard_pending_exhausted");
+        let vault = SessionVault::new(dir.clone(), Box::new(MockStorage));
+        let now = now_ms();
+        seed_vault_record(&vault, "antigravity", "loggedout@example.com", now);
+        let reset = now + (2 * 3_600 + 21 * 60) * 1_000;
+
+        let make_ag_card = |rem: f64, reset_ms: Option<i64>, pending: bool, status: &str| {
+            let reset_val = match reset_ms {
+                Some(ms) => Json::Str(format_iso_utc(ms)),
+                None => Json::Null,
+            };
+            json_obj! {
+                "providerType" => "antigravity",
+                "accountKey" => "loggedout@example.com",
+                "status" => status,
+                "isActiveAccount" => false,
+                "hasPersistentSession" => true,
+                "sections" => vec![json_obj! {
+                    "id" => "gemini-models",
+                    "buckets" => vec![
+                        json_obj! {
+                            "id" => "gemini-5h",
+                            "label" => "5h Window",
+                            "remainingPct" => rem,
+                            "usedPct" => 100.0 - rem,
+                            "windowSeconds" => 18000i64,
+                            "resetAt" => reset_val,
+                            "pendingSync" => pending,
+                        },
+                        json_obj! {
+                            "id" => "gemini-weekly",
+                            "label" => "Weekly",
+                            "remainingPct" => 26.9,
+                            "usedPct" => 73.1,
+                            "windowSeconds" => 604800i64,
+                            "resetAt" => format_iso_utc(now + 21 * 3_600_000),
+                            "pendingSync" => pending,
+                        },
+                    ],
+                }],
+            }
+        };
+
+        // 1. Logged-out account with pendingSync=true, 0.3% (rounds to 0%), 2h 21m left:
+        //    extract_timer_probe stays strict (timer_active=false for post-ping),
+        //    while pre-ping anti-spam guard blocks sending.
+        for (rem, status) in [(0.3, "live"), (0.0, "cached"), (65.0, "cached")] {
+            let card = make_ag_card(rem, Some(reset), true, status);
+            assert!(
+                !extract_timer_probe(&card, now).timer_active,
+                "post-ping probe must remain strict about !pending_sync"
+            );
+            let cd = Mutex::new(HashMap::new());
+            let (res, updated) = ping_account_and_verify_inner(
+                &vault,
+                "antigravity",
+                "loggedout@example.com",
+                Some(&card),
+                now,
+                &cd,
+                &[0],
+                || unreachable!("must not harvest"),
+                |_, _, _, _| unreachable!("must not refresh token"),
+                |_, _, _, _| unreachable!("must not send"),
+                || unreachable!("must not poll live"),
+            );
+            assert_eq!(res.get_bool("ok"), Some(true));
+            assert_eq!(res.get_bool("requestSent"), Some(false));
+            assert_eq!(res.get_str("verificationState"), Some("already_active"));
+            assert!(updated.is_none());
+        }
+
+        // 2. Exhausted 0.3% without resetAt also blocks sending.
+        let exhausted_no_reset = make_ag_card(0.3, None, true, "cached");
+        let cd_no_reset = Mutex::new(HashMap::new());
+        let (res_ex, _) = ping_account_and_verify_inner(
+            &vault,
+            "antigravity",
+            "loggedout@example.com",
+            Some(&exhausted_no_reset),
+            now,
+            &cd_no_reset,
+            &[0],
+            || unreachable!("must not harvest"),
+            |_, _, _, _| unreachable!("must not refresh token"),
+            |_, _, _, _| unreachable!("must not send"),
+            || unreachable!("must not poll live"),
+        );
+        assert_eq!(res_ex.get_bool("requestSent"), Some(false));
+        assert_eq!(res_ex.get_str("verificationState"), Some("already_active"));
+
+        // 3. Once resetAt has passed, sending is allowed again.
+        let expired_exhausted = make_ag_card(0.3, Some(now - 1_000), true, "cached");
+        let cd_exp = Mutex::new(HashMap::new());
+        let (res_exp, _) = ping_account_and_verify_inner(
+            &vault,
+            "antigravity",
+            "loggedout@example.com",
+            Some(&expired_exhausted),
+            now,
+            &cd_exp,
+            &[0],
+            || {},
+            |v, p, ak, n| ensure_fresh_token(v, p, ak, false, n),
+            |_, _, _, _| ok_outcome(),
+            || Some(make_ag_card(100.0, Some(now_ms() + 4 * 3_600_000), false, "live")),
+        );
+        assert_eq!(res_exp.get_bool("requestSent"), Some(true));
+        assert_eq!(res_exp.get_str("verificationState"), Some("started"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

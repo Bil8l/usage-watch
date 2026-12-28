@@ -643,9 +643,18 @@ function getAccount5hWindow(prov, now = Date.now()) {
   const resetAtMs = iso ? Date.parse(iso) : null;
   const timerActive = Boolean(bucket && resetAtMs !== null && resetAtMs > now &&
     resetAtMs - now <= PING_TIMER_MAX_MS &&
-    !bucket.pendingSync && !bucket.expiredWindow && !bucket.estimatedReset);
-  const exhausted = Boolean(bucket?.remainingPct === 0 || pauseWindow(prov));
-  return { has5h: Boolean(bucket), bucket, resetAtMs, timerActive, exhausted };
+    !bucket.expiredWindow && !bucket.estimatedReset);
+  const unexpiredOrNoReset = resetAtMs === null || resetAtMs > now;
+  const bucketExhausted = Boolean(
+    bucket && !bucket.expiredWindow && !bucket.estimatedReset && unexpiredOrNoReset && (
+      (Number.isFinite(bucket.remainingPct) && (bucket.remainingPct <= 0 || Math.round(bucket.remainingPct) <= 0)) ||
+      (Number.isFinite(bucket.usedPct) && bucket.usedPct >= 100)
+    )
+  );
+  const pause = pauseWindow(prov, now);
+  const exhausted = Boolean(bucketExhausted || pause);
+  const pauseResetMs = pause?.resetAt ? Date.parse(pause.resetAt) : null;
+  return { has5h: Boolean(bucket), bucket, resetAtMs, timerActive, exhausted, bucketExhausted, pauseResetMs };
 }
 
 function pingLockState(prov, st, now = Date.now()) {
@@ -690,12 +699,16 @@ function decoratePingButton(btn, baseClass, lock, st, { needsSession, authErr, n
     tip = 'Sending request…'; hint = 'Verifying 5h timer';
   } else if (lock.timerActive) {
     cls = 'is-timer-active'; locked = true; unlockMs = lock.resetAtMs;
-    tip = '5h timer active'; hint = `Resets at ${pingClock(lock.resetAtMs)} · unlocks after reset`;
+    tip = lock.bucketExhausted ? '5h limit reached' : '5h timer active';
+    hint = `Resets at ${pingClock(lock.resetAtMs)} · unlocks after reset`;
   } else if (lock.pendingLocked) {
     cls = 'is-pending-lock'; unlockMs = (st.checkedAt || 0) + 60_000;
     tip = 'Request sent'; hint = 'Waiting for 5h timer to sync';
   } else if (lock.exhausted) {
     cls = 'is-timer-active'; locked = true;
+    if (lock.pauseResetMs !== null && Number.isFinite(lock.pauseResetMs) && lock.pauseResetMs > Date.now()) {
+      unlockMs = lock.pauseResetMs;
+    }
     tip = '5h limit reached'; hint = 'Unlocks after reset';
   } else if (needsSession) {
     cls = 'is-needs-auth'; disabled = false;
@@ -2373,17 +2386,19 @@ function showRefillTicket({provider, window: period, unlocked, account}) {
   else reveal();
 }
 
-function pauseWindow(provider) {
+function pauseWindow(provider, now = Date.now()) {
   if (!['antigravity', 'codex'].includes(provider.providerType || provider.id)) return null;
   // When both windows are spent, the later reset determines access.
   return (provider.sections?.[0]?.buckets || []).reduce((latest, b) => {
-    // A resumed poll can report a fraction such as 0.1% for a spent window.
+    if (b.unlimited || b.expiredWindow || b.estimatedReset) return latest;
+    // A resumed poll can report a fraction such as 0.3% for a spent window.
     // Match formatPct without treating missing or last-seen data as zero.
-    const showsZero = Number.isFinite(b.remainingPct) && Math.round(b.remainingPct) === 0;
-    const exhaustedSession = (provider.providerType || provider.id) === 'antigravity' &&
-      b.id === 'gemini-5h' && b.remainingPct === 0 && Date.parse(b.resetAt) > Date.now();
-    if (b.unlimited || (b.pendingSync && !b.weeklyPaused && !exhaustedSession) || (!showsZero && !b.blockedBy) ||
-        !(Date.parse(b.resetAt) > (latest ? Date.parse(latest.resetAt) : 0))) return latest;
+    const showsZero = (Number.isFinite(b.remainingPct) && (b.remainingPct <= 0 || Math.round(b.remainingPct) <= 0)) ||
+      (Number.isFinite(b.usedPct) && b.usedPct >= 100);
+    const resetMs = Date.parse(b.resetAt);
+    if (!Number.isFinite(resetMs) || resetMs <= now) return latest;
+    if (!showsZero && !b.blockedBy && !b.weeklyPaused) return latest;
+    if (latest && !(resetMs > Date.parse(latest.resetAt))) return latest;
     return b;
   }, null);
 }
@@ -3517,7 +3532,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     const fiveHRow = Array.from(rows).find((r) => r.dataset.bucketId === wantedId);
     if (fiveHRow) fiveHRow.after(miniPing);
   }
-  const pause = pauseWindow(prov);
+  const pause = pauseWindow(prov, now);
   if (pause) {
     entity.classList.add('weekly-paused');
     if (prov.resetCredits?.available > 0) entity.classList.add('has-ticket');
@@ -3900,7 +3915,7 @@ function renderReturnNotices(accounts, hidden, now) {
     const tracked = hiddenResets.get(id) || {};
     hiddenResets.set(id, tracked);
     const projected = projectQuota(p, now);
-    const pause = pauseWindow(projected);
+    const pause = pauseWindow(projected, now);
     const ticket = p.resetCredits;
     const expiry = Date.parse(ticket?.expiresAt);
     const available = ticket?.available > 0 && (!Number.isFinite(expiry) || expiry > now);

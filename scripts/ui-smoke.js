@@ -614,6 +614,69 @@
     const agRestoredLogo = agRestoredCard.querySelector('.provider-head .provider-logo');
     check(getComputedStyle(agRestoredCard.querySelector('.provider-head .provider-name')).color !== critRgb, 'recovered provider name restores normal color');
     check(getComputedStyle(agRestoredLogo).backgroundImage.includes('antigravity-color.svg'), 'recovered antigravity logo restores multicolor image');
+    // Regression: logging out of an Antigravity account at 0% / near-0% (0.3%) with 2h 21m left
+    // (pendingSync: true and/or status: "cached") MUST keep .weekly-paused ("5-hour limit reached" + red name/logo)
+    // AND keep the Send Request button locked (disabled stroke #zap, NOT clickable filled #zap-filled).
+    const logoutReset = new Date(Date.now() + (2 * 3600 + 21 * 60) * 1000).toISOString();
+    const logoutWeekReset = new Date(Date.now() + (21 * 3600 + 3 * 60) * 1000).toISOString();
+    const logoutProviders = [
+      {
+        id: 'antigravity:lo1', providerType: 'antigravity', accountKey: 'lo1', accountLabel: 'loggedout.near0',
+        name: 'Antigravity', plan: 'Pro', status: 'live', isActiveAccount: false,
+        supportsPing: true, hasPersistentSession: true,
+        sections: [{ id: 'gemini-models', buckets: [
+          { id: 'gemini-5h', label: '5h Window', windowSeconds: 18000, remainingPct: 0.3, usedPct: 99.7, resetAt: logoutReset, pendingSync: true },
+          { id: 'gemini-weekly', label: 'Weekly', windowSeconds: 604800, remainingPct: 26.9, usedPct: 73.1, resetAt: logoutWeekReset, pendingSync: true }
+        ]}]
+      },
+      {
+        id: 'antigravity:lo2', providerType: 'antigravity', accountKey: 'lo2', accountLabel: 'loggedout.zero',
+        name: 'Antigravity', plan: 'Pro', status: 'cached', isActiveAccount: false,
+        supportsPing: true, hasPersistentSession: true,
+        sections: [{ id: 'gemini-models', buckets: [
+          { id: 'gemini-5h', label: '5h Window', windowSeconds: 18000, remainingPct: 0, usedPct: 100, resetAt: logoutReset, pendingSync: true },
+          { id: 'gemini-weekly', label: 'Weekly', windowSeconds: 604800, remainingPct: 27, usedPct: 73, resetAt: logoutWeekReset, pendingSync: true }
+        ]}]
+      }
+    ];
+    state.snapshot.providers = logoutProviders;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    for (const cid of ['antigravity:lo1', 'antigravity:lo2']) {
+      const ent = els.providerList.querySelector(`[data-account-card-id="${cid}"]`);
+      const pBtn = ent?.querySelector('.account-ping-btn:not(.mini-ping-btn)');
+      const mBtn = ent?.querySelector('.mini-ping-btn');
+      check(ent && ent.classList.contains('weekly-paused'), cid + ' keeps .weekly-paused after logout');
+      check(ent.querySelector('.weekly-notice')?.textContent.includes('5-hour limit reached'), cid + ' shows 5-hour limit reached overlay');
+      check(getComputedStyle(ent.querySelector('.account-handle')).color === critRgb, cid + ' keeps crit red handle after logout');
+      for (const [tag, btn] of [['normal', pBtn], ['mini', mBtn]]) {
+        check(
+          btn && btn.disabled === true && btn.classList.contains('is-timer-active') &&
+          !btn.classList.contains('is-ready') && btn.dataset.pingLocked === 'true' &&
+          btn.querySelector('use[href$="#zap"]') && !btn.querySelector('use[href$="#zap-filled"]'),
+          `${cid} ${tag} ping icon stays locked stroke #zap after logout`
+        );
+      }
+    }
+    const agLogoutLogo = els.providerList.querySelector('[data-provider-id="antigravity"] .provider-head .provider-logo');
+    check(getComputedStyle(agLogoutLogo).backgroundColor === critRgb && getComputedStyle(agLogoutLogo).backgroundImage === 'none', 'logged-out exhausted antigravity logo stays crit red');
+    // Once resetAt passes, pause clears and ping unlocks back to ready #zap-filled.
+    const expiredLogout = JSON.parse(JSON.stringify(logoutProviders));
+    expiredLogout[0].sections[0].buckets[0].resetAt = new Date(Date.now() - 2000).toISOString();
+    state.snapshot.providers = expiredLogout;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    const lo1Unlocked = els.providerList.querySelector('[data-account-card-id="antigravity:lo1"]');
+    const lo1Btn = lo1Unlocked?.querySelector('.account-ping-btn:not(.mini-ping-btn)');
+    check(!lo1Unlocked.classList.contains('weekly-paused'), 'logged-out account clears pause once resetAt passes');
+    check(
+      lo1Btn && lo1Btn.disabled === false && lo1Btn.classList.contains('is-ready') &&
+      lo1Btn.querySelector('use[href$="#zap-filled"]'),
+      'logged-out account unlocks ping to filled #zap-filled once resetAt passes'
+    );
+    state.snapshot.providers = pingSamples;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
     const dismissPingBtn = els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback-close');
     check(dismissPingBtn, 'ping feedback close button');
     dismissPingBtn.click();
