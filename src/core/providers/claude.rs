@@ -22,8 +22,12 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::core::account_auth::{self, parse_claude_credentials_json};
 use crate::core::account_registry::AccountRegistry;
 use crate::core::providers::DiscoveredLocalAccount;
+use crate::core::session_vault::{
+    CredentialSourceKind, SessionMeta, SessionRecord, SessionSecret, SessionVault,
+};
 use crate::core::subscription::compute_monthly_anniversary_window;
 use crate::json::Json;
 use crate::json_obj;
@@ -31,8 +35,9 @@ use crate::time::{
     format_duration_ms, now_ms, to_iso_string_json, to_timestamp_ms_json, to_timestamp_ms_str,
 };
 use crate::utils::{
-    clamp_pct, clear_backoff, format_account_handle, home_dir, is_jwt_expired, parse_retry_after,
-    read_backoff, read_json_safe, sanitize_https_url, slugify, write_json_safe, BackoffState,
+    clamp_pct, clear_backoff, format_account_handle, home_dir, is_jwt_expired,
+    make_account_card_id, parse_retry_after, read_backoff, read_json_safe, sanitize_https_url,
+    short_hash, slugify, write_json_safe, BackoffState,
 };
 use crate::platform::crypto::{
     aes_128_cbc_decrypt, aes_256_gcm_decrypt, base64_decode, pbkdf2_hmac_sha1,
@@ -56,7 +61,7 @@ static LAST_CLI_REFRESH_MS: AtomicI64 = AtomicI64::new(0);
 static LAST_CLI_CONTROL_MS: AtomicI64 = AtomicI64::new(0);
 static DESKTOP_TOKEN_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<AuthCredential>)>>> =
     OnceLock::new();
-static CREDS_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<AuthCredential>)>>> =
+static CREDS_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<SessionRecord>)>>> =
     OnceLock::new();
 
 fn file_mtime_size(path: &Path) -> Option<(u128, u64)> {
@@ -70,12 +75,159 @@ fn file_mtime_size(path: &Path) -> Option<(u128, u64)> {
     Some((mtime, meta.len()))
 }
 
+fn normalize_path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(target_os = "linux") {
+        trimmed.to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AuthCredential {
     token: String,
     plan: String,
+    expires_at: Option<i64>,
     #[allow(dead_code)]
     expired: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClaudeCredential {
+    pub token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    pub refresh_expires_at: Option<i64>,
+    pub client_id: Option<String>,
+    pub token_uri: Option<String>,
+    pub scopes: Vec<String>,
+    pub subscription_type: Option<String>,
+    pub account_id: Option<String>,
+    pub organization_id: Option<String>,
+    pub account_key: String,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub alias: String,
+    pub plan: String,
+    pub source_label: String,
+    pub source_kind: CredentialSourceKind,
+    pub source_path: Option<PathBuf>,
+    pub is_active_account: bool,
+    pub is_cli_active: bool,
+    pub expired: bool,
+    pub last_snapshot: Option<Json>,
+    pub has_persistent_session: bool,
+    pub session_auth_error: Option<String>,
+}
+
+impl ClaudeCredential {
+    fn has_refresh(&self) -> bool {
+        self.refresh_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    fn to_session_record(&self, now: i64) -> SessionRecord {
+        let has_refresh_token = self.has_refresh();
+        SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: self.account_key.clone(),
+                email: self.email.clone(),
+                name: self.name.clone(),
+                source_kind: self.source_kind,
+                source_path: self.source_path.clone(),
+                source_label: self.source_label.clone(),
+                has_refresh_token,
+                expires_at: self.expires_at,
+                updated_at: now,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: self.token.clone(),
+                refresh_token: self.refresh_token.clone(),
+                id_token: None,
+                expires_at: self.expires_at,
+                refresh_expires_at: self.refresh_expires_at,
+                client_id: self
+                    .client_id
+                    .clone()
+                    .or_else(|| Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string())),
+                client_secret: None,
+                token_uri: self
+                    .token_uri
+                    .clone()
+                    .or_else(|| Some(account_auth::CLAUDE_TOKEN_URI.to_string())),
+                account_id: self.account_id.clone(),
+                organization_id: self.organization_id.clone(),
+                project_id: None,
+                scopes: self.scopes.clone(),
+                subscription_type: self.subscription_type.clone(),
+                raw_extra: None,
+            },
+        }
+    }
+
+    fn from_session_record(
+        rec: &SessionRecord,
+        is_active_account: bool,
+        is_cli_active: bool,
+        now: i64,
+    ) -> Self {
+        let expires_at = rec.secret.expires_at.or(rec.meta.expires_at);
+        let expired = expires_at.map(|e| e > 0 && now >= e).unwrap_or(false)
+            || is_jwt_expired(&rec.secret.access_token, now);
+        let has_persistent = rec.meta.has_refresh_token || !expired;
+        let plan = format_plan_name(rec.secret.subscription_type.as_deref());
+        Self {
+            token: rec.secret.access_token.clone(),
+            refresh_token: rec.secret.refresh_token.clone(),
+            expires_at,
+            refresh_expires_at: rec.secret.refresh_expires_at,
+            client_id: rec.secret.client_id.clone(),
+            token_uri: rec.secret.token_uri.clone(),
+            scopes: rec.secret.scopes.clone(),
+            subscription_type: rec.secret.subscription_type.clone(),
+            account_id: rec.secret.account_id.clone(),
+            organization_id: rec.secret.organization_id.clone(),
+            account_key: rec.meta.account_key.clone(),
+            email: rec.meta.email.clone(),
+            name: rec.meta.name.clone(),
+            alias: String::new(),
+            plan,
+            source_label: if rec.meta.source_label.is_empty() {
+                "Usage Watch".to_string()
+            } else {
+                rec.meta.source_label.clone()
+            },
+            source_kind: rec.meta.source_kind,
+            source_path: rec.meta.source_path.clone(),
+            is_active_account,
+            is_cli_active,
+            expired,
+            last_snapshot: None,
+            has_persistent_session: has_persistent,
+            session_auth_error: rec.meta.auth_error.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClaudeAccountCachePaths {
+    pub usage: PathBuf,
+    pub profile: PathBuf,
+    pub backoff: PathBuf,
+}
+
+struct RegistryUpsert {
+    account_key: String,
+    patch: Json,
+    now: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -550,6 +702,20 @@ impl ClaudeProvider {
         self.home_dir.clone().unwrap_or_else(home_dir)
     }
 
+    pub fn get_account_cache_paths(&self, account_key: &str) -> ClaudeAccountCachePaths {
+        let key = if account_key.is_empty() {
+            "default"
+        } else {
+            account_key
+        };
+        let slug = short_hash(key, 10);
+        ClaudeAccountCachePaths {
+            usage: self.cache_dir.join(format!("claude_usage_{}.json", slug)),
+            profile: self.cache_dir.join(format!("claude_profile_{}.json", slug)),
+            backoff: self.cache_dir.join(format!("claude_backoff_{}.json", slug)),
+        }
+    }
+
     fn find_claude_binary(&self) -> Option<PathBuf> {
         let home = self.effective_home();
         let mut candidates: Vec<PathBuf> = if cfg!(windows) {
@@ -596,18 +762,49 @@ impl ClaudeProvider {
         }
     }
 
-    fn read_credentials_file(&self) -> Option<AuthCredential> {
-        let now = now_ms();
-        let file = self.effective_home().join(".claude").join(".credentials.json");
-        let file_sig = file_mtime_size(&file);
+    fn find_companion_claude_json(credentials_path: &Path) -> Option<Json> {
+        let claude_dir = credentials_path.parent()?;
+        let same_dir = claude_dir.join(".claude.json");
+        if let Some(j) = read_json_safe(&same_dir) {
+            return Some(j);
+        }
+        if claude_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".claude")
+        {
+            if let Some(parent) = claude_dir.parent() {
+                return read_json_safe(&parent.join(".claude.json"));
+            }
+        }
+        None
+    }
+
+    fn read_credentials_record_from_file(
+        &self,
+        file: &Path,
+        source_kind: CredentialSourceKind,
+        source_label: &str,
+        allow_cli_refresh: bool,
+        now: i64,
+    ) -> Option<SessionRecord> {
+        let file_sig = file_mtime_size(file);
         if let Some((mtime, len)) = file_sig {
             let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             if let Ok(guard) = cache.lock() {
-                if let Some((cm, cl, cached_cred)) = guard.get(&file) {
+                if let Some((cm, cl, cached_rec)) = guard.get(file) {
                     if *cm == mtime && *cl == len {
-                        if let Some(ref c) = cached_cred {
-                            if !c.expired {
-                                return Some(c.clone());
+                        if let Some(ref rec) = cached_rec {
+                            let is_exp = rec
+                                .secret
+                                .expires_at
+                                .map(|e| e > 0 && now >= e - 60_000)
+                                .unwrap_or(false);
+                            if !is_exp || !allow_cli_refresh {
+                                let mut cloned = rec.clone();
+                                cloned.meta.source_kind = source_kind;
+                                cloned.meta.source_label = source_label.to_string();
+                                return Some(cloned);
                             }
                         } else {
                             return None;
@@ -617,61 +814,75 @@ impl ClaudeProvider {
             }
         }
 
-        let parsed_opt = read_json_safe(&file).or_else(|| {
-            if cfg!(target_os = "macos") && self.home_dir.is_none() {
-                let raw = read_macos_keychain_password("Claude Code-credentials", None)?;
-                Json::parse(&raw).ok()
-            } else {
-                None
+        let mut parsed_opt = read_json_safe(file);
+        let mut effective_kind = source_kind;
+        let mut effective_path = Some(file.to_path_buf());
+
+        if parsed_opt.is_none()
+            && allow_cli_refresh
+            && cfg!(target_os = "macos")
+            && self.home_dir.is_none()
+        {
+            if let Some(raw) = read_macos_keychain_password("Claude Code-credentials", None) {
+                if let Ok(j) = Json::parse(&raw) {
+                    parsed_opt = Some(j);
+                    effective_kind = CredentialSourceKind::OsKeyring;
+                    effective_path = None;
+                }
             }
-        });
+        }
+
         let Some(mut parsed) = parsed_opt else {
             if let Some((mtime, len)) = file_sig {
                 let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(mut guard) = cache.lock() {
-                    guard.insert(file, (mtime, len, None));
+                    guard.insert(file.to_path_buf(), (mtime, len, None));
                 }
             }
             return None;
         };
-        let oauth = parsed.get("claudeAiOauth").filter(|v| v.is_object())?;
-        if let Some(exp) = oauth.get_i64("expiresAt") {
-            if exp > 0 && now >= exp - 60_000 && self.home_dir.is_none() {
-                self.try_cli_token_refresh();
-                if let Some(refreshed) = read_json_safe(&file).or_else(|| {
-                    if cfg!(target_os = "macos") {
-                        read_macos_keychain_password("Claude Code-credentials", None)
-                            .and_then(|raw| Json::parse(&raw).ok())
-                    } else {
-                        None
+
+        if allow_cli_refresh && self.home_dir.is_none() {
+            if let Some(exp) = parsed
+                .get("claudeAiOauth")
+                .and_then(|o| o.get_i64("expiresAt"))
+            {
+                if exp > 0 && now >= exp - 60_000 {
+                    self.try_cli_token_refresh();
+                    if let Some(refreshed) = read_json_safe(file).or_else(|| {
+                        if cfg!(target_os = "macos") {
+                            read_macos_keychain_password("Claude Code-credentials", None)
+                                .and_then(|raw| Json::parse(&raw).ok())
+                        } else {
+                            None
+                        }
+                    }) {
+                        parsed = refreshed;
                     }
-                }) {
-                    parsed = refreshed;
                 }
             }
         }
-        let updated = parsed.get("claudeAiOauth").filter(|v| v.is_object())?;
-        let token = non_empty_str(updated.get_str("accessToken"))?.to_string();
-        let plan = format_plan_name(updated.get_str("subscriptionType"));
-        let expired = updated
-            .get_i64("expiresAt")
-            .map(|e| e > 0 && now >= e)
-            .unwrap_or(false);
-        let cred = AuthCredential {
-            token,
-            plan,
-            expired,
-        };
-        if let Some((mtime, len)) = file_mtime_size(&file) {
+
+        let companion = Self::find_companion_claude_json(file);
+        let rec = parse_claude_credentials_json(
+            &parsed,
+            companion.as_ref(),
+            effective_path,
+            effective_kind,
+            source_label,
+            now,
+        )?;
+
+        if let Some((mtime, len)) = file_mtime_size(file) {
             let cache = CREDS_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
             if let Ok(mut guard) = cache.lock() {
-                if guard.len() > 16 {
+                if guard.len() > 32 {
                     guard.clear();
                 }
-                guard.insert(file, (mtime, len, Some(cred.clone())));
+                guard.insert(file.to_path_buf(), (mtime, len, Some(rec.clone())));
             }
         }
-        Some(cred)
+        Some(rec)
     }
 
     fn read_desktop_token(&self) -> Option<AuthCredential> {
@@ -753,10 +964,11 @@ impl ClaudeProvider {
                 b.0.cmp(&a.0)
                     .then_with(|| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)))
             });
-            let (_, _, best_tok) = candidates.remove(0);
+            let (_, best_exp, best_tok) = candidates.remove(0);
             Some(AuthCredential {
                 token: best_tok,
                 plan: "Desktop".to_string(),
+                expires_at: best_exp,
                 expired: false,
             })
         };
@@ -770,83 +982,392 @@ impl ClaudeProvider {
         result
     }
 
-    fn read_local_oauth_account(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
-        let cfg = read_json_safe(&self.effective_home().join(".claude.json"))?;
-        let acct = cfg.get("oauthAccount").filter(|v| v.is_object())?;
-        let email = non_empty_str(acct.get_str("emailAddress"))
-            .or_else(|| non_empty_str(acct.get_str("email")))
-            .map(String::from);
-        let uuid = non_empty_str(acct.get_str("accountUuid"))
-            .or_else(|| non_empty_str(acct.get_str("uuid")))
-            .map(String::from);
-        let name = non_empty_str(acct.get_str("displayName"))
-            .or_else(|| non_empty_str(acct.get_str("fullName")))
-            .map(String::from);
-        if email.is_none() && uuid.is_none() && name.is_none() {
-            return None;
-        }
-        Some((email, uuid, name))
-    }
+    fn scan_local_credentials(&self, now: i64) -> Vec<ClaudeCredential> {
+        let mut found: Vec<ClaudeCredential> = Vec::new();
 
-    /// Discover currently authenticated local Claude session for manual rescanning.
-    /// Requires a live, non-expired local credential and never mistakes cached usage
-    /// or cached profiles alone for an authenticated session.
-    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
-        let Some(auth) = self.resolve_auth() else {
-            return Vec::new();
+        let add_cred = |found: &mut Vec<ClaudeCredential>, cred: ClaudeCredential| {
+            if cred.token.trim().is_empty() {
+                return;
+            }
+            let matched = found.iter_mut().find(|existing| {
+                existing
+                    .account_key
+                    .eq_ignore_ascii_case(&cred.account_key)
+                    || (existing.account_id.is_some() && existing.account_id == cred.account_id)
+            });
+            if let Some(existing) = matched {
+                let should_replace = (cred.is_cli_active && !existing.is_cli_active)
+                    || (cred.has_refresh() && !existing.has_refresh())
+                    || (cred.is_active_account && !existing.is_active_account);
+                if should_replace {
+                    let mut next = cred;
+                    if next.email.is_none() {
+                        next.email = existing.email.clone();
+                    }
+                    if next.name.is_none() {
+                        next.name = existing.name.clone();
+                    }
+                    if next.account_id.is_none() {
+                        next.account_id = existing.account_id.clone();
+                    }
+                    if !next.has_refresh() && existing.has_refresh() {
+                        next.refresh_token = existing.refresh_token.clone();
+                        next.refresh_expires_at = existing.refresh_expires_at;
+                        next.has_persistent_session = true;
+                    }
+                    *existing = next;
+                } else {
+                    let cred_has_refresh = cred.has_refresh();
+                    if existing.email.is_none() {
+                        existing.email = cred.email;
+                    }
+                    if existing.name.is_none() {
+                        existing.name = cred.name;
+                    }
+                    if existing.account_id.is_none() {
+                        existing.account_id = cred.account_id;
+                    }
+                    if !existing.has_refresh() && cred_has_refresh {
+                        existing.refresh_token = cred.refresh_token;
+                        existing.refresh_expires_at = cred.refresh_expires_at;
+                        existing.has_persistent_session = true;
+                    }
+                }
+            } else {
+                found.push(cred);
+            }
         };
-        if auth.expired || is_jwt_expired(&auth.token, now) {
-            return Vec::new();
+
+        if let Some(ref tok) = self.explicit_token {
+            add_cred(
+                &mut found,
+                ClaudeCredential {
+                    token: tok.clone(),
+                    refresh_token: None,
+                    expires_at: account_auth::jwt_exp_ms(tok),
+                    refresh_expires_at: None,
+                    client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                    token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                    scopes: Vec::new(),
+                    subscription_type: None,
+                    account_id: None,
+                    organization_id: None,
+                    account_key: format!("tok-{}", short_hash(tok, 12)),
+                    email: None,
+                    name: None,
+                    alias: String::new(),
+                    plan: "Pro".to_string(),
+                    source_label: "Config".to_string(),
+                    source_kind: CredentialSourceKind::ExternalProfile,
+                    source_path: None,
+                    is_active_account: true,
+                    is_cli_active: false,
+                    expired: is_jwt_expired(tok, now),
+                    last_snapshot: None,
+                    has_persistent_session: false,
+                    session_auth_error: None,
+                },
+            );
+            return found;
         }
 
-        let local = if self.explicit_token.is_none() && auth.plan != "Desktop" {
-            self.read_local_oauth_account()
-        } else {
-            None
-        };
-        let (mut email, mut uuid, mut name) = local.unwrap_or_default();
-        let scoped = self.for_session(&auth.token);
-        if let Some(prof) = read_json_safe(&scoped.profile_cache_path) {
-            if let Some(acct) = prof.get("data").and_then(|v| v.get("account")) {
-                email = non_empty_str(acct.get_str("email")).map(String::from);
-                uuid = non_empty_str(acct.get_str("uuid")).map(String::from);
-                name = non_empty_str(acct.get_str("display_name")).map(String::from);
+        let home = self.effective_home();
+        let mut seen_files: HashSet<String> = HashSet::new();
+
+        // 1. Active CLI credentials file (~/.claude/.credentials.json or macOS Keychain)
+        let active_creds_file = home.join(".claude").join(".credentials.json");
+        seen_files.insert(normalize_path_key(&active_creds_file));
+        if let Some(rec) = self.read_credentials_record_from_file(
+            &active_creds_file,
+            CredentialSourceKind::ActiveCliFile,
+            "Claude CLI",
+            true,
+            now,
+        ) {
+            let mut cred = ClaudeCredential::from_session_record(&rec, true, true, now);
+            cred.has_persistent_session = rec.meta.has_refresh_token;
+            add_cred(&mut found, cred);
+        }
+
+        // 2. ~/.claude-accounts/*/.credentials.json (and */.claude/.credentials.json)
+        let mut ext_candidates: Vec<(PathBuf, String)> = Vec::new();
+        let claude_accts_dir = home.join(".claude-accounts");
+        if let Ok(entries) = fs::read_dir(&claude_accts_dir) {
+            let mut dirs: Vec<_> = entries.flatten().collect();
+            dirs.sort_by_key(|e| e.path());
+            for entry in dirs {
+                let sub_dir = entry.path();
+                if !sub_dir.is_dir() {
+                    continue;
+                }
+                let sub_name = entry.file_name().to_string_lossy().into_owned();
+                ext_candidates.push((sub_dir.join(".credentials.json"), sub_name.clone()));
+                ext_candidates.push((sub_dir.join(".claude").join(".credentials.json"), sub_name));
             }
         }
 
-        let account_key = email
-            .as_deref()
-            .map(|e| e.to_ascii_lowercase())
-            .or_else(|| uuid.clone())
-            .unwrap_or_else(|| crate::utils::short_hash(&auth.token, 32));
-        let label = format_account_handle(email.as_deref(), name.as_deref(), "Claude");
-        let source_label = if self.explicit_token.is_some() {
-            "Config"
-        } else if auth.plan == "Desktop" {
-            "Claude Desktop"
-        } else {
-            "Claude CLI"
-        };
+        // 3. ~/.t3/userdata/providers/claude/*/.credentials.json (and */.claude/.credentials.json)
+        let t3_claude_dir = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("claude");
+        if let Ok(entries) = fs::read_dir(&t3_claude_dir) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for sub_dir in dirs {
+                if !sub_dir.is_dir() {
+                    continue;
+                }
+                ext_candidates.push((sub_dir.join(".credentials.json"), "T3 Code".to_string()));
+                ext_candidates.push((
+                    sub_dir.join(".claude").join(".credentials.json"),
+                    "T3 Code".to_string(),
+                ));
+            }
+        }
 
-        vec![DiscoveredLocalAccount {
-            provider_type: "claude".to_string(),
-            account_key,
-            email,
-            label,
-            source_label: source_label.to_string(),
-        }]
+        for (file, label) in ext_candidates {
+            let norm = normalize_path_key(&file);
+            if !seen_files.insert(norm) {
+                continue;
+            }
+            if let Some(rec) = self.read_credentials_record_from_file(
+                &file,
+                CredentialSourceKind::ExternalProfile,
+                &label,
+                false,
+                now,
+            ) {
+                let mut cred = ClaudeCredential::from_session_record(&rec, true, false, now);
+                cred.has_persistent_session = rec.meta.has_refresh_token;
+                add_cred(&mut found, cred);
+            }
+        }
+
+        // 4. Claude Desktop config.json fallback (only if no active CLI credentials file was found,
+        // avoiding duplicate unkeyed cards when CLI & Desktop share the same account).
+        if found.is_empty() {
+            if let Some(desktop) = self.read_desktop_token() {
+                add_cred(
+                    &mut found,
+                    ClaudeCredential {
+                        account_key: format!("tok-{}", short_hash(&desktop.token, 12)),
+                        token: desktop.token,
+                        refresh_token: None,
+                        expires_at: desktop.expires_at,
+                        refresh_expires_at: None,
+                        client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                        token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                        scopes: Vec::new(),
+                        subscription_type: None,
+                        account_id: None,
+                        organization_id: None,
+                        email: None,
+                        name: None,
+                        alias: String::new(),
+                        plan: desktop.plan,
+                        source_label: "Claude Desktop".to_string(),
+                        source_kind: CredentialSourceKind::ExternalProfile,
+                        source_path: None,
+                        is_active_account: true,
+                        is_cli_active: false,
+                        expired: desktop.expired,
+                        last_snapshot: None,
+                        has_persistent_session: false,
+                        session_auth_error: None,
+                    },
+                );
+            }
+        }
+
+        found
     }
 
-    fn resolve_auth(&self) -> Option<AuthCredential> {
-        if let Some(ref tok) = self.explicit_token {
-            return Some(AuthCredential {
-                token: tok.clone(),
-                plan: "Pro".to_string(),
-                expired: false,
-            });
+    /// Harvest all discovered local Claude sessions into `SessionVault` without clobbering
+    /// fresher or dedicated `VaultOAuth` refresh tokens.
+    pub fn harvest_local_sessions(&self, vault: &SessionVault) {
+        let now = now_ms();
+        for cred in self.scan_local_credentials(now) {
+            let rec = cred.to_session_record(now);
+            let _ = vault.harvest_if_newer(rec);
         }
-        self.read_credentials_file()
-            .or_else(|| self.read_desktop_token())
+    }
+
+    /// Discover currently authenticated local Claude sessions for manual rescanning.
+    /// Requires a live, non-expired (or refreshable) local credential and never mistakes
+    /// cached usage or cached profiles alone for an authenticated session.
+    pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
+        self.scan_local_credentials(now)
+            .into_iter()
+            .filter(|cred| cred.has_refresh() || (!cred.expired && !is_jwt_expired(&cred.token, now)))
+            .map(|cred| {
+                let mut email = cred.email.clone();
+                let mut name = cred.name.clone();
+
+                let paths = self.get_account_cache_paths(&cred.account_key);
+                if let Some(prof) = read_json_safe(&paths.profile) {
+                    if let Some(acct) = prof.get("data").and_then(|v| v.get("account")) {
+                        if email.is_none() {
+                            if let Some(e) = non_empty_str(acct.get_str("email")) {
+                                email = Some(e.to_string());
+                            }
+                        }
+                        if name.is_none() {
+                            if let Some(n) = non_empty_str(acct.get_str("display_name")) {
+                                name = Some(n.to_string());
+                            }
+                        }
+                    }
+                }
+
+                // Keep account_key derivation identical to scan_local_credentials / harvest_local_sessions.
+                let account_key = cred.account_key;
+                let label = format_account_handle(email.as_deref(), name.as_deref(), "Claude");
+                DiscoveredLocalAccount {
+                    provider_type: "claude".to_string(),
+                    account_key,
+                    email,
+                    label,
+                    source_label: cred.source_label,
+                }
+            })
+            .collect()
+    }
+
+    pub fn discover_credentials_with_vault(
+        &self,
+        registry: &mut AccountRegistry,
+        vault: Option<&SessionVault>,
+    ) -> Vec<ClaudeCredential> {
+        let now = now_ms();
+        let mut found = self.scan_local_credentials(now);
+
+        if let Some(v) = vault {
+            let mut merged_vault_indices: HashSet<usize> = HashSet::new();
+            for rec in v.list_by_provider("claude") {
+                let rec_expired = rec
+                    .secret
+                    .expires_at
+                    .or(rec.meta.expires_at)
+                    .map(|e| e > 0 && now >= e)
+                    .unwrap_or(false)
+                    || is_jwt_expired(&rec.secret.access_token, now);
+                let has_persistent =
+                    (rec.meta.has_refresh_token || !rec_expired) && rec.meta.auth_error.is_none();
+
+                let matched_idx = found.iter().position(|existing| {
+                    existing
+                        .account_key
+                        .eq_ignore_ascii_case(&rec.meta.account_key)
+                        || (existing.account_id.is_some()
+                            && existing.account_id == rec.secret.account_id)
+                });
+
+                if let Some(idx) = matched_idx {
+                    let already_merged = merged_vault_indices.contains(&idx);
+                    let existing = &mut found[idx];
+
+                    let rec_is_healthy_vault_oauth = rec.meta.source_kind
+                        == CredentialSourceKind::VaultOAuth
+                        && rec.secret.has_refresh_token()
+                        && rec.meta.auth_error.is_none();
+                    let existing_is_healthy_vault_oauth = existing.source_kind
+                        == CredentialSourceKind::VaultOAuth
+                        && existing.has_refresh()
+                        && existing.session_auth_error.is_none();
+
+                    // When an index was already merged from a newer vault record, never let an
+                    // older/lower-priority duplicate `account_id` overwrite `account_key`,
+                    // `has_persistent_session`, or `session_auth_error`.
+                    let strictly_higher_priority = already_merged
+                        && ((rec_is_healthy_vault_oauth && !existing_is_healthy_vault_oauth)
+                            || (rec.secret.has_refresh_token() && !existing.has_refresh())
+                            || (existing.session_auth_error.is_some()
+                                && rec.meta.auth_error.is_none()
+                                && (rec.secret.has_refresh_token() || !rec_expired)));
+
+                    if !already_merged || strictly_higher_priority {
+                        merged_vault_indices.insert(idx);
+                        // Canonicalize account_key to the winning vault record's key so refresh/ping lookup matches.
+                        existing.account_key = rec.meta.account_key.clone();
+                        let adopt_vault_tokens = strictly_higher_priority
+                            || (rec.secret.has_refresh_token() && !existing.has_refresh())
+                            || (rec.meta.source_kind == CredentialSourceKind::VaultOAuth
+                                && rec.meta.auth_error.is_none())
+                            || (existing.expired && !rec_expired);
+                        if adopt_vault_tokens {
+                            existing.token = rec.secret.access_token.clone();
+                            if rec.secret.refresh_token.is_some() {
+                                existing.refresh_token = rec.secret.refresh_token.clone();
+                            }
+                            if rec.secret.expires_at.is_some() {
+                                existing.expires_at = rec.secret.expires_at;
+                            }
+                            if rec.secret.refresh_expires_at.is_some() {
+                                existing.refresh_expires_at = rec.secret.refresh_expires_at;
+                            }
+                            existing.source_kind = rec.meta.source_kind;
+                            existing.expired = rec_expired;
+                        }
+                        existing.has_persistent_session = has_persistent;
+                        existing.session_auth_error = rec.meta.auth_error.clone();
+                    }
+
+                    if existing.email.is_none() {
+                        existing.email = rec.meta.email.clone();
+                    }
+                    if existing.name.is_none() {
+                        existing.name = rec.meta.name.clone();
+                    }
+                    if existing.account_id.is_none() {
+                        existing.account_id = rec.secret.account_id.clone();
+                    }
+                    if existing.subscription_type.is_none() {
+                        existing.subscription_type = rec.secret.subscription_type.clone();
+                    }
+                } else {
+                    let mut cred =
+                        ClaudeCredential::from_session_record(&rec, false, false, now);
+                    cred.has_persistent_session = has_persistent;
+                    if let Some(entry) = registry.get("claude", &cred.account_key) {
+                        if let Some(alias) = non_empty_str(entry.get_str("alias")) {
+                            cred.alias = alias.to_string();
+                        }
+                        cred.last_snapshot =
+                            entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+                    }
+                    let new_idx = found.len();
+                    found.push(cred);
+                    merged_vault_indices.insert(new_idx);
+                }
+            }
+        }
+
+        // Enrich alias & lastSnapshot from AccountRegistry for all discovered accounts
+        for cred in &mut found {
+            if let Some(entry) = registry.get("claude", &cred.account_key) {
+                if cred.alias.is_empty() {
+                    if let Some(alias) = non_empty_str(entry.get_str("alias")) {
+                        cred.alias = alias.to_string();
+                    }
+                }
+                if cred.last_snapshot.is_none() {
+                    cred.last_snapshot =
+                        entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+                }
+            }
+        }
+
+        found
+            .into_iter()
+            .filter(|cred| {
+                !registry
+                    .get("claude", &cred.account_key)
+                    .and_then(|e| e.get_bool("dismissed"))
+                    .unwrap_or(false)
+            })
+            .collect()
     }
 
     fn get_claude_cli_version(&self) -> String {
@@ -908,18 +1429,14 @@ impl ClaudeProvider {
         )
     }
 
-    fn for_session(&self, token: &str) -> Self {
-        let mut scoped = Self::new(self.cache_dir.clone(), self.home_dir.clone(), self.explicit_token.clone());
-        scoped.allow_cli_fallbacks = self.allow_cli_fallbacks;
-        let key = crate::utils::short_hash(token, 32);
-        scoped.profile_cache_path = self.cache_dir.join(format!("claude_profile_{key}.json"));
-        scoped.cache_path = self.cache_dir.join(format!("claude_usage_{key}.json"));
-        scoped.backoff_path = self.cache_dir.join(format!("claude_backoff_{key}.json"));
-        scoped
-    }
-
-    fn fetch_profile(&self, force: bool, now: i64, auth: &AuthCredential) -> Option<Json> {
-        let cached = read_json_safe(&self.profile_cache_path);
+    fn fetch_profile_for_account(
+        &self,
+        token: &str,
+        profile_cache_path: &Path,
+        force: bool,
+        now: i64,
+    ) -> Option<Json> {
+        let cached = read_json_safe(profile_cache_path);
         if !force {
             if let Some(ref c) = cached {
                 if let (Some(data), Some(fetched_at)) = (c.get("data"), c.get_i64("fetchedAt")) {
@@ -930,14 +1447,14 @@ impl ClaudeProvider {
             }
         }
 
-        let res = self.call_profile_api(&auth.token);
+        let res = self.call_profile_api(token);
         if res.ok {
             if let Some(json) = res.json() {
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "data" => json.clone(),
                 };
-                write_json_safe(&self.profile_cache_path, &cache_obj);
+                write_json_safe(profile_cache_path, &cache_obj);
                 return Some(json);
             }
         }
@@ -1285,15 +1802,23 @@ impl ClaudeProvider {
         };
 
         let acct = effective_profile.and_then(|p| p.get("account"));
-        let account_email = acct.and_then(|a| non_empty_str(a.get_str("email")));
-        let account_name = acct.and_then(|a| {
-            non_empty_str(a.get_str("display_name"))
-                .or_else(|| non_empty_str(a.get_str("full_name")))
-        });
-        let account_uuid = acct.and_then(|a| non_empty_str(a.get_str("uuid")));
-        let account_key = account_email
-            .map(|e| e.to_ascii_lowercase())
-            .or_else(|| account_uuid.map(|u| u.to_string()))
+        let account_email = acct
+            .and_then(|a| non_empty_str(a.get_str("email")))
+            .or_else(|| non_empty_str(meta.get_str("email")));
+        let account_name = acct
+            .and_then(|a| {
+                non_empty_str(a.get_str("display_name"))
+                    .or_else(|| non_empty_str(a.get_str("full_name")))
+            })
+            .or_else(|| non_empty_str(meta.get_str("name")));
+        let account_uuid = acct
+            .and_then(|a| non_empty_str(a.get_str("uuid")))
+            .or_else(|| non_empty_str(meta.get_str("accountId")));
+        let account_key = non_empty_str(meta.get_str("accountKey"))
+            .filter(|k| *k != "default")
+            .map(String::from)
+            .or_else(|| account_email.map(|e| e.to_ascii_lowercase()))
+            .or_else(|| account_uuid.map(String::from))
             .unwrap_or_else(|| "default".to_string());
         let has_nickname = non_empty_str(meta.get_str("alias")).is_some();
         let account_label = non_empty_str(meta.get_str("alias"))
@@ -1301,12 +1826,17 @@ impl ClaudeProvider {
             .unwrap_or_else(|| format_account_handle(account_email, account_name, "Claude"));
 
         let card_id = non_empty_str(meta.get_str("cardId")).unwrap_or("claude");
-        let account_source = if source == "cli_control" {
-            "Claude CLI"
-        } else {
-            "OAuth"
-        };
+        let account_source = non_empty_str(meta.get_str("sourceLabel")).unwrap_or(
+            if source == "cli_control" {
+                "Claude CLI"
+            } else {
+                "OAuth"
+            },
+        );
         let is_active_account = meta.get_bool("isActiveAccount").unwrap_or(true);
+        let has_persistent_session = meta.get_bool("hasPersistentSession").unwrap_or(false);
+        let session_auth_error =
+            non_empty_str(meta.get_str("sessionAuthError")).map(String::from);
 
         Some(json_obj! {
             "id" => card_id,
@@ -1320,6 +1850,9 @@ impl ClaudeProvider {
             "hasNickname" => has_nickname,
             "accountSource" => account_source,
             "isActiveAccount" => is_active_account,
+            "supportsPing" => true,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error,
             "status" => status,
             "statusDetail" => status_detail,
             "fetchedAt" => fetched_at,
@@ -1334,33 +1867,22 @@ impl ClaudeProvider {
         })
     }
 
-    fn lookup_alias(registry: &mut AccountRegistry, profile: Option<&Json>) -> String {
-        let acct = profile.and_then(|p| p.get("account"));
-        let key = acct
-            .and_then(|a| non_empty_str(a.get_str("email")).map(|e| e.to_ascii_lowercase()))
-            .or_else(|| acct.and_then(|a| non_empty_str(a.get_str("uuid")).map(|u| u.to_string())));
-        let Some(k) = key else {
-            return String::new();
-        };
-        registry
-            .get("claude", &k)
-            .and_then(|e| e.get_str("alias").map(|s| s.to_string()))
-            .unwrap_or_default()
-    }
-
-    fn from_cache(
-        &self,
-        registry: &mut AccountRegistry,
+    fn from_cache_for_account(
+        cred: &ClaudeCredential,
+        paths: &ClaudeAccountCachePaths,
+        card_id: &str,
         status: Option<&str>,
         status_detail: Option<&str>,
         plan: Option<&str>,
         now: i64,
         profile: Option<&Json>,
+        has_persistent_session: bool,
+        session_auth_error: Option<&str>,
     ) -> Option<Json> {
-        let cached = read_json_safe(&self.cache_path)?;
+        let cached = read_json_safe(&paths.usage)?;
         let data = cached.get("data")?;
         let profile_from_disk = if profile.is_none() {
-            read_json_safe(&self.profile_cache_path).and_then(|p| p.get("data").cloned())
+            read_json_safe(&paths.profile).and_then(|p| p.get("data").cloned())
         } else {
             None
         };
@@ -1380,49 +1902,65 @@ impl ClaudeProvider {
         let effective_plan = non_empty_str(cached.get_str("plan"))
             .or(plan)
             .unwrap_or("Pro");
-        let alias = Self::lookup_alias(registry, effective_profile);
         let meta = json_obj! {
+            "cardId" => card_id,
+            "accountId" => cred.account_id.clone(),
+            "accountKey" => cred.account_key.clone(),
+            "email" => cred.email.clone(),
+            "name" => cred.name.clone(),
+            "sourceLabel" => cred.source_label.clone(),
+            "isActiveAccount" => cred.is_active_account,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error.map(String::from),
             "fetchedAt" => if fetched_at > 0 { fetched_at } else { now },
             "status" => effective_status,
             "statusDetail" => effective_detail,
             "plan" => effective_plan,
             "source" => "cache",
-            "alias" => alias,
+            "alias" => cred.alias.clone(),
         };
         Self::normalize(data, effective_profile, &meta, now)
     }
 
-    fn build_free_plan_card(
-        &self,
-        registry: &mut AccountRegistry,
+    fn build_free_plan_card_for_account(
+        cred: &ClaudeCredential,
+        card_id: &str,
         profile: &Json,
         now: i64,
-    ) -> Json {
+        has_persistent_session: bool,
+        session_auth_error: Option<&str>,
+    ) -> (Json, Option<RegistryUpsert>) {
         let acct = profile.get("account");
-        let account_email = acct.and_then(|a| non_empty_str(a.get_str("email")));
-        let account_name = acct.and_then(|a| {
-            non_empty_str(a.get_str("display_name"))
-                .or_else(|| non_empty_str(a.get_str("full_name")))
-        });
-        let account_uuid = acct.and_then(|a| non_empty_str(a.get_str("uuid")));
-        let account_key = account_email
-            .map(|e| e.to_ascii_lowercase())
-            .or_else(|| account_uuid.map(|u| u.to_string()))
-            .unwrap_or_else(|| "default".to_string());
-
-        let reg_alias = if account_key != "default" {
-            registry
-                .get("claude", &account_key)
-                .and_then(|e| non_empty_str(e.get_str("alias")).map(|s| s.to_string()))
+        let account_email = acct
+            .and_then(|a| non_empty_str(a.get_str("email")))
+            .or(cred.email.as_deref());
+        let account_name = acct
+            .and_then(|a| {
+                non_empty_str(a.get_str("display_name"))
+                    .or_else(|| non_empty_str(a.get_str("full_name")))
+            })
+            .or(cred.name.as_deref());
+        let account_uuid = acct
+            .and_then(|a| non_empty_str(a.get_str("uuid")))
+            .or(cred.account_id.as_deref());
+        let account_key = if !cred.account_key.is_empty() && cred.account_key != "default" {
+            cred.account_key.clone()
         } else {
-            None
+            account_email
+                .map(|e| e.to_ascii_lowercase())
+                .or_else(|| account_uuid.map(String::from))
+                .unwrap_or_else(|| "default".to_string())
         };
-        let has_nickname = reg_alias.is_some();
-        let account_label = reg_alias
-            .unwrap_or_else(|| format_account_handle(account_email, account_name, "Claude"));
+
+        let has_nickname = !cred.alias.trim().is_empty();
+        let account_label = if has_nickname {
+            cred.alias.trim().to_string()
+        } else {
+            format_account_handle(account_email, account_name, "Claude")
+        };
 
         let card = json_obj! {
-            "id" => "claude",
+            "id" => card_id,
             "providerType" => "claude",
             "name" => "Claude",
             "plan" => "Free",
@@ -1431,8 +1969,11 @@ impl ClaudeProvider {
             "accountEmail" => account_email,
             "accountLabel" => account_label,
             "hasNickname" => has_nickname,
-            "accountSource" => "Account",
-            "isActiveAccount" => true,
+            "accountSource" => if cred.source_label.is_empty() { "Account".to_string() } else { cred.source_label.clone() },
+            "isActiveAccount" => cred.is_active_account,
+            "supportsPing" => true,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error.map(String::from),
             "status" => "live",
             "statusDetail" => "Free plan · no active usage quota",
             "fetchedAt" => now,
@@ -1442,55 +1983,170 @@ impl ClaudeProvider {
             "sections" => Json::array(),
         };
 
-        if account_key != "default" {
-            let patch = json_obj! {
-                "accountId" => card.get("accountId").cloned().unwrap_or(Json::Null),
-                "email" => account_email,
-                "sourceLabel" => "Account",
-                "isActiveNow" => true,
-                "lastSnapshot" => card.clone(),
-            };
-            registry.upsert("claude", &account_key, patch, now);
-        }
+        let upsert = if account_key != "default" {
+            Some(RegistryUpsert {
+                account_key,
+                patch: json_obj! {
+                    "accountId" => card.get("accountId").cloned().unwrap_or(Json::Null),
+                    "email" => account_email,
+                    "sourceLabel" => card.get_str("accountSource").unwrap_or("Account"),
+                    "isActiveNow" => cred.is_active_account,
+                    "lastSnapshot" => card.clone(),
+                },
+                now,
+            })
+        } else {
+            None
+        };
 
-        card
+        (card, upsert)
     }
 
-    fn remember_live_account(registry: &mut AccountRegistry, card: &Json, now: i64) {
-        let Some(account_key) = non_empty_str(card.get_str("accountKey")) else {
-            return;
-        };
+    fn build_live_upsert(cred: &ClaudeCredential, card: &Json, now: i64) -> Option<RegistryUpsert> {
+        let account_key = non_empty_str(card.get_str("accountKey"))?;
         if account_key == "default" {
-            return;
+            return None;
         }
         let patch = json_obj! {
             "accountId" => card.get("accountId").cloned().unwrap_or(Json::Null),
             "email" => card.get("accountEmail").cloned().unwrap_or(Json::Null),
             "sourceLabel" => card.get_str("accountSource").unwrap_or("Claude"),
-            "isActiveNow" => true,
+            "isActiveNow" => cred.is_active_account,
+            "lastSnapshot" => card.clone(),
         };
-        registry.upsert("claude", account_key, patch, now);
+        Some(RegistryUpsert {
+            account_key: account_key.to_string(),
+            patch,
+            now,
+        })
     }
 
-    pub fn fetch(&self, registry: &mut AccountRegistry, force: bool) -> Option<Json> {
-        let auth = self.resolve_auth()?;
-        let scoped = self.for_session(&auth.token);
-        let mut card = scoped.fetch_session(registry, force, &auth)?;
-        if self.resolve_auth()?.token != auth.token {
-            return None;
-        }
-        if matches!(card.get_str("accountKey"), None | Some("default")) {
-            let item = self.discover_local_accounts(now_ms()).pop()?;
-            card.set("accountKey", Json::from(item.account_key));
-            card.set("accountLabel", Json::from(item.label));
-            card.set("accountEmail", Json::from(item.email));
-        }
-        Some(card)
-    }
+    fn fetch_account_inner(
+        &self,
+        cred: &ClaudeCredential,
+        card_id: &str,
+        vault: Option<&SessionVault>,
+        force: bool,
+        bypass_min_cache: bool,
+        now: i64,
+    ) -> (Option<Json>, Option<RegistryUpsert>) {
+        let paths = self.get_account_cache_paths(&cred.account_key);
+        let mut active_token = cred.token.clone();
+        let mut has_persistent_session = cred.has_persistent_session;
+        let mut session_auth_error = cred.session_auth_error.clone();
+        let mut refresh_needs_reauth = false;
 
-    fn fetch_session(&self, registry: &mut AccountRegistry, force: bool, auth: &AuthCredential) -> Option<Json> {
-        let now = now_ms();
-        let cached = read_json_safe(&self.cache_path);
+        // Proactively refresh expiring/expired token via SessionVault.
+        if let Some(v) = vault {
+            if v.get_meta("claude", &cred.account_key).is_some() {
+                match account_auth::ensure_fresh_token(v, "claude", &cred.account_key, false, now) {
+                    Ok(rec) => {
+                        active_token = rec.secret.access_token;
+                        let rec_exp = rec
+                            .secret
+                            .expires_at
+                            .or(rec.meta.expires_at)
+                            .map(|e| e > 0 && now >= e)
+                            .unwrap_or(false)
+                            || is_jwt_expired(&active_token, now);
+                        session_auth_error = rec.meta.auth_error;
+                        has_persistent_session = (rec.meta.has_refresh_token || !rec_exp)
+                            && session_auth_error.is_none();
+                    }
+                    Err(err) => {
+                        if err.needs_reauth() {
+                            refresh_needs_reauth = true;
+                            session_auth_error = Some(err.message().to_string());
+                        }
+                        if let Some(meta) = v.get_meta("claude", &cred.account_key) {
+                            let rec_exp = meta
+                                .expires_at
+                                .map(|e| e > 0 && now >= e)
+                                .unwrap_or(false)
+                                || is_jwt_expired(&active_token, now);
+                            if session_auth_error.is_none() {
+                                session_auth_error = meta.auth_error;
+                            }
+                            has_persistent_session = (meta.has_refresh_token || !rec_exp)
+                                && session_auth_error.is_none()
+                                && !refresh_needs_reauth;
+                        } else if refresh_needs_reauth {
+                            has_persistent_session = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Short-circuit background polls when token refresh already established re-auth is required
+        // so expired accounts never hammer /api/oauth/profile + /api/oauth/usage on every poll.
+        if refresh_needs_reauth && !force {
+            let err_msg = session_auth_error
+                .clone()
+                .unwrap_or_else(|| "Session expired · sign in again".to_string());
+            let cached_status = if cred.is_active_account {
+                "error"
+            } else {
+                "cached"
+            };
+            if let Some(cached_card) = Self::from_cache_for_account(
+                cred,
+                &paths,
+                card_id,
+                Some(cached_status),
+                Some(&err_msg),
+                Some(&cred.plan),
+                now,
+                None,
+                has_persistent_session,
+                session_auth_error.as_deref(),
+            ) {
+                return (Some(cached_card), None);
+            }
+            if let Some(ref snap) = cred.last_snapshot {
+                let mut fallback = snap.clone();
+                fallback.set("id", Json::from(card_id));
+                fallback.set("isActiveAccount", Json::from(cred.is_active_account));
+                fallback.set("supportsPing", Json::Bool(true));
+                fallback.set("hasPersistentSession", Json::Bool(has_persistent_session));
+                fallback.set("sessionAuthError", Json::from(session_auth_error.clone()));
+                fallback.set("status", Json::from("cached"));
+                fallback.set("statusDetail", Json::from(err_msg));
+                return (Some(fallback), None);
+            }
+            let disk_profile =
+                read_json_safe(&paths.profile).and_then(|p| p.get("data").cloned());
+            let account_label = if !cred.alias.trim().is_empty() {
+                cred.alias.trim().to_string()
+            } else {
+                format_account_handle(cred.email.as_deref(), cred.name.as_deref(), "Claude")
+            };
+            let error_card = json_obj! {
+                "id" => card_id,
+                "providerType" => "claude",
+                "name" => "Claude",
+                "plan" => cred.plan.clone(),
+                "accountId" => cred.account_id.clone().or_else(|| cred.email.clone()),
+                "accountKey" => cred.account_key.clone(),
+                "accountEmail" => cred.email.clone(),
+                "accountLabel" => account_label,
+                "hasNickname" => !cred.alias.trim().is_empty(),
+                "accountSource" => if cred.source_label.is_empty() { "OAuth".to_string() } else { cred.source_label.clone() },
+                "isActiveAccount" => cred.is_active_account,
+                "supportsPing" => true,
+                "hasPersistentSession" => has_persistent_session,
+                "sessionAuthError" => session_auth_error,
+                "status" => "error",
+                "statusDetail" => err_msg,
+                "fetchedAt" => now,
+                "source" => "oauth_api",
+                "subscription" => parse_subscription(disk_profile.as_ref(), now),
+                "sections" => Json::array(),
+            };
+            return (Some(error_card), None);
+        }
+
+        let cached = read_json_safe(&paths.usage);
         let cached_age = cached
             .as_ref()
             .and_then(|c| c.get_i64("fetchedAt"))
@@ -1498,44 +2154,70 @@ impl ClaudeProvider {
             .map(|t| now - t)
             .unwrap_or(i64::MAX);
 
-        let profile_early = self.fetch_profile(force, now, auth);
+        let profile_early =
+            self.fetch_profile_for_account(&active_token, &paths.profile, force, now);
 
         // If the account is on the Free plan, clear stale Pro usage cache and return a clean Free card
         if is_free_plan_profile(profile_early.as_ref()) {
-            let _ = fs::remove_file(&self.cache_path);
-            clear_backoff(&self.backoff_path);
+            let _ = fs::remove_file(&paths.usage);
+            clear_backoff(&paths.backoff);
             if let Some(ref prof) = profile_early {
-                return Some(self.build_free_plan_card(registry, prof, now));
+                let (card, upsert) = Self::build_free_plan_card_for_account(
+                    cred,
+                    card_id,
+                    prof,
+                    now,
+                    has_persistent_session,
+                    session_auth_error.as_deref(),
+                );
+                return (Some(card), upsert);
             }
         }
 
         // Smart cooldown: 90s on background polls, 10s min gap on manual force refresh
-        let min_cache_ms = if force { 10_000 } else { 90_000 };
-        if let Some(ref c) = cached {
-            if let Some(data) = c.get("data") {
-                if cached_age < min_cache_ms {
-                    let alias = Self::lookup_alias(registry, profile_early.as_ref());
-                    let meta = json_obj! {
-                        "fetchedAt" => c.get_i64("fetchedAt").unwrap_or(now),
-                        "status" => "live",
-                        "plan" => non_empty_str(c.get_str("plan")).unwrap_or("Pro"),
-                        "source" => non_empty_str(c.get_str("source")).unwrap_or("cli_control"),
-                        "alias" => alias,
-                    };
-                    let card = Self::normalize(data, profile_early.as_ref(), &meta, now);
-                    if let Some(ref c) = card {
-                        Self::remember_live_account(registry, c, now);
+        let min_cache_ms = if bypass_min_cache {
+            0
+        } else if force {
+            10_000
+        } else {
+            90_000
+        };
+        if !bypass_min_cache {
+            if let Some(ref c) = cached {
+                if let Some(data) = c.get("data") {
+                    if cached_age < min_cache_ms {
+                        let meta = json_obj! {
+                            "cardId" => card_id,
+                            "accountId" => cred.account_id.clone(),
+                            "accountKey" => cred.account_key.clone(),
+                            "email" => cred.email.clone(),
+                            "name" => cred.name.clone(),
+                            "sourceLabel" => cred.source_label.clone(),
+                            "isActiveAccount" => cred.is_active_account,
+                            "hasPersistentSession" => has_persistent_session,
+                            "sessionAuthError" => session_auth_error.clone(),
+                            "fetchedAt" => c.get_i64("fetchedAt").unwrap_or(now),
+                            "status" => "live",
+                            "plan" => non_empty_str(c.get_str("plan")).unwrap_or(&cred.plan),
+                            "source" => non_empty_str(c.get_str("source")).unwrap_or("cli_control"),
+                            "alias" => cred.alias.clone(),
+                        };
+                        let card = Self::normalize(data, profile_early.as_ref(), &meta, now);
+                        let upsert = card
+                            .as_ref()
+                            .and_then(|card_j| Self::build_live_upsert(cred, card_j, now));
+                        return (card, upsert);
                     }
-                    return card;
                 }
             }
         }
 
         // 1. Primary path (ZERO subprocesses!): direct OAuth HTTP endpoint (respecting 429 backoff).
-        let backoff = read_backoff(&self.backoff_path);
+        let backoff = read_backoff(&paths.backoff);
         let can_use_cli_fallback = self.allow_cli_fallbacks
+            && cred.is_cli_active
             && self.explicit_token.is_none()
-            && auth.plan != "Desktop";
+            && cred.plan != "Desktop";
 
         let try_cli_fallback = |now_ts: i64| -> Option<CliUsageResult> {
             if !can_use_cli_fallback {
@@ -1549,153 +2231,374 @@ impl ClaudeProvider {
             self.fetch_via_cli_control(9500)
         };
 
-        if backoff.until > now {
+        if !bypass_min_cache && backoff.until > now {
             if let Some(cli_res) = try_cli_fallback(now) {
-                if self.resolve_auth()?.token != auth.token {
-                    return None;
-                }
-                clear_backoff(&self.backoff_path);
+                clear_backoff(&paths.backoff);
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "plan" => cli_res.plan.clone(),
                     "source" => "cli_control",
                     "data" => cli_res.data.clone(),
                 };
-                write_json_safe(&self.cache_path, &cache_obj);
-                let alias = Self::lookup_alias(registry, profile_early.as_ref());
+                write_json_safe(&paths.usage, &cache_obj);
                 let meta = json_obj! {
+                    "cardId" => card_id,
+                    "accountId" => cred.account_id.clone(),
+                    "accountKey" => cred.account_key.clone(),
+                    "email" => cred.email.clone(),
+                    "name" => cred.name.clone(),
+                    "sourceLabel" => cred.source_label.clone(),
+                    "isActiveAccount" => cred.is_active_account,
+                    "hasPersistentSession" => has_persistent_session,
+                    "sessionAuthError" => session_auth_error.clone(),
                     "fetchedAt" => now,
                     "status" => "live",
                     "plan" => cli_res.plan,
                     "source" => "cli_control",
-                    "alias" => alias,
+                    "alias" => cred.alias.clone(),
                 };
                 let card = Self::normalize(&cli_res.data, profile_early.as_ref(), &meta, now);
-                if let Some(ref c) = card {
-                    Self::remember_live_account(registry, c, now);
-                }
-                return card;
+                let upsert = card
+                    .as_ref()
+                    .and_then(|card_j| Self::build_live_upsert(cred, card_j, now));
+                return (card, upsert);
             }
             let wait_str = format_duration_ms(backoff.until - now);
             let detail = format!("Rate limited · retry in {}", wait_str);
-            return self.from_cache(
-                registry,
+            let card = Self::from_cache_for_account(
+                cred,
+                &paths,
+                card_id,
                 Some("rate_limited"),
                 Some(&detail),
                 None,
                 now,
                 profile_early.as_ref(),
+                has_persistent_session,
+                session_auth_error.as_deref(),
             );
+            return (card, None);
         }
 
-        let res = self.call_usage_api(&auth.token);
-        if (res.status == 401 || res.status == 403) && self.explicit_token.is_none() {
-            self.try_cli_token_refresh();
-            // A refreshed credential must resolve its own profile before fetching usage.
-            if self.resolve_auth()?.token != auth.token {
-                return None;
+        let mut res = self.call_usage_api(&active_token);
+
+        // On 401/403, force-refresh via SessionVault (if available and initial refresh did not
+        // already determine re-auth is required) and retry once.
+        if res.status == 401 || res.status == 403 {
+            if let Some(v) = vault {
+                if !refresh_needs_reauth && v.get_meta("claude", &cred.account_key).is_some() {
+                    match account_auth::ensure_fresh_token(v, "claude", &cred.account_key, true, now)
+                    {
+                        Ok(refreshed) => {
+                            active_token = refreshed.secret.access_token;
+                            let rec_exp = refreshed
+                                .secret
+                                .expires_at
+                                .or(refreshed.meta.expires_at)
+                                .map(|e| e > 0 && now >= e)
+                                .unwrap_or(false)
+                                || is_jwt_expired(&active_token, now);
+                            session_auth_error = refreshed.meta.auth_error;
+                            has_persistent_session = (refreshed.meta.has_refresh_token || !rec_exp)
+                                && session_auth_error.is_none();
+                            res = self.call_usage_api(&active_token);
+                        }
+                        Err(err) => {
+                            if err.needs_reauth() {
+                                session_auth_error = Some(err.message().to_string());
+                                has_persistent_session = false;
+                            }
+                        }
+                    }
+                }
+            } else if cred.is_cli_active && self.explicit_token.is_none() {
+                self.try_cli_token_refresh();
             }
         }
 
         if res.status == 429 {
-            // Only fall back to spawning `claude.exe` when direct HTTP is rate-limited (429),
-            // with strict MCP-disabled flags, Job Object containment, and an 8-min cooldown.
+            // Only fall back to spawning `claude.exe` for the active CLI account when direct HTTP
+            // is rate-limited (429), with strict MCP-disabled flags, Job Object containment, and
+            // an 8-min cooldown.
             if let Some(cli_res) = try_cli_fallback(now) {
-                if self.resolve_auth()?.token != auth.token {
-                    return None;
-                }
-                clear_backoff(&self.backoff_path);
+                clear_backoff(&paths.backoff);
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
                     "plan" => cli_res.plan.clone(),
                     "source" => "cli_control",
                     "data" => cli_res.data.clone(),
                 };
-                write_json_safe(&self.cache_path, &cache_obj);
-                let alias = Self::lookup_alias(registry, profile_early.as_ref());
+                write_json_safe(&paths.usage, &cache_obj);
                 let meta = json_obj! {
+                    "cardId" => card_id,
+                    "accountId" => cred.account_id.clone(),
+                    "accountKey" => cred.account_key.clone(),
+                    "email" => cred.email.clone(),
+                    "name" => cred.name.clone(),
+                    "sourceLabel" => cred.source_label.clone(),
+                    "isActiveAccount" => cred.is_active_account,
+                    "hasPersistentSession" => has_persistent_session,
+                    "sessionAuthError" => session_auth_error.clone(),
                     "fetchedAt" => now,
                     "status" => "live",
                     "plan" => cli_res.plan,
                     "source" => "cli_control",
-                    "alias" => alias,
+                    "alias" => cred.alias.clone(),
                 };
                 let card = Self::normalize(&cli_res.data, profile_early.as_ref(), &meta, now);
-                if let Some(ref c) = card {
-                    Self::remember_live_account(registry, c, now);
-                }
-                return card;
+                let upsert = card
+                    .as_ref()
+                    .and_then(|card_j| Self::build_live_upsert(cred, card_j, now));
+                return (card, upsert);
             }
 
             let retry_sec = parse_retry_after(res.header("retry-after"));
-            let state = record_claude_backoff(&self.backoff_path, retry_sec, now);
+            let state = record_claude_backoff(&paths.backoff, retry_sec, now);
             let wait_str = format_duration_ms(state.until - now);
             let detail = format!("Rate limited · retry in {}", wait_str);
-            return self.from_cache(
-                registry,
+            let card = Self::from_cache_for_account(
+                cred,
+                &paths,
+                card_id,
                 Some("rate_limited"),
                 Some(&detail),
-                Some(&auth.plan),
+                Some(&cred.plan),
                 now,
                 profile_early.as_ref(),
+                has_persistent_session,
+                session_auth_error.as_deref(),
             );
+            return (card, None);
         }
 
         if res.ok {
             if let Some(json) = res.json() {
-                clear_backoff(&self.backoff_path);
+                clear_backoff(&paths.backoff);
+                if let Some(v) = vault {
+                    if session_auth_error.is_some() {
+                        let _ = v.set_auth_error("claude", &cred.account_key, None);
+                    }
+                }
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
-                    "plan" => auth.plan.clone(),
+                    "plan" => cred.plan.clone(),
                     "source" => "oauth_api",
                     "data" => json.clone(),
                 };
-                write_json_safe(&self.cache_path, &cache_obj);
-                let alias = Self::lookup_alias(registry, profile_early.as_ref());
+                write_json_safe(&paths.usage, &cache_obj);
                 let meta = json_obj! {
+                    "cardId" => card_id,
+                    "accountId" => cred.account_id.clone(),
+                    "accountKey" => cred.account_key.clone(),
+                    "email" => cred.email.clone(),
+                    "name" => cred.name.clone(),
+                    "sourceLabel" => cred.source_label.clone(),
+                    "isActiveAccount" => cred.is_active_account,
+                    "hasPersistentSession" => has_persistent_session,
+                    "sessionAuthError" => Json::Null,
                     "fetchedAt" => now,
                     "status" => "live",
-                    "plan" => auth.plan.clone(),
+                    "plan" => cred.plan.clone(),
                     "source" => "oauth_api",
-                    "alias" => alias,
+                    "alias" => cred.alias.clone(),
                 };
                 let card = Self::normalize(&json, profile_early.as_ref(), &meta, now);
-                if let Some(ref c) = card {
-                    Self::remember_live_account(registry, c, now);
-                }
-                return card;
+                let upsert = card
+                    .as_ref()
+                    .and_then(|card_j| Self::build_live_upsert(cred, card_j, now));
+                return (card, upsert);
             }
         }
 
         let err_msg = if res.status == 401 || res.status == 403 {
-            "Auth expired · run \"claude auth login\"".to_string()
+            session_auth_error
+                .clone()
+                .unwrap_or_else(|| "Auth expired · run \"claude auth login\"".to_string())
         } else if res.status > 0 {
             format!("Unavailable (HTTP {})", res.status)
         } else {
             "Unavailable (HTTP network)".to_string()
         };
 
-        self.from_cache(
-            registry,
-            Some("error"),
+        let cached_status = if cred.is_active_account {
+            "error"
+        } else {
+            "cached"
+        };
+        if let Some(cached_card) = Self::from_cache_for_account(
+            cred,
+            &paths,
+            card_id,
+            Some(cached_status),
             Some(&err_msg),
-            Some(&auth.plan),
+            Some(&cred.plan),
             now,
             profile_early.as_ref(),
-        )
-        .or_else(|| {
-            Some(json_obj! {
-                "id" => "claude",
-                "name" => "Claude",
-                "plan" => auth.plan.clone(),
-                "status" => "error",
-                "statusDetail" => err_msg,
-                "fetchedAt" => now,
-                "source" => "oauth_api",
-                "subscription" => parse_subscription(profile_early.as_ref(), now),
-                "sections" => Json::array(),
+            has_persistent_session,
+            session_auth_error.as_deref(),
+        ) {
+            return (Some(cached_card), None);
+        }
+
+        if let Some(ref snap) = cred.last_snapshot {
+            let mut fallback = snap.clone();
+            fallback.set("id", Json::from(card_id));
+            fallback.set("isActiveAccount", Json::from(cred.is_active_account));
+            fallback.set("supportsPing", Json::Bool(true));
+            fallback.set("hasPersistentSession", Json::Bool(has_persistent_session));
+            fallback.set("sessionAuthError", Json::from(session_auth_error.clone()));
+            fallback.set("status", Json::from("cached"));
+            fallback.set("statusDetail", Json::from(err_msg));
+            return (Some(fallback), None);
+        }
+
+        let account_label = if !cred.alias.trim().is_empty() {
+            cred.alias.trim().to_string()
+        } else {
+            format_account_handle(cred.email.as_deref(), cred.name.as_deref(), "Claude")
+        };
+        let error_card = json_obj! {
+            "id" => card_id,
+            "providerType" => "claude",
+            "name" => "Claude",
+            "plan" => cred.plan.clone(),
+            "accountId" => cred.account_id.clone().or_else(|| cred.email.clone()),
+            "accountKey" => cred.account_key.clone(),
+            "accountEmail" => cred.email.clone(),
+            "accountLabel" => account_label,
+            "hasNickname" => !cred.alias.trim().is_empty(),
+            "accountSource" => if cred.source_label.is_empty() { "OAuth".to_string() } else { cred.source_label.clone() },
+            "isActiveAccount" => cred.is_active_account,
+            "supportsPing" => true,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error,
+            "status" => "error",
+            "statusDetail" => err_msg,
+            "fetchedAt" => now,
+            "source" => "oauth_api",
+            "subscription" => parse_subscription(profile_early.as_ref(), now),
+            "sections" => Json::array(),
+        };
+        (Some(error_card), None)
+    }
+
+    pub fn fetch_all_with_vault(
+        &self,
+        registry: &mut AccountRegistry,
+        vault: Option<&SessionVault>,
+        force: bool,
+    ) -> Vec<Json> {
+        if let Some(v) = vault {
+            self.harvest_local_sessions(v);
+        }
+        let mut creds = self.discover_credentials_with_vault(registry, vault);
+        if creds.is_empty() {
+            return Vec::new();
+        }
+
+        // Active CLI account first, then other active local accounts, then vaulted accounts
+        creds.sort_by(|a, b| {
+            b.is_cli_active
+                .cmp(&a.is_cli_active)
+                .then_with(|| b.is_active_account.cmp(&a.is_active_account))
+                .then_with(|| b.has_persistent_session.cmp(&a.has_persistent_session))
+        });
+
+        let now = now_ms();
+        let jobs: Vec<(&ClaudeCredential, String)> = creds
+            .iter()
+            .enumerate()
+            .map(|(idx, cred)| {
+                let card_id = make_account_card_id("claude", &cred.account_key, idx == 0);
+                (cred, card_id)
             })
-        })
+            .collect();
+
+        let results: Vec<(Option<Json>, Option<RegistryUpsert>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|(cred, card_id)| {
+                    s.spawn(move || {
+                        self.fetch_account_inner(cred, card_id, vault, force, false, now)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or((None, None)))
+                .collect()
+        });
+
+        let mut cards = Vec::new();
+        for (card, upsert) in results {
+            if let Some(u) = upsert {
+                registry.upsert("claude", &u.account_key, u.patch, u.now);
+            }
+            if let Some(c) = card {
+                cards.push(c);
+            }
+        }
+        cards
+    }
+
+    pub fn fetch(&self, registry: &mut AccountRegistry, force: bool) -> Option<Json> {
+        self.fetch_all_with_vault(registry, None, force)
+            .into_iter()
+            .next()
+    }
+
+    /// Clears the target account's usage cache and forces a fresh live `/api/oauth/usage` fetch.
+    pub fn fetch_single_account_live(
+        &self,
+        vault: &SessionVault,
+        registry: &mut AccountRegistry,
+        account_key: &str,
+    ) -> Option<Json> {
+        let key = account_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.harvest_local_sessions(vault);
+        let paths = self.get_account_cache_paths(key);
+        let _ = fs::remove_file(&paths.usage);
+
+        let mut creds = self.discover_credentials_with_vault(registry, Some(vault));
+        creds.sort_by(|a, b| {
+            b.is_cli_active
+                .cmp(&a.is_cli_active)
+                .then_with(|| b.is_active_account.cmp(&a.is_active_account))
+                .then_with(|| b.has_persistent_session.cmp(&a.has_persistent_session))
+        });
+
+        let now = now_ms();
+        let (cred, card_id) = if let Some((idx, found)) = creds.iter().enumerate().find(|(_, c)| {
+            c.account_key.eq_ignore_ascii_case(key)
+                || c.account_id
+                    .as_deref()
+                    .is_some_and(|aid| aid.eq_ignore_ascii_case(key))
+        }) {
+            let cid = make_account_card_id("claude", &found.account_key, idx == 0);
+            (found.clone(), cid)
+        } else if let Some(rec) = vault.get("claude", key) {
+            let mut c = ClaudeCredential::from_session_record(&rec, false, false, now);
+            if let Some(entry) = registry.get("claude", &c.account_key) {
+                if let Some(alias) = non_empty_str(entry.get_str("alias")) {
+                    c.alias = alias.to_string();
+                }
+                c.last_snapshot = entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+            }
+            let cid = make_account_card_id("claude", &c.account_key, creds.is_empty());
+            (c, cid)
+        } else {
+            return None;
+        };
+
+        let (card, upsert) =
+            self.fetch_account_inner(&cred, &card_id, Some(vault), true, true, now);
+        if let Some(u) = upsert {
+            registry.upsert("claude", &u.account_key, u.patch, u.now);
+        }
+        card
     }
 }
 
@@ -1721,6 +2624,9 @@ mod tests {
         };
         let meta = json_obj! { "plan" => "Pro", "status" => "live" };
         let live = ClaudeProvider::normalize(&data, None, &meta, now_live).unwrap();
+        assert_eq!(live.get_bool("supportsPing"), Some(true));
+        assert_eq!(live.get_bool("hasPersistentSession"), Some(false));
+        assert!(live.get("sessionAuthError").unwrap().is_null());
         let bks = live.get("sections").unwrap().as_array().unwrap()[0]
             .get("buckets")
             .unwrap()
@@ -1882,5 +2788,445 @@ mod tests {
         let s6 = record_claude_backoff(&tmp, 9999.0, now);
         assert_eq!(s6.delay_ms, 600_000);
         clear_backoff(&tmp);
+    }
+
+    struct MockStorage;
+    impl crate::core::account_registry::TokenStorage for MockStorage {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>> {
+            Some(plaintext.as_bytes().iter().map(|b| b ^ 0x3C).collect())
+        }
+        fn decrypt(&self, ciphertext: &[u8]) -> Option<String> {
+            let plain: Vec<u8> = ciphertext.iter().map(|b| b ^ 0x3C).collect();
+            String::from_utf8(plain).ok()
+        }
+    }
+
+    #[test]
+    fn claude_multi_account_harvest_vault_merge_and_card_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw-claude-multi-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let active_dir = tmp.join(".claude");
+        let extra_dir = tmp.join(".claude-accounts").join("work");
+        let t3_dir = tmp
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("claude")
+            .join("inst-1");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::create_dir_all(&t3_dir).unwrap();
+
+        let future_ms = now_ms() + 3_600_000;
+        write_json_safe(
+            &tmp.join(".claude.json"),
+            &json_obj! {
+                "oauthAccount" => json_obj! {
+                    "emailAddress" => "alice@example.com",
+                    "accountUuid" => "uuid-alice",
+                    "displayName" => "Alice",
+                },
+            },
+        );
+        write_json_safe(
+            &active_dir.join(".credentials.json"),
+            &json_obj! {
+                "claudeAiOauth" => json_obj! {
+                    "accessToken" => "sk-ant-oat-alice",
+                    "refreshToken" => "sk-ant-ort-alice",
+                    "expiresAt" => future_ms,
+                    "subscriptionType" => "max",
+                    "accountUuid" => "uuid-alice",
+                },
+            },
+        );
+        write_json_safe(
+            &extra_dir.join(".claude.json"),
+            &json_obj! {
+                "oauthAccount" => json_obj! {
+                    "emailAddress" => "bob@example.com",
+                    "accountUuid" => "uuid-bob",
+                },
+            },
+        );
+        write_json_safe(
+            &extra_dir.join(".credentials.json"),
+            &json_obj! {
+                "claudeAiOauth" => json_obj! {
+                    "accessToken" => "sk-ant-oat-bob",
+                    "refreshToken" => "sk-ant-ort-bob",
+                    "expiresAt" => future_ms,
+                    "subscriptionType" => "pro",
+                    "accountUuid" => "uuid-bob",
+                },
+            },
+        );
+        write_json_safe(
+            &t3_dir.join(".credentials.json"),
+            &json_obj! {
+                "claudeAiOauth" => json_obj! {
+                    "accessToken" => "sk-ant-oat-t3",
+                    "refreshToken" => "sk-ant-ort-t3",
+                    "expiresAt" => future_ms,
+                    "subscriptionType" => "pro",
+                    "accountUuid" => "uuid-t3",
+                },
+            },
+        );
+
+        let cache_dir = tmp.join("cache");
+        let vault = SessionVault::new(cache_dir.clone(), Box::new(MockStorage));
+        let mut reg = AccountRegistry::new(cache_dir.clone(), None);
+        let prov = ClaudeProvider::new(cache_dir.clone(), Some(tmp.clone()), None);
+
+        // Harvest local accounts into SessionVault
+        prov.harvest_local_sessions(&vault);
+        assert!(vault.get("claude", "alice@example.com").is_some());
+        assert!(vault.get("claude", "bob@example.com").is_some());
+        assert!(vault.get("claude", "uuid-t3").is_some());
+
+        // Add a 4th dedicated VaultOAuth account not present on disk
+        let vault_only = SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: "carol@example.com".to_string(),
+                email: Some("carol@example.com".to_string()),
+                name: Some("Carol".to_string()),
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(future_ms),
+                updated_at: now_ms(),
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "sk-ant-oat-carol".to_string(),
+                refresh_token: Some("sk-ant-ort-carol".to_string()),
+                id_token: None,
+                expires_at: Some(future_ms),
+                refresh_expires_at: None,
+                client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                client_secret: None,
+                token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                account_id: Some("uuid-carol".to_string()),
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: Some("pro".to_string()),
+                raw_extra: None,
+            },
+        };
+        assert!(vault.upsert(vault_only));
+
+        // Seed fresh per-account usage caches keyed by short_hash(account_key, 10)
+        // so fetch_all_with_vault runs offline and returns multi-account cards.
+        let now = now_ms();
+        for (acct_key, util) in [
+            ("alice@example.com", 10.0),
+            ("bob@example.com", 25.0),
+            ("uuid-t3", 40.0),
+            ("carol@example.com", 55.0),
+        ] {
+            let paths = prov.get_account_cache_paths(acct_key);
+            write_json_safe(
+                &paths.usage,
+                &json_obj! {
+                    "fetchedAt" => now,
+                    "plan" => "Pro",
+                    "source" => "oauth_api",
+                    "data" => json_obj! {
+                        "five_hour" => json_obj! {
+                            "utilization" => util,
+                            "resets_at" => "2027-01-01T05:00:00Z",
+                        },
+                    },
+                },
+            );
+            // Seed profile cache so fetch_profile_for_account avoids network call
+            write_json_safe(
+                &paths.profile,
+                &json_obj! {
+                    "fetchedAt" => now,
+                    "data" => json_obj! {
+                        "account" => json_obj! {
+                            "email" => if acct_key.contains('@') { Json::from(acct_key) } else { Json::Null },
+                            "uuid" => acct_key,
+                        },
+                    },
+                },
+            );
+        }
+
+        // Dismiss uuid-t3 to verify non-dismissed filtering
+        reg.upsert("claude", "uuid-t3", json_obj! { "sourceLabel" => "T3 Code" }, now);
+        reg.dismiss("claude", "uuid-t3");
+
+        let cards = prov.fetch_all_with_vault(&mut reg, Some(&vault), false);
+        assert_eq!(cards.len(), 3);
+        // Active CLI account is first and gets primary id "claude"
+        assert_eq!(cards[0].get_str("accountKey"), Some("alice@example.com"));
+        assert_eq!(cards[0].get_str("id"), Some("claude"));
+        assert_eq!(cards[0].get_bool("supportsPing"), Some(true));
+        assert_eq!(cards[0].get_bool("hasPersistentSession"), Some(true));
+        assert_eq!(cards[0].get_bool("isActiveAccount"), Some(true));
+
+        // Subsequent accounts get make_account_card_id("claude", key, false) -> "claude:<slug>"
+        assert_eq!(
+            cards[1].get_str("id"),
+            Some(
+                make_account_card_id("claude", cards[1].get_str("accountKey").unwrap(), false)
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            cards[2].get_str("id"),
+            Some(
+                make_account_card_id("claude", cards[2].get_str("accountKey").unwrap(), false)
+                    .as_str()
+            )
+        );
+        assert!(cards.iter().any(|c| c.get_str("accountKey") == Some("carol@example.com")));
+        assert!(cards.iter().all(|c| c.get_str("accountKey") != Some("uuid-t3")));
+        assert!(cards.iter().all(|c| c.get_bool("supportsPing") == Some(true)));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_duplicate_account_id_preserves_newer_vault_key_and_local_discovery_matches_scan() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw-claude-dup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let active_dir = tmp.join(".claude");
+        fs::create_dir_all(&active_dir).unwrap();
+
+        let now = now_ms();
+        let future_ms = now + 3_600_000;
+
+        // Local `.credentials.json` without `.claude.json` (keyed by accountUuid `uuid-shared`).
+        write_json_safe(
+            &active_dir.join(".credentials.json"),
+            &json_obj! {
+                "claudeAiOauth" => json_obj! {
+                    "accessToken" => "sk-ant-oat-disk",
+                    "refreshToken" => "sk-ant-ort-disk",
+                    "expiresAt" => future_ms,
+                    "subscriptionType" => "pro",
+                    "accountUuid" => "uuid-shared",
+                },
+            },
+        );
+
+        let cache_dir = tmp.join("cache");
+        let vault = SessionVault::new(cache_dir.clone(), Box::new(MockStorage));
+        let mut reg = AccountRegistry::new(cache_dir.clone(), None);
+        let prov = ClaudeProvider::new(cache_dir.clone(), Some(tmp.clone()), None);
+
+        // Newer healthy VaultOAuth record under email key sharing account_id `uuid-shared`
+        assert!(vault.upsert(SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: "work@example.com".to_string(),
+                email: Some("work@example.com".to_string()),
+                name: Some("Work".to_string()),
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(future_ms),
+                updated_at: now + 10_000,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "sk-ant-oat-vault-newer".to_string(),
+                refresh_token: Some("sk-ant-ort-vault-newer".to_string()),
+                id_token: None,
+                expires_at: Some(future_ms),
+                refresh_expires_at: None,
+                client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                client_secret: None,
+                token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                account_id: Some("uuid-shared".to_string()),
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: Some("max".to_string()),
+                raw_extra: None,
+            },
+        }));
+
+        // Older broken harvested record under `uuid-shared` with an auth error and no refresh token
+        assert!(vault.upsert(SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: "uuid-shared".to_string(),
+                email: None,
+                name: None,
+                source_kind: CredentialSourceKind::ActiveCliFile,
+                source_path: Some(active_dir.join(".credentials.json")),
+                source_label: "Claude CLI".to_string(),
+                has_refresh_token: false,
+                expires_at: Some(now - 60_000),
+                updated_at: now - 10_000,
+                last_refresh_at: None,
+                auth_error: Some("Session expired · sign in again".to_string()),
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "sk-ant-oat-old-expired".to_string(),
+                refresh_token: None,
+                id_token: None,
+                expires_at: Some(now - 60_000),
+                refresh_expires_at: None,
+                client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                client_secret: None,
+                token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                account_id: Some("uuid-shared".to_string()),
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: Some("pro".to_string()),
+                raw_extra: None,
+            },
+        }));
+
+        let creds = prov.discover_credentials_with_vault(&mut reg, Some(&vault));
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].account_key, "work@example.com");
+        assert_eq!(creds[0].token, "sk-ant-oat-vault-newer");
+        assert!(creds[0].has_persistent_session);
+        assert!(creds[0].session_auth_error.is_none());
+
+        // Also verify discover_local_accounts preserves tok-* key identical to scan_local_credentials
+        // even when a cached profile has an email address.
+        let tok_prov = ClaudeProvider::new(
+            cache_dir,
+            Some(tmp.clone()),
+            Some("sk-ant-oat-explicit-only".to_string()),
+        );
+        let expected_key = format!("tok-{}", short_hash("sk-ant-oat-explicit-only", 12));
+        let paths = tok_prov.get_account_cache_paths(&expected_key);
+        write_json_safe(
+            &paths.profile,
+            &json_obj! {
+                "fetchedAt" => now,
+                "data" => json_obj! {
+                    "account" => json_obj! {
+                        "email" => "explicit@example.com",
+                        "uuid" => "uuid-explicit",
+                    },
+                },
+            },
+        );
+        let discovered = tok_prov.discover_local_accounts(now);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].account_key, expected_key);
+        assert_eq!(discovered[0].email.as_deref(), Some("explicit@example.com"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_needs_reauth_short_circuits_without_network_calls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw-claude-reauth-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let now = now_ms();
+        let vault = SessionVault::new(cache_dir.clone(), Box::new(MockStorage));
+        let mut reg = AccountRegistry::new(cache_dir.clone(), None);
+        let prov = ClaudeProvider::new(cache_dir, Some(tmp.clone()), None);
+
+        // Vaulted Claude account with an already-expired access token and NO refresh token:
+        // ensure_fresh_token returns AuthError::NoRefreshToken (needs_reauth() == true) locally.
+        let acct_key = "expired@example.com";
+        assert!(vault.upsert(SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: acct_key.to_string(),
+                email: Some(acct_key.to_string()),
+                name: Some("Expired User".to_string()),
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: false,
+                expires_at: Some(now - 120_000),
+                updated_at: now - 120_000,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "sk-ant-oat-expired-no-rt".to_string(),
+                refresh_token: None,
+                id_token: None,
+                expires_at: Some(now - 120_000),
+                refresh_expires_at: None,
+                client_id: Some(account_auth::CLAUDE_OAUTH_CLIENT_ID.to_string()),
+                client_secret: None,
+                token_uri: Some(account_auth::CLAUDE_TOKEN_URI.to_string()),
+                account_id: Some("uuid-expired".to_string()),
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: Some("pro".to_string()),
+                raw_extra: None,
+            },
+        }));
+
+        // Seed an OLD (>10m) cached usage file so normal polling would try to fetch live HTTP,
+        // verifying that needs_reauth short-circuits cleanly BEFORE any HTTP calls.
+        let paths = prov.get_account_cache_paths(acct_key);
+        write_json_safe(
+            &paths.usage,
+            &json_obj! {
+                "fetchedAt" => now - 600_000,
+                "plan" => "Pro",
+                "source" => "oauth_api",
+                "data" => json_obj! {
+                    "five_hour" => json_obj! {
+                        "utilization" => 30.0,
+                        "resets_at" => "2027-01-01T05:00:00Z",
+                    },
+                },
+            },
+        );
+
+        let cards = prov.fetch_all_with_vault(&mut reg, Some(&vault), false);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.get_str("accountKey"), Some(acct_key));
+        assert_eq!(card.get_str("status"), Some("cached"));
+        assert_eq!(
+            card.get_str("statusDetail"),
+            Some("Session expired · sign in again")
+        );
+        assert_eq!(
+            card.get_str("sessionAuthError"),
+            Some("Session expired · sign in again")
+        );
+        assert_eq!(card.get_bool("hasPersistentSession"), Some(false));
+        assert_eq!(card.get_bool("supportsPing"), Some(true));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

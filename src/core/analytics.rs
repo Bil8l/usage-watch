@@ -64,6 +64,18 @@ pub struct Analytics {
 
 impl Analytics {
     pub fn new() -> Self {
+        // Keep developer opt-out outside the app profile so clean installs respect it.
+        if std::env::var_os("UW_DISABLE_ANALYTICS").is_some()
+            || std::env::var_os("LOCALAPPDATA").is_some_and(|root| {
+                PathBuf::from(root).join("UsageWatch-Development/disable-analytics").is_file()
+            })
+        {
+            return Self::open(
+                crate::core::config::app_config_dir().join("analytics-disabled.json"),
+                "",
+                Box::new(|_, _| None),
+            );
+        }
         let token = option_env!("UW_POSTHOG_TOKEN").unwrap_or("");
         let (region, url) = match option_env!("UW_POSTHOG_REGION") {
             Some("EU") => ("EU", "https://eu.i.posthog.com/i/v0/e/"),

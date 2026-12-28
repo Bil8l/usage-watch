@@ -1,3 +1,5 @@
+pub mod account_auth;
+pub mod account_ping;
 pub mod account_registry;
 pub mod analytics;
 pub mod account_watcher;
@@ -12,5 +14,7 @@ pub mod providers;
 pub mod quota_alerts;
 pub mod rate_tracker;
 pub mod reset_coordinator;
+pub mod reset_index;
+pub mod session_vault;
 pub mod subscription;
 pub mod updater;

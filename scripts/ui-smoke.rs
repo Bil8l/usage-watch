@@ -65,21 +65,83 @@ fn main() {
                                     "id":"codex","providerType":"codex","accountKey":"acct-demo",
                                     "accountEmail":"demo@example.com","accountLabel":"demo",
                                     "name":"ChatGPT / Codex","status":"live",
+                                    "supportsPing":true,"hasPersistentSession":true,
                                     "sections":[{"id":"usage","buckets":[
-                                        {"label":"5 hours","remainingPct":63,"usedPct":37},
+                                        {"id":"codex-primary","label":"5 hours","remainingPct":63,"usedPct":37},
                                         {"label":"Weekly","remainingPct":82,"usedPct":18}
                                     ]}]
-                                }],"accounts":[{"providerType":"codex","accountKey":"acct-demo","email":"demo@example.com","alias":"","sourceLabel":"Codex CLI"}]}
+                                }],"accounts":[{"providerType":"codex","accountKey":"acct-demo","email":"demo@example.com","alias":"","sourceLabel":"Codex CLI","supportsPing":true,"hasPersistentSession":true}]}
                             }"#).unwrap();
                             win.post_web_json(&update);
                             json_obj! { "ok" => true }
                         }
+                        "account:ping" => {
+                            let provider_type = args.get_str("providerType").unwrap_or("codex");
+                            let account_key = args.get_str("accountKey").unwrap_or("acct-demo");
+                            if provider_type == "antigravity" && account_key == "a2" {
+                                json_obj! {
+                                    "ok" => false,
+                                    "providerType" => provider_type,
+                                    "accountKey" => account_key,
+                                    "requestSent" => false,
+                                    "requestSucceeded" => false,
+                                    "timerVerified" => false,
+                                    "verificationState" => "failed",
+                                    "needsAuth" => true,
+                                    "error" => "Sign in to this account in Usage Watch first.",
+                                    "message" => "Sign in to this account in Usage Watch first.",
+                                }
+                            } else {
+                                let reset_at_ms = usage_watch::time::now_ms() + 17_940_000;
+                                let reset_at = usage_watch::time::format_iso_utc(reset_at_ms);
+                                json_obj! {
+                                    "ok" => true,
+                                    "providerType" => provider_type,
+                                    "accountKey" => account_key,
+                                    "requestSent" => true,
+                                    "requestSucceeded" => true,
+                                    "timerVerified" => true,
+                                    "verificationState" => "started",
+                                    "message" => "Request sent Â· 5h timer started (4h 59m)",
+                                    "after" => json_obj! {
+                                        "bucketId" => "codex-primary",
+                                        "resetAt" => reset_at,
+                                        "resetAtMs" => reset_at_ms,
+                                        "remainingPct" => 99.0,
+                                        "timerActive" => true,
+                                    },
+                                }
+                            }
+                        }
+                        "account:sign-in" => {
+                            let provider_type = args.get_str("providerType").unwrap_or("codex");
+                            win.post_web_json(&json_obj! {
+                                "type" => "event",
+                                "channel" => "account:auth-state",
+                                "data" => json_obj! {
+                                    "providerType" => provider_type,
+                                    "status" => "done",
+                                    "message" => "Signed in demo",
+                                    "accountKey" => "acct-demo",
+                                    "email" => "demo@example.com",
+                                }
+                            });
+                            json_obj! {
+                                "ok" => true,
+                                "providerType" => provider_type,
+                                "accountKey" => "acct-demo",
+                                "email" => "demo@example.com",
+                                "label" => "demo",
+                            }
+                        }
+                        "account:sign-in-cancel" => json_obj! { "ok" => true },
                         "quota:refresh" => {
                             let update = Json::parse(r#"{
                                 "type":"event","channel":"quota:update","data":{"providers":[{
                                     "id":"codex","name":"ChatGPT / Codex","status":"live",
+                                    "supportsPing":true,"hasPersistentSession":true,
                                     "sections":[{"id":"usage","buckets":[
-                                        {"label":"5 hours","remainingPct":63,"usedPct":37},
+                                        {"id":"codex-primary","label":"5 hours","remainingPct":63,"usedPct":37},
                                         {"label":"Weekly","remainingPct":82,"usedPct":18}
                                     ]}]
                                 }]}
@@ -89,6 +151,10 @@ fn main() {
                         }
                         "window:fit-height" => {
                             let height = args.get_f64("height").unwrap().ceil() as i32;
+                            #[cfg(windows)]
+                            if let Some(width) = args.get_i64("width") {
+                                win.fit_view_width(width as i32);
+                            }
                             win.fit_to_height(
                                 height,
                                 args.get_bool("auto").unwrap_or(false),

@@ -667,9 +667,8 @@ impl RateTracker {
             if !prov.is_object() {
                 continue;
             }
-            if prov.get_str("status") == Some("cached") {
-                continue;
-            }
+            let cached = prov.get_str("status") == Some("cached");
+            let antigravity = prov.get_str("providerType") == Some("antigravity");
             let prov_id = match (prov.get_str("providerType"), prov.get_str("accountKey")) {
                 (Some(provider), Some(key)) => crate::utils::make_account_card_id(provider, key, false),
                 _ => prov.get_str("id").unwrap_or("").to_string(),
@@ -716,6 +715,25 @@ impl RateTracker {
                             .unwrap_or_default()
                     };
 
+                    let weekly = antigravity && bucket_id.contains("weekly");
+                    let threshold = if weekly { 1.0 } else { 0.5 };
+                    if rem_pct < threshold || bucket.get_bool("weeklyPaused") == Some(true) {
+                        if let (Some(end), Some(seconds)) = (
+                            parse_reset_ms(bucket.get("resetAt")), bucket.get_i64("windowSeconds")
+                        ) {
+                            let start = end.saturating_sub(seconds.saturating_mul(1000));
+                            // A depleted Gemini week can fluctuate back above 1%.
+                            let recovery = if weekly { 2.0 } else { threshold };
+                            let first = samples.iter().rev()
+                                .take_while(|&&(t, rem)| t >= start && t <= now && rem < recovery)
+                                .filter(|&&(_, rem)| rem < threshold)
+                                .last();
+                            if let Some(&(at, _)) = first {
+                                bucket.set("exhaustedAt", Json::from(at));
+                            }
+                        }
+                    }
+                    if cached { continue; }
                     let rate = compute_perfect_rate(bucket, &samples, now);
                     bucket.set("rate", Json::from(rate));
                 }

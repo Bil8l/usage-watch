@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::core::account_registry::{AccountRegistry, DpapiTokenStorage, TokenStorage};
+use crate::core::account_ping;
+use crate::core::account_registry::{AccountRegistry, DpapiTokenStorage, NoopTokenStorage, TokenStorage};
 use crate::core::acp_registry::AcpRegistry;
 use crate::core::activity_tracker::ActivityTracker;
 use crate::core::config::{
@@ -18,10 +19,12 @@ use crate::core::providers::cursor::CursorProvider;
 use crate::core::providers::DiscoveredLocalAccount;
 use crate::core::rate_tracker::RateTracker;
 use crate::core::reset_coordinator::ResetCreditCoordinator;
+use crate::core::session_vault::{SessionRecord, SessionVault};
 use crate::core::subscription::annotate_provider_subscriptions;
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::now_ms;
+use crate::utils::format_account_handle;
 
 pub const TRANSIENT_GRACE_MS: i64 = 5 * 60 * 1000;
 
@@ -96,6 +99,7 @@ pub struct QuotaEngine {
     pub rate_tracker: Mutex<RateTracker>,
     pub activity_tracker: Mutex<ActivityTracker>,
     pub account_registry: Mutex<AccountRegistry>,
+    pub session_vault: Arc<SessionVault>,
     last_good: Mutex<HashMap<String, LastGoodEntry>>,
     api_subscriptions: Mutex<HashMap<String, Json>>,
     poll_lock: Mutex<()>,
@@ -130,10 +134,15 @@ impl QuotaEngine {
         } else {
             None
         };
+        let vault_storage: Box<dyn TokenStorage> = if use_dpapi {
+            Box::new(DpapiTokenStorage)
+        } else {
+            Box::new(NoopTokenStorage)
+        };
         let cache = default_cache_dir();
         // Retire the old app-owned plaintext cache even when Claude is disabled.
         remove_legacy_desktop_cache(&cache);
-        Self::with_paths(default_config_path(), cache, None, storage)
+        Self::with_paths_and_vault(default_config_path(), cache, None, storage, vault_storage)
     }
 
     pub fn with_paths(
@@ -141,6 +150,22 @@ impl QuotaEngine {
         cache_dir: PathBuf,
         home_dir: Option<PathBuf>,
         storage: Option<Box<dyn TokenStorage>>,
+    ) -> Self {
+        Self::with_paths_and_vault(
+            config_path,
+            cache_dir,
+            home_dir,
+            storage,
+            Box::new(NoopTokenStorage),
+        )
+    }
+
+    pub fn with_paths_and_vault(
+        config_path: PathBuf,
+        cache_dir: PathBuf,
+        home_dir: Option<PathBuf>,
+        storage: Option<Box<dyn TokenStorage>>,
+        vault_storage: Box<dyn TokenStorage>,
     ) -> Self {
         Self {
             config_path,
@@ -150,6 +175,7 @@ impl QuotaEngine {
             rate_tracker: Mutex::new(RateTracker::new(cache_dir.clone())),
             activity_tracker: Mutex::new(ActivityTracker::new(home_dir.clone())),
             account_registry: Mutex::new(AccountRegistry::new(cache_dir.clone(), storage)),
+            session_vault: Arc::new(SessionVault::new(cache_dir.clone(), vault_storage)),
             cache_dir,
             home_dir,
             last_good: Mutex::new(HashMap::new()),
@@ -278,6 +304,7 @@ impl QuotaEngine {
             let mut reg = self.account_registry.lock().unwrap();
             reg.dismiss(provider_type, account_key)
         };
+        let _ = self.session_vault.remove(provider_type, account_key);
         if !ok {
             return false;
         }
@@ -370,6 +397,47 @@ impl QuotaEngine {
                 if seen.insert(dedup) {
                     all.push(item);
                 }
+            }
+        }
+        // Also surface healthy persistent sessions stored in SessionVault (e.g. Usage Watch
+        // browser OAuth sign-ins) so rescan can restore them if their provider was disabled.
+        for ptype in ["antigravity", "claude", "codex"] {
+            for rec in self.session_vault.list_by_provider(ptype) {
+                if rec.meta.auth_error.is_some() {
+                    continue;
+                }
+                let exp = rec.secret.expires_at.or(rec.meta.expires_at);
+                let live_or_refreshable =
+                    rec.meta.has_refresh_token || exp.map(|e| e > now).unwrap_or(false);
+                if !live_or_refreshable {
+                    continue;
+                }
+                let dedup = (ptype.to_string(), rec.meta.account_key.clone());
+                if !seen.insert(dedup) {
+                    continue;
+                }
+                let fallback = match ptype {
+                    "antigravity" => "Google",
+                    "claude" => "Claude",
+                    _ => "Codex",
+                };
+                let label = format_account_handle(
+                    rec.meta.email.as_deref(),
+                    rec.meta.name.as_deref(),
+                    fallback,
+                );
+                let source_label = if rec.meta.source_label.trim().is_empty() {
+                    "Usage Watch".to_string()
+                } else {
+                    rec.meta.source_label.clone()
+                };
+                all.push(DiscoveredLocalAccount {
+                    provider_type: ptype.to_string(),
+                    account_key: rec.meta.account_key,
+                    email: rec.meta.email,
+                    label,
+                    source_label,
+                });
             }
         }
         all
@@ -685,28 +753,254 @@ impl QuotaEngine {
     }
 
     pub fn get_known_accounts(&self) -> Vec<Json> {
+        let now = now_ms();
         let mut reg = self.account_registry.lock().unwrap();
         let mut out = Vec::new();
         for ptype in ["antigravity", "codex", "claude", "copilot", "cursor"] {
             for entry in reg.list_by_provider(ptype, false) {
+                let pt = entry.get_str("providerType").unwrap_or(ptype);
+                let ak = entry.get_str("accountKey").unwrap_or("");
                 let last_live = entry
                     .get_i64("lastLiveAt")
                     .filter(|&v| v > 0)
                     .or_else(|| entry.get_i64("lastSeenAt"))
                     .unwrap_or(0);
+                let vault_meta = if !ak.is_empty() {
+                    self.session_vault.get_meta(pt, ak)
+                } else {
+                    None
+                };
+                let vault_rec = if !ak.is_empty() {
+                    self.session_vault.get(pt, ak)
+                } else {
+                    None
+                };
+                let has_persistent = vault_rec.as_ref().is_some_and(|rec| {
+                    if rec.meta.auth_error.is_some() {
+                        return false;
+                    }
+                    let has_refresh = rec.meta.has_refresh_token || rec.secret.has_refresh_token();
+                    if has_refresh {
+                        return true;
+                    }
+                    if rec.secret.access_token.trim().is_empty() {
+                        return false;
+                    }
+                    let expired = rec
+                        .secret
+                        .expires_at
+                        .or(rec.meta.expires_at)
+                        .map(|e| e > 0 && now >= e)
+                        .unwrap_or(false)
+                        || crate::utils::is_jwt_expired(&rec.secret.access_token, now);
+                    !expired
+                });
+                let auth_error = vault_meta
+                    .as_ref()
+                    .and_then(|m| m.auth_error.clone())
+                    .map(Json::Str)
+                    .unwrap_or(Json::Null);
+                let last_ping = vault_meta
+                    .and_then(|m| m.last_ping)
+                    .unwrap_or(Json::Null);
                 out.push(json_obj! {
-                    "providerType" => entry.get_str("providerType").unwrap_or(ptype),
-                    "accountKey" => entry.get_str("accountKey").unwrap_or(""),
+                    "providerType" => pt,
+                    "accountKey" => ak,
                     "email" => entry.get("email").cloned().unwrap_or(Json::Null),
                     "alias" => entry.get_str("alias").unwrap_or(""),
                     "sourceLabel" => entry.get_str("sourceLabel").unwrap_or(""),
                     "lastLiveAt" => last_live,
                     "needsReconnect" => entry.get_str("encryptedToken").is_some()
                         && entry.get_str("token").is_none(),
+                    "supportsPing" => account_ping::supports_ping(pt),
+                    "hasPersistentSession" => has_persistent,
+                    "sessionAuthError" => auth_error,
+                    "lastPing" => last_ping,
                 });
             }
         }
         out
+    }
+
+    pub fn harvest_provider_sessions(&self, provider_type: &str) {
+        let cfg = self.get_config();
+        match provider_type {
+            "codex" => {
+                let tok = provider_token(&cfg, "codex");
+                let extra: Vec<Json> = cfg
+                    .get("providers")
+                    .and_then(|p| p.get("codex"))
+                    .and_then(|c| c.get("accounts"))
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                CodexProvider::new(self.cache_dir.clone(), self.home_dir.clone(), tok, extra)
+                    .harvest_local_sessions(&self.session_vault);
+            }
+            "claude" => {
+                let tok = provider_token(&cfg, "claude");
+                ClaudeProvider::new(self.cache_dir.clone(), self.home_dir.clone(), tok)
+                    .harvest_local_sessions(&self.session_vault);
+            }
+            "antigravity" => {
+                AntigravityProvider::new(self.cache_dir.clone(), self.home_dir.clone())
+                    .harvest_local_sessions(&self.session_vault);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn fetch_single_account_live(
+        &self,
+        provider_type: &str,
+        account_key: &str,
+    ) -> Option<Json> {
+        if !account_ping::supports_ping(provider_type) {
+            return None;
+        }
+        let cfg = self.get_config();
+        let snapshot_entries = {
+            let mut r = self.account_registry.lock().unwrap();
+            r.load();
+            r.list_by_provider(provider_type, true)
+        };
+        let mut work_reg = AccountRegistry::in_memory(&snapshot_entries);
+
+        let card = match provider_type {
+            "codex" => {
+                let tok = provider_token(&cfg, "codex");
+                let extra: Vec<Json> = cfg
+                    .get("providers")
+                    .and_then(|p| p.get("codex"))
+                    .and_then(|c| c.get("accounts"))
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                CodexProvider::new(self.cache_dir.clone(), self.home_dir.clone(), tok, extra)
+                    .fetch_single_account_live(&self.session_vault, &mut work_reg, account_key)
+            }
+            "claude" => {
+                let tok = provider_token(&cfg, "claude");
+                ClaudeProvider::new(self.cache_dir.clone(), self.home_dir.clone(), tok)
+                    .fetch_single_account_live(&self.session_vault, &mut work_reg, account_key)
+            }
+            "antigravity" => {
+                AntigravityProvider::new(self.cache_dir.clone(), self.home_dir.clone())
+                    .fetch_single_account_live(&self.session_vault, &mut work_reg, account_key)
+            }
+            _ => None,
+        };
+
+        {
+            let mut canonical = self.account_registry.lock().unwrap();
+            for (ptype, ak, patch, ts) in work_reg.take_dirty_upserts() {
+                canonical.upsert_deferred(&ptype, &ak, patch, ts);
+            }
+            canonical.save_if_dirty(now_ms());
+        }
+
+        let mut card = card?;
+        let now = now_ms();
+        {
+            let mut icons = self.icon_cache.lock().unwrap();
+            let mut api_subs = self.api_subscriptions.lock().unwrap();
+            card.set("providerType", Json::from(provider_type));
+            card.set(
+                "iconSvg",
+                Json::Str(icons.get_provider_icon_svg(provider_type)),
+            );
+            if let Some(card_id) = card.get_str("id") {
+                api_subs.insert(
+                    card_id.to_string(),
+                    card.get("subscription").cloned().unwrap_or(Json::Null),
+                );
+            }
+        }
+
+        let mut cards = vec![card];
+        {
+            let mut rt = self.rate_tracker.lock().unwrap();
+            rt.annotate_providers(&mut cards, now);
+        }
+        let fresh_cfg = self.get_config();
+        annotate_provider_subscriptions(&mut cards, &fresh_cfg, now);
+        let card = cards.into_iter().next()?;
+
+        if card.get_str("status") == Some("live") {
+            let measured = card
+                .get("sections")
+                .and_then(Json::as_array)
+                .is_some_and(|s| !s.is_empty());
+            if measured || card.get_str("plan") == Some("Free") {
+                let mut lg = self.last_good.lock().unwrap();
+                let entry = lg.entry(provider_type.to_string()).or_default();
+                let ck = card.get_str("accountKey").unwrap_or("");
+                if !ck.is_empty() {
+                    if let Some(idx) = entry
+                        .list
+                        .iter()
+                        .position(|p| p.get_str("accountKey") == Some(ck))
+                    {
+                        entry.list[idx] = card.clone();
+                    } else {
+                        entry.list.push(card.clone());
+                    }
+                    entry.at = now;
+                }
+            }
+        }
+
+        Some(card)
+    }
+
+    pub fn ping_account(
+        &self,
+        provider_type: &str,
+        account_key: &str,
+        before_card: Option<&Json>,
+    ) -> (Json, Option<Json>) {
+        account_ping::ping_account_and_verify(
+            &self.session_vault,
+            provider_type,
+            account_key,
+            before_card,
+            || self.harvest_provider_sessions(provider_type),
+            || self.fetch_single_account_live(provider_type, account_key),
+        )
+    }
+
+    /// Registers a newly signed-in `SessionRecord` in `AccountRegistry` and ensures its
+    /// provider/account is un-dismissed, enabled, and visible.
+    pub fn register_signed_in_account(&self, record: &SessionRecord) -> Option<(Json, bool)> {
+        let ptype = record.meta.provider_type.as_str();
+        let akey = record.meta.account_key.as_str();
+        let prep = self.prepare_add_account(ptype, akey)?;
+
+        let now = now_ms();
+        let source_label = if record.meta.source_label.trim().is_empty() {
+            "Usage Watch"
+        } else {
+            record.meta.source_label.as_str()
+        };
+        let mut patch = json_obj! {
+            "sourceLabel" => source_label,
+            "lastSeenAt" => now,
+        };
+        if let Some(ref email) = record.meta.email {
+            if !email.trim().is_empty() {
+                patch.set("email", Json::Str(email.clone()));
+            }
+        }
+        if let Some(ref name) = record.meta.name {
+            if !name.trim().is_empty() {
+                patch.set("name", Json::Str(name.clone()));
+            }
+        }
+        {
+            let mut reg = self.account_registry.lock().unwrap();
+            let _ = reg.upsert(ptype, akey, patch, now);
+        }
+        Some(prep)
     }
 
     pub fn visible_snapshot(&self, snapshot: &Json, cfg: Option<&Json>) -> Json {
@@ -835,10 +1129,11 @@ impl QuotaEngine {
         let mut ag_res: Vec<Json> = Vec::new();
         let mut ag_t3_profiles: HashMap<String, String> = HashMap::new();
         let mut ag_cli_account: Option<String> = None;
-        let mut claude_res: Option<Json> = None;
+        let mut claude_res: Vec<Json> = Vec::new();
         let mut codex_res: Vec<Json> = Vec::new();
         let mut copilot_res: Option<Json> = None;
         let mut cursor_res: Option<Json> = None;
+        let vault: &SessionVault = self.session_vault.as_ref();
 
         std::thread::scope(|s| {
             let h_ag = if en_ag {
@@ -849,7 +1144,7 @@ impl QuotaEngine {
                 };
                 Some(s.spawn(move || {
                     let prov = AntigravityProvider::new(cache_dir.clone(), home_dir.clone());
-                    prov.fetch_all(r, &ag_opts)
+                    prov.fetch_all_with_vault(r, Some(vault), &ag_opts)
                 }))
             } else {
                 None
@@ -862,7 +1157,7 @@ impl QuotaEngine {
                 Some(s.spawn(move || {
                     let mut prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
                     prov.allow_cli_fallbacks = allow_cli;
-                    prov.fetch(r, force)
+                    prov.fetch_all_with_vault(r, Some(vault), force)
                 }))
             } else {
                 None
@@ -874,7 +1169,7 @@ impl QuotaEngine {
                 let force = opts.force;
                 Some(s.spawn(move || {
                     let prov = CodexProvider::new(cache_dir.clone(), home_dir.clone(), tok, extra);
-                    prov.fetch_all(r, force)
+                    prov.fetch_all_with_vault(r, Some(vault), force)
                 }))
             } else {
                 None
@@ -950,7 +1245,7 @@ impl QuotaEngine {
         let mut providers: Vec<Json> = Vec::new();
         let task_results: Vec<(&str, Vec<Json>)> = vec![
             ("antigravity", if en_ag { ag_res } else { Vec::new() }),
-            ("claude", if en_claude { claude_res.into_iter().collect() } else { Vec::new() }),
+            ("claude", if en_claude { claude_res } else { Vec::new() }),
             ("codex", if en_codex { codex_res } else { Vec::new() }),
             ("copilot", if en_copilot { copilot_res.into_iter().collect() } else { Vec::new() }),
             ("cursor", if en_cursor { cursor_res.into_iter().collect() } else { Vec::new() }),
@@ -1049,10 +1344,11 @@ impl QuotaEngine {
         let mut ag_res: Vec<Json> = Vec::new();
         let mut ag_t3_profiles: HashMap<String, String> = HashMap::new();
         let mut ag_cli_account: Option<String> = None;
-        let mut claude_res: Option<Json> = None;
+        let mut claude_res: Vec<Json> = Vec::new();
         let mut codex_res: Vec<Json> = Vec::new();
         let mut copilot_res: Option<Json> = None;
         let mut cursor_res: Option<Json> = None;
+        let vault: &SessionVault = self.session_vault.as_ref();
 
         // Run all 5 providers concurrently!
         // Antigravity/Claude/Codex each use a per-provider scratch registry clone for read/upsert
@@ -1100,7 +1396,7 @@ impl QuotaEngine {
                 };
                 Some(s.spawn(move || {
                     let prov = AntigravityProvider::new(cache_dir.clone(), home_dir.clone());
-                    prov.fetch_all(r, &ag_opts)
+                    prov.fetch_all_with_vault(r, Some(vault), &ag_opts)
                 }))
             } else {
                 None
@@ -1114,7 +1410,7 @@ impl QuotaEngine {
                 Some(s.spawn(move || {
                     let mut prov = ClaudeProvider::new(cache_dir.clone(), home_dir.clone(), tok);
                     prov.allow_cli_fallbacks = allow_cli;
-                    prov.fetch(r, force)
+                    prov.fetch_all_with_vault(r, Some(vault), force)
                 }))
             } else {
                 None
@@ -1127,7 +1423,7 @@ impl QuotaEngine {
                 let force = opts.force;
                 Some(s.spawn(move || {
                     let prov = CodexProvider::new(cache_dir.clone(), home_dir.clone(), tok, extra);
-                    prov.fetch_all(r, force)
+                    prov.fetch_all_with_vault(r, Some(vault), force)
                 }))
             } else {
                 None
@@ -1209,14 +1505,7 @@ impl QuotaEngine {
         let mut providers: Vec<Json> = Vec::new();
         let task_results: Vec<(&str, Vec<Json>)> = vec![
             ("antigravity", if en_ag { ag_res } else { Vec::new() }),
-            (
-                "claude",
-                if en_claude {
-                    claude_res.into_iter().collect()
-                } else {
-                    Vec::new()
-                },
-            ),
+            ("claude", if en_claude { claude_res } else { Vec::new() }),
             ("codex", if en_codex { codex_res } else { Vec::new() }),
             (
                 "copilot",
@@ -1942,6 +2231,200 @@ mod tests {
             .collect();
         assert_eq!(claude_items.len(), 1);
         assert_eq!(claude_items[0].get_str("email"), Some("live@claude.ai"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct TestXorStorage;
+    impl TokenStorage for TestXorStorage {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>> {
+            Some(plaintext.as_bytes().iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn decrypt(&self, ciphertext: &[u8]) -> Option<String> {
+            let bytes: Vec<u8> = ciphertext.iter().map(|b| b ^ 0x5A).collect();
+            String::from_utf8(bytes).ok()
+        }
+    }
+
+    #[test]
+    fn engine_session_vault_enrichment_dismissal_signin_and_rescan() {
+        use crate::core::session_vault::{CredentialSourceKind, SessionMeta, SessionSecret};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_eng_vault_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let cfg_path = tmp.join("config.json");
+        let cache_dir = tmp.join("cache");
+        let engine = QuotaEngine::with_paths_and_vault(
+            cfg_path.clone(),
+            cache_dir.clone(),
+            Some(tmp.clone()),
+            Some(Box::new(TestXorStorage)),
+            Box::new(TestXorStorage),
+        );
+
+        let now = now_ms();
+        let rec = SessionRecord {
+            meta: SessionMeta {
+                provider_type: "codex".to_string(),
+                account_key: "acct-vaulted".to_string(),
+                email: Some("vaulted@example.com".to_string()),
+                name: Some("Vaulted User".to_string()),
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(now + 3_600_000),
+                updated_at: now,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: Some(json_obj! {
+                    "ok" => true,
+                    "verificationState" => "started",
+                }),
+            },
+            secret: SessionSecret {
+                access_token: "ey.test.token".to_string(),
+                refresh_token: Some("rt_secret_123".to_string()),
+                expires_at: Some(now + 3_600_000),
+                ..SessionSecret::default()
+            },
+        };
+        assert!(engine.session_vault.upsert(rec.clone()));
+        assert!(engine.register_signed_in_account(&rec).is_some());
+
+        // Add a non-pingable cursor account in registry
+        {
+            let mut reg = engine.account_registry.lock().unwrap();
+            reg.upsert(
+                "cursor",
+                "cursor-user",
+                json_obj! { "email" => "c@example.com" },
+                now,
+            );
+        }
+
+        let known = engine.get_known_accounts();
+        let codex_acct = known
+            .iter()
+            .find(|a| a.get_str("accountKey") == Some("acct-vaulted"))
+            .expect("signed-in codex account present");
+        assert_eq!(codex_acct.get_bool("supportsPing"), Some(true));
+        assert_eq!(codex_acct.get_bool("hasPersistentSession"), Some(true));
+        assert!(codex_acct.get("sessionAuthError").unwrap().is_null());
+        assert_eq!(
+            codex_acct
+                .get("lastPing")
+                .and_then(|p| p.get_str("verificationState")),
+            Some("started")
+        );
+
+        let cursor_acct = known
+            .iter()
+            .find(|a| a.get_str("accountKey") == Some("cursor-user"))
+            .expect("cursor account present");
+        assert_eq!(cursor_acct.get_bool("supportsPing"), Some(false));
+        assert_eq!(cursor_acct.get_bool("hasPersistentSession"), Some(false));
+
+        // Disable codex provider -> rescan still surfaces the healthy vaulted account!
+        update_config(
+            &json_obj! {
+                "providers" => json_obj! { "codex" => json_obj! { "enabled" => false } },
+            },
+            Some(&cfg_path),
+        );
+        let empty_snap = json_obj! { "providers" => Json::array() };
+        let rescan = engine.rescan_available_accounts(Some(&empty_snap));
+        let avail = rescan.get("accounts").unwrap().as_array().unwrap();
+        assert!(avail.iter().any(|a| {
+            a.get_str("providerType") == Some("codex")
+                && a.get_str("accountKey") == Some("acct-vaulted")
+                && a.get_str("reason") == Some("provider_disabled")
+        }));
+
+        // Unsupported provider ping fails cleanly
+        let (ping_res, ping_card) = engine.ping_account("cursor", "cursor-user", None);
+        assert_eq!(ping_res.get_bool("ok"), Some(false));
+        assert_eq!(ping_res.get_str("verificationState"), Some("failed"));
+        assert!(ping_card.is_none());
+
+        // Expired access-only session & auth-errored session must report hasPersistentSession = false
+        let expired_rec = SessionRecord {
+            meta: SessionMeta {
+                provider_type: "claude".to_string(),
+                account_key: "acct-expired".to_string(),
+                email: Some("expired@example.com".to_string()),
+                name: None,
+                source_kind: CredentialSourceKind::ActiveCliFile,
+                source_path: None,
+                source_label: "Claude CLI".to_string(),
+                has_refresh_token: false,
+                expires_at: Some(now - 60_000),
+                updated_at: now,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "sk-ant-oat01-expired".to_string(),
+                refresh_token: None,
+                expires_at: Some(now - 60_000),
+                ..SessionSecret::default()
+            },
+        };
+        assert!(engine.session_vault.upsert(expired_rec.clone()));
+        assert!(engine.register_signed_in_account(&expired_rec).is_some());
+
+        let errored_rec = SessionRecord {
+            meta: SessionMeta {
+                provider_type: "antigravity".to_string(),
+                account_key: "errored@example.com".to_string(),
+                email: Some("errored@example.com".to_string()),
+                name: None,
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(now + 3_600_000),
+                updated_at: now,
+                last_refresh_at: None,
+                auth_error: Some("Session expired · sign in again".to_string()),
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "ya29.tok".to_string(),
+                refresh_token: Some("1//rt".to_string()),
+                expires_at: Some(now + 3_600_000),
+                ..SessionSecret::default()
+            },
+        };
+        assert!(engine.session_vault.upsert(errored_rec.clone()));
+        assert!(engine.register_signed_in_account(&errored_rec).is_some());
+
+        let known_after = engine.get_known_accounts();
+        let expired_acct = known_after
+            .iter()
+            .find(|a| a.get_str("accountKey") == Some("acct-expired"))
+            .expect("expired claude account present");
+        assert_eq!(expired_acct.get_bool("hasPersistentSession"), Some(false));
+        let errored_acct = known_after
+            .iter()
+            .find(|a| a.get_str("accountKey") == Some("errored@example.com"))
+            .expect("errored ag account present");
+        assert_eq!(errored_acct.get_bool("hasPersistentSession"), Some(false));
+        assert_eq!(
+            errored_acct.get_str("sessionAuthError"),
+            Some("Session expired · sign in again")
+        );
+
+        // Dismissing account purges SessionVault credentials cleanly
+        assert!(engine.dismiss_account("codex", "acct-vaulted"));
+        assert!(engine.session_vault.get("codex", "acct-vaulted").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

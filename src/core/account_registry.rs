@@ -20,7 +20,7 @@ pub use crate::utils::{
 };
 
 const REGISTRY_VERSION: i64 = 1;
-const MAX_ACCOUNTS_PER_PROVIDER: usize = 8;
+pub const MAX_ACCOUNTS_PER_PROVIDER: usize = 24;
 const TIMESTAMP_FLUSH_INTERVAL_MS: i64 = 15 * 60 * 1000;
 
 fn json_equal_ignoring_keys(a: &Json, b: &Json, ignored: &[&str]) -> bool {

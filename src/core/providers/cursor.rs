@@ -384,6 +384,7 @@ impl CursorProvider {
             "statusDetail" => status_detail,
             "fetchedAt" => fetched_at,
             "source" => source,
+            "supportsPing" => false,
             "subscription" => subscription,
             "sections" => vec![json_obj! {
                 "id" => "cursor-main",
@@ -533,6 +534,7 @@ mod tests {
             },
         };
         let ok = CursorProvider::normalize(&data, &Json::object(), now).unwrap();
+        assert_eq!(ok.get_bool("supportsPing"), Some(false));
         let bucket = &ok.get("sections").unwrap().as_array().unwrap()[0]
             .get("buckets")
             .unwrap()

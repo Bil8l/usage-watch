@@ -1088,6 +1088,23 @@ impl AppWindow {
         }
     }
 
+    pub fn fit_view_width(&self, width: i32) {
+        let cur = self.current_bounds_dip();
+        let mon = monitor_for_dip_rect(cur);
+        let wa = mon.work_dip;
+        let width = width.clamp(MIN_WIDTH, (wa.width - MARGIN).max(MIN_WIDTH));
+        let right = wa.x + wa.width - cur.x - cur.width < cur.x - wa.x;
+        let x = if right { cur.x + cur.width - width } else { cur.x };
+        let target = DipRect {
+            x: x.clamp(wa.x, (wa.x + wa.width - width).max(wa.x)),
+            width,
+            ..cur
+        };
+        self.programmatic_resize_until_ms.set(self.now_ms() + 250);
+        self.apply_bounds_dip_on_mon(target, &mon);
+        (self.on_bounds_changed)(target);
+    }
+
     pub fn fit_to_height(&self, desired: i32, auto: bool, _instant: bool, auto_fit_enabled: bool) {
         if auto && !auto_fit_enabled {
             return;

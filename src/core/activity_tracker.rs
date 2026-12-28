@@ -435,6 +435,55 @@ pub fn classify_claude_tail(
     json_obj! { "working" => false, "decisive" => false }
 }
 
+// Desktop Work can leave active_chat_turns empty for the entire turn.
+fn work_routes_active(lines: &[String], now: i64, signed_in: i64) -> bool {
+    let mut open = HashSet::new();
+    for line in lines {
+        let Some((stamp, event)) = line.split_once(" info [browser-session-registry] IAB_LIFECYCLE ") else {continue};
+        let Some((action, rest)) = event.split_once(" local Work session route conversationId=") else {continue};
+        let Some(id) = rest.split_whitespace().next() else {continue};
+        let Some(at) = parse_date_ms(stamp) else {continue};
+        if at < signed_in || !(0..=3600000).contains(&(now - at)) {continue}
+        match action {
+            "prepared" => {open.insert(id);}
+            "canceled" => {open.remove(id);}
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+#[cfg(windows)]
+fn desktop_work_active(now: i64, signed_in: i64) -> bool {
+    let root = user_local_data_root(None).join("Codex/Logs");
+    let mut logs = Vec::new();
+    for offset in [-1, 0, 1] {
+        let (y,m,d) = civil_from_days(now.div_euclid(86400000) + offset);
+        let Ok(entries) = fs::read_dir(root.join(format!("{y:04}/{m:02}/{d:02}"))) else {continue};
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| n.starts_with("codex-desktop-") && n.ends_with(".log")) else {continue};
+            let Some(pid) = name.split("-t0-").next().and_then(|s| s.rsplit('-').next()?.parse::<u32>().ok()) else {continue};
+            logs.push((entry.path(),pid));
+        }
+    }
+    logs.into_iter().any(|(path,pid)| is_pid_alive(pid) &&
+        work_routes_active(&read_tail_lines(&path, 65536), now, signed_in))
+}
+
+#[test]
+fn desktop_work_routes_clear_and_expire() {
+    let stamp = "2026-12-22T16:20:44.642Z";
+    let now = parse_date_ms(stamp).unwrap();
+    let event = |action: &str| format!("{stamp} info [browser-session-registry] IAB_LIFECYCLE {action} local Work session route conversationId=local-chatgpt:test");
+    let mut lines = vec![event("prepared")];
+    assert!(work_routes_active(&lines,now,0));
+    assert!(!work_routes_active(&lines,now+3600001,0));
+    assert!(!work_routes_active(&lines,now+2,now+1));
+    lines.push(event("canceled"));
+    assert!(!work_routes_active(&lines,now,0));
+}
+
 pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: i64) -> Json {
     if mtime_ms <= 0 || (now - mtime_ms) > stale_ms {
         return json_obj! { "working" => false, "decisive" => true };
@@ -1585,7 +1634,7 @@ impl ActivityTracker {
             .cloned()
             .collect();
 
-        // Always honor rescan backoff — never bypass HUB_RESCAN_EMPTY_MS when hubs.is_empty()!
+        // Always honor rescan backoff â€” never bypass HUB_RESCAN_EMPTY_MS when hubs.is_empty()!
         let rescan_interval = if hubs.is_empty() {
             HUB_RESCAN_EMPTY_MS
         } else {
@@ -2014,25 +2063,16 @@ impl ActivityTracker {
         json_obj! { "working" => false }
     }
 
-    fn check_codex_sqlite_active(&mut self, now: i64) -> Json {
+    fn check_codex_sqlite_active(&mut self, now: i64, account: Option<&str>) -> Json {
         let db_path = self.home_dir.join(".codex").join("sqlite").join("codex.db");
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
+        let (latest_mtime, _) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
         if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
             return json_obj! { "working" => false };
         }
 
-        if let Some(cached) = self.db_check_cache.get("codex_db") {
-            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
-                if cached.result.get_bool("working") == Some(true)
-                    && (now - latest_mtime) > DEFAULT_STALE_MS
-                {
-                    return json_obj! { "working" => false };
-                }
-                return cached.result.clone();
-            }
-        }
-
+        // Desktop ChatGPT turns can change in the WAL without a size change.
+        // Read the current account on each activity poll, including completion.
         let mut result = json_obj! { "working" => false };
         if let Some(db) = SqliteDb::open_readonly(&db_path) {
             let cutoff_ms = now - DEFAULT_STALE_MS;
@@ -2062,7 +2102,20 @@ impl ActivityTracker {
                 })
                 .unwrap_or(0);
 
-            let total = active_turns + active_autos;
+            let desktop = if active_turns == 0 {
+                account.filter(|key| !key.is_empty()).and_then(|key| {
+                    let prefix = format!("chatgpt:{}:", key);
+                    db.query_rows(
+                        "SELECT 1 AS busy FROM local_thread_catalog
+                         WHERE source_kind='chatgpt' AND chatgpt_async_status=3
+                           AND source_updated_at BETWEEN ? AND ?
+                           AND substr(host_id,1,length(?)) = ? COLLATE NOCASE LIMIT 1",
+                        &[SqlParam::Int(cutoff_ms / 1000), SqlParam::Int(now / 1000 + 1),
+                          SqlParam::Text(&prefix), SqlParam::Text(&prefix)],
+                    ).ok()
+                }).is_some_and(|rows| !rows.is_empty())
+            } else { false };
+            let total = active_turns + active_autos + i64::from(desktop);
             if total > 0 {
                 let detail = if total > 1 {
                     format!("{} active threads", total)
@@ -2079,14 +2132,6 @@ impl ActivityTracker {
             }
         }
 
-        self.db_check_cache.insert(
-            "codex_db".to_string(),
-            DbCheckCacheEntry {
-                mtime_ms: latest_mtime,
-                size_fp,
-                result: result.clone(),
-            },
-        );
         result
     }
 
@@ -2161,7 +2206,12 @@ impl ActivityTracker {
 
         let active_key = self.get_codex_active_account_key();
 
-        let mut db_active = self.check_codex_sqlite_active(now);
+        let mut db_active = self.check_codex_sqlite_active(now, active_key.as_deref());
+        #[cfg(windows)]
+        if active_key.is_some() && db_active.get_bool("working") != Some(true)
+            && desktop_work_active(now, self.codex_auth_cache.0) {
+            db_active = json_obj! { "working" => true, "activeCount" => 1, "detail" => "ChatGPT Work" };
+        }
         if db_active.get_bool("working") == Some(true) {
             if let Some(ref k) = active_key {
                 db_active.set("activeAccountKeys", Json::from(vec![k.clone()]));

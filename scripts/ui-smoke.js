@@ -61,8 +61,12 @@
     }
     const gift = document.querySelector('.refill-gift');
     check(gift && !refillQueue.length, 'reset ticket rendered once');
-    check(gift.querySelector('.provider-logo') && gift.textContent === '5h reset – 100%', 'private refill ticket');
+    check(gift.querySelector('.provider-logo') && gift.textContent === '5h reset100%' && gift.querySelector('strong')?.textContent === '100%', 'private refill ticket');
     check(gift.closest('.refill-footer') === els.shell.lastElementChild && !els.providerList.contains(gift), 'ticket has a separate footer');
+    closeRefill();
+    showRefillTicket({provider:'codex', account:'Demo', window:'5h', unlocked:true});
+    const unlock = document.querySelector('.refill-gift.unlocked');
+    check(unlock && unlock.textContent.includes('Ready again!'), 'confirmed unlock celebration');
     closeRefill();
     const weekly = buildSectionBuckets({buckets:[
       {id:'gemini-weekly', label:'Weekly', pendingSync:true},
@@ -90,6 +94,26 @@
     await waitForHeight(measureDesiredWindowHeight());
     const start = innerHeight;
     check(start < 300, 'compact widget height ' + start);
+    const checker = document.getElementById('btn-resets');
+    const publishResets = status => window.__uwReceive({
+      type: 'event', channel: 'reset:index', data: { checkedAt: Date.now(), feed: {
+        codex: { status, next: new Date(Date.now()+3600000).toISOString() },
+        claude: { status: 'overdue' },
+        antigravity: { status: 'none', last: { day: '2026-12-21', type: 'banked' } }
+      } }
+    });
+    publishResets('announced');
+    check(checker.classList.contains('has-announcement'), 'announcement while closed');
+    checker.click();
+    const resets = document.getElementById('reset-rows').textContent;
+    check(resets.includes('In 1h') && resets.includes('Awaiting confirmation') && resets.includes('Banked'), 'reset statuses');
+    const panelHeight = document.getElementById('reset-checker').offsetHeight;
+    check(panelHeight > 0 && Math.abs(measureDesiredWindowHeight() - start - panelHeight) <= 2, 'reset panel included in auto-fit');
+    await waitForHeight(start + panelHeight);
+    checker.click();
+    publishResets('none');
+    check(!checker.classList.contains('has-announcement'), 'announcement cleared');
+    await waitForHeight(start);
     check(document.querySelector('.brand-fills').getBBox().width > 0, 'brand logo');
     for (const name of Object.values(providerMarks)) {
       const image = new Image();
@@ -175,14 +199,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.5',
+          latestVersion: '1.6.7',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.5',
-          releaseNotes: '## v1.6.5\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.7',
+          releaseNotes: '## v1.6.7\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.5', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.7', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
@@ -303,6 +327,39 @@
     };
     state.config.ui.accountLayout = { antigravity: 'stack' };
     renderProviders();
+    const miniToggle = document.getElementById('btn-mini');
+    const normalWidth = innerWidth;
+    const samples = state.snapshot.providers;
+    state.snapshot.providers = [...samples, ...['extra1', 'extra2'].map(id => ({
+      ...samples[0], id, accountKey: id, accountLabel: 'long.account.name.' + id
+    }))];
+    renderProviders();
+    miniToggle.click();
+    await sleep(450);
+    await waitForHeight(measureDesiredWindowHeight());
+    const miniRows = [...els.providerList.querySelectorAll('.account-entity')];
+    check(miniRows.length === 6 && miniRows.every(row => row.querySelector('.mini-identity').offsetWidth), 'six mini identities');
+    const previousActivity = state.activity;
+    const miniDots = () => miniRows.filter(row =>
+      getComputedStyle(row.querySelector('.mini-identity'), '::before').content !== 'none'
+    ).map(row => row.dataset.accountKey).sort().join(',');
+    state.activity = { antigravity: { working: true, activeAccountKeys: ['a1'] } };
+    applyActivityToDom();
+    check(miniDots() === 'a1', 'only the working account has a mini dot');
+    state.activity = { antigravity: { working: false }, codex: { working: true, activeAccountKeys: ['c1'] } };
+    applyActivityToDom();
+    check(!miniDots(), 'idle signed-in and cached accounts have no mini dot');
+    state.activity = previousActivity;
+    applyActivityToDom();
+    check(els.providerList.scrollWidth <= els.providerList.clientWidth + 1, 'mini width fits');
+    check(miniRows[0].querySelector('.meter-track').offsetWidth > 15, 'mini meter visible');
+    check(innerHeight < 200, 'mini six-account height ' + innerHeight);
+    if (window.usageWatch.platform === 'win32') check(innerWidth <= 289, 'mini width');
+    miniToggle.click();
+    await sleep(450);
+    check(Math.abs(innerWidth - normalWidth) <= 1, 'restore width');
+    state.snapshot.providers = samples;
+    renderProviders();
     // Native resize events dismiss tooltips. Hover only after auto-fit settles.
     await waitForHeight(measureDesiredWindowHeight());
     check(!els.providerList.textContent.includes('Cached'), 'cached badge removed');
@@ -343,6 +400,189 @@
     livePendingBar.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
     await sleep(40);
     check(tipEl.hidden, 'pending weekly hover tooltip hides on pointerout');
+    // Verify per-account Send Request button, dual timer verification strip, mini-mode zero height impact, and Settings -> Accounts sign-in controls.
+    state.snapshot = {
+      updatedAt: Date.now(),
+      providers: [
+        {
+          id: 'antigravity:a1', providerType: 'antigravity', accountKey: 'a1', accountLabel: 'alpha',
+          name: 'Antigravity', plan: 'Pro', status: 'live', isActiveAccount: true,
+          supportsPing: true, hasPersistentSession: true,
+          sections: [{ id: 'gemini', buckets: [
+            { id: 'gemini-5h', label: '5h', windowSeconds: 18000, remainingPct: 80, usedPct: 20 },
+            { id: 'gemini-weekly', label: 'Weekly', remainingPct: 50, usedPct: 50 }
+          ]}]
+        },
+        {
+          id: 'antigravity:a2', providerType: 'antigravity', accountKey: 'a2', accountLabel: 'beta',
+          name: 'Antigravity', plan: 'Pro', status: 'live', isActiveAccount: false,
+          supportsPing: true, hasPersistentSession: false, sessionAuthError: 'Session expired · sign in again',
+          sections: [{ id: 'gemini', buckets: [
+            { id: 'gemini-5h', label: '5h', windowSeconds: 18000, remainingPct: 100, usedPct: 0 }
+          ]}]
+        },
+        {
+          id: 'codex', providerType: 'codex', accountKey: 'acct-demo', accountLabel: 'demo',
+          accountEmail: 'demo@example.com',
+          name: 'ChatGPT / Codex', plan: 'Plus', status: 'live', isActiveAccount: true,
+          supportsPing: true, hasPersistentSession: true,
+          sections: [{ id: 'usage', buckets: [
+            { id: 'codex-primary', label: '5h', windowSeconds: 18000, remainingPct: 100, usedPct: 0, resetAt: null }
+          ]}]
+        },
+        {
+          id: 'cursor', providerType: 'cursor', accountKey: 'u1', accountLabel: 'err',
+          name: 'Cursor', plan: 'Pro', status: 'live', isActiveAccount: true,
+          supportsPing: false,
+          sections: [{ id: 'usage', buckets: [{ id: 'monthly', label: 'Monthly', remainingPct: 40, usedPct: 60 }] }]
+        }
+      ],
+      accounts: [
+        { providerType: 'codex', accountKey: 'acct-demo', email: 'demo@example.com', label: 'demo', alias: '', sourceLabel: 'Usage Watch', supportsPing: true, hasPersistentSession: true },
+        { providerType: 'antigravity', accountKey: 'a1', email: 'alpha@example.com', label: 'alpha', alias: '', sourceLabel: 'Usage Watch', supportsPing: true, hasPersistentSession: true },
+        { providerType: 'antigravity', accountKey: 'a2', email: 'beta@example.com', label: 'beta', alias: '', sourceLabel: 'IDE', supportsPing: true, hasPersistentSession: false, sessionAuthError: 'Session expired · sign in again' }
+      ]
+    };
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    check(!els.providerList.textContent.includes('Cached'), 'no Cached text with ping buttons');
+    check(els.providerList.querySelectorAll('.account-ping-btn:not(.mini-ping-btn)').length === 3, 'ping button on all eligible accounts');
+    check(!els.providerList.querySelector('[data-provider-id="cursor"] .account-ping-btn:not(.mini-ping-btn)'), 'no ping button on non-5h provider');
+    const zapUse = els.providerList.querySelector('.account-ping-btn:not(.mini-ping-btn) .glyph use');
+    check(zapUse && zapUse.getBBox().width > 0, 'zap icon rendered');
+    const filledUse = document.querySelector('svg.glyph use[href$="#zap-filled"]');
+    check(filledUse && filledUse.getBBox().width > 0, 'zap-filled symbol renders');
+    check(!els.providerList.querySelector('.account-ping-btn:not(.mini-ping-btn) .ping-btn-label') && !els.providerList.querySelector('.account-ping-btn:not(.mini-ping-btn)').textContent.trim(), 'ping button is icon-only');
+    const codexPingBtn = els.providerList.querySelector('[data-account-card-id="codex"] .account-ping-btn:not(.mini-ping-btn), [data-provider-id="codex"] .account-ping-btn:not(.mini-ping-btn)');
+    check(codexPingBtn && codexPingBtn.offsetHeight > 0, 'codex ping button visible');
+    check(
+      codexPingBtn.disabled === false && codexPingBtn.classList.contains('is-ready') &&
+      codexPingBtn.querySelector('use[href$="#zap-filled"]') && codexPingBtn.offsetWidth <= 24,
+      'idle codex shows enabled filled ready icon'
+    );
+    codexPingBtn.click();
+    const sendingBtn = els.providerList.querySelector('[data-provider-id="codex"] .account-ping-btn:not(.mini-ping-btn)');
+    const sendingStrip = els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback');
+    if (state.pingStatus['codex:acct-demo']?.busy) {
+      check(sendingBtn?.disabled && sendingBtn.classList.contains('is-busy') && sendingBtn.dataset.tip === 'Sending request…', 'ping busy button state');
+      check(sendingStrip?.classList.contains('is-sending') && sendingStrip.textContent.includes('Sending request'), 'ping in-flight strip');
+    }
+    for (let t = 0; state.pingStatus['codex:acct-demo']?.busy && t < 120; t++) await sleep(25);
+    await sleep(60);
+    await waitForHeight(measureDesiredWindowHeight());
+    const verifiedStrip = els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback');
+    const verifiedReset = els.providerList.querySelector('[data-account-card-id="codex"] .bucket-reset[data-reset-at]');
+    check(
+      verifiedStrip && verifiedStrip.classList.contains('is-verified') &&
+      verifiedStrip.textContent.includes('5h timer'),
+      'ping verified feedback strip: ' + (verifiedStrip?.textContent || 'missing')
+    );
+    check(
+      verifiedReset && verifiedReset.dataset.resetAt && /\d+h|\d+m/.test(verifiedReset.textContent),
+      'live 5h countdown active after ping: ' + (verifiedReset?.textContent || 'missing')
+    );
+    const lockedBtn = els.providerList.querySelector('[data-provider-id="codex"] .account-ping-btn:not(.mini-ping-btn), [data-account-card-id="codex"] .account-ping-btn:not(.mini-ping-btn)');
+    check(
+      lockedBtn && lockedBtn.disabled === true && lockedBtn.classList.contains('is-timer-active') &&
+      lockedBtn.dataset.pingLocked === 'true' && Number(lockedBtn.dataset.unlockMs) > Date.now() &&
+      lockedBtn.querySelector('use[href$="#zap"]') && !lockedBtn.querySelector('use[href$="#zap-filled"]'),
+      'codex ping locks to grayed stroke icon after 5h timer starts'
+    );
+    state.snapshot.providers.find(p => p.id === 'codex').sections[0].buckets[0].resetAt = new Date(Date.now() + 1500).toISOString();
+    renderProviders();
+    const soonBtn = els.providerList.querySelector('[data-provider-id="codex"] .account-ping-btn:not(.mini-ping-btn), [data-account-card-id="codex"] .account-ping-btn:not(.mini-ping-btn)');
+    check(soonBtn?.disabled === true && Number(soonBtn.dataset.unlockMs) > 0, 'ping locked until near-term reset');
+    await sleep(2300);
+    const unlockedBtn = els.providerList.querySelector('[data-provider-id="codex"] .account-ping-btn:not(.mini-ping-btn), [data-account-card-id="codex"] .account-ping-btn:not(.mini-ping-btn)');
+    check(
+      unlockedBtn && unlockedBtn.disabled === false && unlockedBtn.classList.contains('is-ready') &&
+      unlockedBtn.querySelector('use[href$="#zap-filled"]'),
+      'ping auto-unlocks to filled icon when 5h timer resets'
+    );
+    // Verify mini-mode keeps innerHeight < 200 for 6 accounts even while ping-feedback is active.
+    const pingSamples = state.snapshot.providers;
+    state.snapshot.providers = [...pingSamples, ...['extra3', 'extra4'].map(id => ({
+      ...pingSamples[0], id, accountKey: id, accountLabel: 'acct.' + id
+    }))];
+    renderProviders();
+    miniToggle.click();
+    await sleep(450);
+    await waitForHeight(measureDesiredWindowHeight());
+    check(innerHeight < 200, 'mini six-account height with ping controls ' + innerHeight);
+    check(getComputedStyle(els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback')).display === 'none', 'ping feedback hidden in mini mode');
+    const miniPings = [...els.providerList.querySelectorAll('.mini-ping-btn')];
+    check(miniPings.length >= 5 && miniPings.every(b => b.getBoundingClientRect().width > 0), 'mini ping buttons visible: ' + miniPings.length);
+    const miniPingRow = els.providerList.querySelector('[data-account-card-id="codex"]');
+    const miniPingBtn = miniPingRow.querySelector('.mini-ping-btn');
+    const miniFiveH = miniPingRow.querySelector('.bucket-row').getBoundingClientRect();
+    const miniPingBox = miniPingBtn.getBoundingClientRect();
+    check(miniPingBtn.previousElementSibling === miniPingRow.querySelector('.bucket-row'), 'mini ping follows the 5h bucket');
+    check(miniFiveH.right <= miniPingBox.left + 2 && miniPingBox.right <= innerWidth, 'mini ping sits right of the 5h bucket');
+    const miniWeekRow = miniPingBtn.nextElementSibling;
+    if (miniWeekRow?.classList.contains('bucket-row')) {
+      check(miniPingBox.right <= miniWeekRow.getBoundingClientRect().left + 2, 'mini ping sits left of the weekly bucket');
+    }
+    const miniA1Btn = els.providerList.querySelector('[data-account-card-id="antigravity:a1"] .mini-ping-btn');
+    const miniA1Week = miniA1Btn?.nextElementSibling;
+    check(miniA1Week?.classList.contains('bucket-row') && miniA1Btn.previousElementSibling.dataset.bucketId === 'gemini-5h' &&
+      miniA1Btn.getBoundingClientRect().right <= miniA1Week.getBoundingClientRect().left + 2 &&
+      miniA1Btn.previousElementSibling.getBoundingClientRect().right <= miniA1Btn.getBoundingClientRect().left + 2,
+      'mini ping sits between 5h and Wk buckets');
+    check(Math.abs((miniPingBox.top + miniPingBox.bottom) / 2 - (miniFiveH.top + miniFiveH.bottom) / 2) <= 6, 'mini ping vertically centered on row');
+    check(miniPingBox.width <= 18 && miniPingBox.height <= 18, 'mini ping is small');
+    check(miniPingBtn.classList.contains('is-ready') && miniPingBtn.querySelector('use[href$="#zap-filled"]'), 'mini idle ping is filled');
+    check(els.providerList.scrollWidth <= els.providerList.clientWidth + 1, 'mini width fits with ping buttons');
+    check(document.documentElement.scrollWidth <= innerWidth + 1, 'mini no horizontal overflow with ping buttons');
+    check([...miniPingRow.querySelectorAll('.bucket-reset')].every(r => r.scrollWidth <= r.clientWidth + 1), 'mini reset timers not clipped with ping buttons');
+    miniToggle.click();
+    await sleep(450);
+    state.snapshot.providers = pingSamples;
+    renderProviders();
+    await waitForHeight(measureDesiredWindowHeight());
+    const dismissPingBtn = els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback-close');
+    check(dismissPingBtn, 'ping feedback close button');
+    dismissPingBtn.click();
+    await sleep(40);
+    check(!els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback'), 'ping feedback dismissed cleanly');
+    // Verify needsAuth error strip renders inline Sign in button.
+    state.pingStatus = {
+      'antigravity:a2': {
+        busy: false, ok: false, verificationState: 'failed',
+        message: 'Sign in to this account in Usage Watch first.', needsAuth: true, checkedAt: Date.now()
+      }
+    };
+    renderProviders();
+    const needsAuthBtn = els.providerList.querySelector('[data-account-card-id="antigravity:a2"] .ping-feedback.is-error .ping-signin-btn');
+    check(needsAuthBtn && needsAuthBtn.textContent === 'Sign in', 'inline Sign in button on needsAuth ping error');
+    dismissPingFeedback('antigravity:a2');
+    check(!els.providerList.querySelector('[data-account-card-id="antigravity:a2"] .ping-feedback'), 'needsAuth strip dismissed');
+    // Verify Settings -> Accounts + Sign in, Saved/Sign in pills, Settings zap button, and onAuthState progress.
+    setSettingsOpen(true, 'accounts');
+    await waitForHeight();
+    check(els.settingsBody.scrollWidth <= els.settingsBody.clientWidth + 1, 'accounts tab with sign-in controls fits width');
+    const signInBtns = [...els.accountsMatrix.querySelectorAll('.va-signin-btn')];
+    check(signInBtns.length === 3 && signInBtns.map(b => b.dataset.providerType).sort().join(',') === 'antigravity,claude,codex', 'three eligible sign-in buttons');
+    const loginUse = signInBtns[0].querySelector('.glyph use');
+    check(loginUse && loginUse.getBBox().width > 0, 'log-in icon rendered');
+    check(els.accountsMatrix.querySelectorAll('.va-session-pill').length === 2, 'saved session pills');
+    check(els.accountsMatrix.querySelectorAll('.va-session-signin').length === 1, 'reconnect sign-in pill on expired session');
+    check(els.accountsMatrix.querySelectorAll('.va-ping-btn').length === 3, 'settings per-account send request buttons');
+    window.__uwReceive({
+      type: 'event',
+      channel: 'account:auth-state',
+      data: { providerType: 'codex', status: 'waiting', message: 'Waiting for browser sign-in…' }
+    });
+    await sleep(40);
+    const authBanner = els.accountsMatrix.querySelector('.va-auth-banner');
+    const authCancel = authBanner?.querySelector('.va-auth-cancel');
+    check(authBanner && authBanner.textContent.includes('Waiting for browser sign-in') && authCancel, 'inline browser sign-in progress banner');
+    authCancel.click();
+    await sleep(40);
+    check(!state.authFlow?.busy, 'cancel sign-in exits busy state');
+    const authDismiss = els.accountsMatrix.querySelector('.va-auth-dismiss');
+    if (authDismiss) authDismiss.click();
+    setSettingsOpen(false);
+    await sleep(60);
     // Sparkle errors must never add installation controls to the shared layout.
     const savedPlat = state.platform;
     const savedUpd = state.updater;

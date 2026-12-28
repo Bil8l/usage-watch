@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::assets::{app_repo, app_version, support_url};
+#[cfg(not(uw_sparkle_lab))]
+use crate::core::account_auth;
 use crate::core::account_watcher::AccountWatcher;
 use crate::core::cli::run_cli_probe;
 use crate::core::config::{
@@ -248,7 +250,88 @@ fn play_refill_chime() {
     }
 }
 
-type ResetDeadline = (i64, Json);
+#[derive(Default)]
+struct UnlockTracker {
+    // Provider, stable account key, and the exhausted bucket within the primary section.
+    pending: HashMap<(String, String), (String, i64, Json)>,
+}
+
+impl UnlockTracker {
+    fn observe(&mut self, snapshot: &Json, now: i64) -> Vec<Json> {
+        let mut due = Vec::new();
+        for p in snapshot.get("providers").and_then(Json::as_array).unwrap_or_default() {
+            if p.get_str("status") != Some("live") { continue; }
+            let Some(fetched) = p.get_i64("fetchedAt") else { continue };
+            let Some(account) = p.get_str("accountKey").or_else(|| p.get_str("id")) else { continue };
+            let provider = p.get_str("providerType").unwrap_or_default();
+            let key = (provider.to_owned(), account.to_owned());
+            if p.get("subscription").and_then(|s| s.get_str("status")) == Some("expired") {
+                self.pending.remove(&key);
+                continue;
+            }
+            let Some(rows) = p.get("sections").and_then(Json::as_array)
+                .and_then(|s| s.first()).and_then(|s| s.get("buckets")).and_then(Json::as_array)
+            else { continue };
+            let deadline = |b: &Json| b.get("resetAt").and_then(crate::time::to_timestamp_ms_json);
+            let spent = |b: &Json| {
+                b.get_bool("unlimited") != Some(true) && (b.get_bool("weeklyPaused") == Some(true)
+                    || (b.get_bool("pendingSync") != Some(true) &&
+                        (b.get_f64("remainingPct").is_some_and(|r| r.round() == 0.0)
+                        || b.get_str("blockedBy").is_some_and(|v| !v.is_empty()))))
+            };
+            if let Some(b) = rows.iter().filter(|b| spent(b)).max_by_key(|b| deadline(b)) {
+                if let (Some(id), Some(at)) = (b.get_str("id"), deadline(b)) {
+                    if at > fetched {
+                        let mut event = refill_event(p, b);
+                        event.set("unlocked", Json::from(true));
+                        event.set("account", Json::from(p.get_str("accountLabel")
+                            .or_else(|| p.get_str("name")).unwrap_or("Account")));
+                        self.pending.insert(key, (id.to_owned(), at, event));
+                    }
+                }
+                continue;
+            }
+            let Some((id, at, event)) = self.pending.get(&key) else { continue };
+            if now < *at || fetched < *at { continue; }
+            let Some(row) = rows.iter().find(|b| b.get_str("id") == Some(id.as_str())) else { continue };
+            if row.get_bool("pendingSync") == Some(true) || row.get_bool("estimatedReset") == Some(true)
+                || deadline(row).is_some_and(|t| t <= *at)
+                || !row.get_f64("remainingPct").is_some_and(|r| r >= 1.0) { continue; }
+            due.push(event.clone());
+            self.pending.remove(&key);
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_confirmed_unlocks_celebrate_once() {
+    let mut tracker = UnlockTracker::default();
+    let end = 1797715200000i64;
+    let sample = |t: i64, rem: f64, reset: i64, status: &str| json_obj! {
+        "providers" => vec![json_obj! {
+            "providerType" => "antigravity", "accountKey" => "a", "status" => status,
+            "fetchedAt" => t, "sections" => vec![json_obj! {
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h", "remainingPct" => rem, "resetAt" => reset,
+                    "windowSeconds" => 18000,
+                }],
+            }],
+        }],
+    };
+    let next = end + 18000000;
+    let full = sample(end + 1, 100.0, next, "live");
+    for rem in [86.0, 8.0, 1.0] {
+        assert!(tracker.observe(&sample(end - 1, rem, end, "live"), end - 1).is_empty());
+        assert!(tracker.observe(&full, end + 1).is_empty());
+    }
+    assert!(tracker.observe(&sample(end - 1, 0.1, end, "live"), end - 1).is_empty());
+    assert!(tracker.observe(&sample(end + 1, 100.0, next, "cached"), end + 1).is_empty());
+    assert!(tracker.observe(&sample(end + 1, 0.0, end, "live"), end + 1).is_empty());
+    assert_eq!(tracker.observe(&full, end + 1).len(), 1);
+    assert!(tracker.observe(&full, end + 2).is_empty());
+}
 
 fn refill_event(p: &Json, b: &Json) -> Json {
     let id = p.get_str("id").unwrap_or_default();
@@ -273,10 +356,15 @@ fn notify_refill(st: &Arc<SharedState>, wh: &Arc<UiWindowHandle>, due: Vec<Json>
     if due.is_empty() { return; }
     let mut messages = Vec::new();
     for event in &due {
-        let message = match event.get_str("window").unwrap_or_default() {
+        let mut message = match event.get_str("window").unwrap_or_default() {
             "" => "Reset – 100%".to_owned(),
             window => format!("{window} reset – 100%"),
         };
+        if event.get_bool("unlocked") == Some(true) {
+            let account = event.get_str("account").unwrap_or("Account");
+            let period = event.get_str("window").unwrap_or("Usage");
+            message = format!("{account} is ready again! {period} limit reset.");
+        }
         if !messages.contains(&message) { messages.push(message); }
     }
     let content = messages.join("\n");
@@ -290,29 +378,8 @@ fn notify_refill(st: &Arc<SharedState>, wh: &Arc<UiWindowHandle>, due: Vec<Json>
     }));
 }
 
-fn reset_schedule(snapshot: &Json) -> Vec<ResetDeadline> {
-    let now = now_ms();
-    let mut times = Vec::new();
-    for p in snapshot.get("providers").and_then(Json::as_array).unwrap_or_default() {
-        let sub = p.get("subscription");
-        if sub.and_then(|s| s.get_str("status")) == Some("expired") { continue; }
-        let end = sub.filter(|s| s.get_bool("willRenew") != Some(true)).and_then(|s| s.get("endsAt")).and_then(crate::time::to_timestamp_ms_json);
-        for section in p.get("sections").and_then(Json::as_array).unwrap_or_default() {
-            for b in section.get("buckets").and_then(Json::as_array).unwrap_or_default() {
-                if b.get_bool("unlimited") == Some(true) { continue; }
-                if let Some(at) = b.get("resetAt").and_then(crate::time::to_timestamp_ms_json) {
-                    if at > now && end.is_none_or(|e| at < e) {
-                        times.push((at, refill_event(p, b)));
-                    }
-                }
-            }
-        }
-    }
-    times
-}
-
 struct SharedState {
-    resets: std::sync::mpsc::Sender<Vec<ResetDeadline>>,
+    unlocks: Mutex<UnlockTracker>,
     analytics: Arc<crate::core::analytics::Analytics>,
     engine: Arc<QuotaEngine>,
     updater: Arc<AppUpdater>,
@@ -335,6 +402,7 @@ struct SharedState {
     activity_hint_deadline: AtomicI64,
     last_poll_at: AtomicI64,
     is_quitting: AtomicBool,
+    reset_index: Mutex<Json>,
     poll_in_flight: AtomicBool,
     quit_reason: Mutex<&'static str>,
     last_renderer_recovery: AtomicI64,
@@ -343,6 +411,9 @@ struct SharedState {
     activity_wake: (Mutex<u64>, Condvar),
     post_work_gen: AtomicU64,
     account_watcher: Mutex<AccountWatcher>,
+    sign_in_cancel: Arc<AtomicBool>,
+    #[cfg_attr(uw_sparkle_lab, allow(dead_code))]
+    sign_in_in_flight: Mutex<Option<String>>,
 }
 
 impl SharedState {
@@ -467,7 +538,8 @@ fn publish_snapshot(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
-    let _ = state.resets.send(reset_schedule(&visible));
+    let due = state.unlocks.lock().unwrap().observe(&visible, now_ms());
+    notify_refill(state, win_handle, due, false);
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
 
     let tray_changed = {
@@ -529,7 +601,6 @@ fn publish_snapshot_sync(
     let raw = state.latest_snapshot.lock().unwrap().clone()?;
     let cfg = state.engine.get_config();
     let visible = state.engine.visible_snapshot(&raw, Some(&cfg));
-    let _ = state.resets.send(reset_schedule(&visible));
     let (accent, tooltip) = compute_tray_appearance(Some(&visible));
     {
         let mut prev_tray = state.last_tray_appearance.lock().unwrap();
@@ -958,6 +1029,10 @@ fn handle_invoke(
                 "providers" => Json::array(), "accounts" => Json::array(),
             }, None);
         }
+        #[cfg(uw_sparkle_lab)]
+        "account:ping" | "account:sign-in" | "account:sign-in-cancel" => {
+            state.send_reply(win, id, true, json_obj! { "ok" => false }, None);
+        }
         "app:get-state" => {
             let cfg = state.engine.get_config();
             let acp_disc = state.engine.get_acp_discovery();
@@ -993,6 +1068,7 @@ fn handle_invoke(
             let temporary_mac = false;
             let resp = json_obj! {
                 "temporaryMacCopy" => temporary_mac,
+                "resetIndex" => state.reset_index.lock().unwrap().clone(),
                 "config" => renderer_config(&cfg),
                 "supportUrl" => support_url().map(Json::Str).unwrap_or(Json::Null),
                 "architecture" => std::env::consts::ARCH,
@@ -1323,6 +1399,275 @@ fn handle_invoke(
             state.send_reply(win, id, true, json_obj! { "ok" => ok }, None);
         }
 
+        #[cfg(not(uw_sparkle_lab))]
+        "account:ping" => {
+            let provider_type = args
+                .get_str("providerType")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let account_key = args
+                .get_str("accountKey")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let before_card = {
+                    let guard = st.latest_snapshot.lock().unwrap();
+                    guard.as_ref().and_then(|snap| {
+                        snap.get("providers")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|card| {
+                                        let card_pt = card
+                                            .get_str("providerType")
+                                            .or_else(|| card.get_str("id"))
+                                            .unwrap_or("");
+                                        if card_pt != provider_type {
+                                            return false;
+                                        }
+                                        match card
+                                            .get_str("accountKey")
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            Some(ak) => ak.eq_ignore_ascii_case(&account_key),
+                                            None => {
+                                                account_key.is_empty() || account_key == "default"
+                                            }
+                                        }
+                                    })
+                                    .cloned()
+                            })
+                    })
+                };
+
+                let (ping_result, updated_card) = st.engine.ping_account(
+                    &provider_type,
+                    &account_key,
+                    before_card.as_ref(),
+                );
+
+                if let Some(mut card) = updated_card {
+                    let now = now_ms();
+                    if card.get_i64("fetchedAt").is_none() {
+                        card.set("fetchedAt", Json::from(now));
+                    }
+                    let card_key = card
+                        .get_str("accountKey")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(account_key.as_str())
+                        .to_string();
+                    {
+                        let mut guard = st.latest_snapshot.lock().unwrap();
+                        if let Some(ref mut snap) = *guard {
+                            if let Some(provs) =
+                                snap.get_mut("providers").and_then(|v| v.as_array_mut())
+                            {
+                                let existing_idx = provs.iter().position(|p| {
+                                    let pt = p
+                                        .get_str("providerType")
+                                        .or_else(|| p.get_str("id"))
+                                        .unwrap_or("");
+                                    if pt != provider_type {
+                                        return false;
+                                    }
+                                    match p.get_str("accountKey").filter(|s| !s.is_empty()) {
+                                        Some(ak) => {
+                                            ak.eq_ignore_ascii_case(&account_key)
+                                                || ak.eq_ignore_ascii_case(&card_key)
+                                        }
+                                        None => {
+                                            account_key.is_empty() || account_key == "default"
+                                        }
+                                    }
+                                });
+                                if let Some(idx) = existing_idx {
+                                    if let Some(prev_id) =
+                                        provs[idx].get_str("id").map(|s| s.to_string())
+                                    {
+                                        card.set("id", Json::Str(prev_id));
+                                    }
+                                    if provs[idx].get_bool("isActiveAccount") == Some(true) {
+                                        card.set("isActiveAccount", Json::Bool(true));
+                                    }
+                                    provs[idx] = card;
+                                } else {
+                                    provs.push(card);
+                                }
+                            }
+                            snap.set("fetchedAt", Json::from(now));
+                            snap.set("updatedAt", Json::from(now));
+                        }
+                    }
+                    let _ = publish_snapshot(&st, &wh, None);
+                } else if ping_result.get_bool("needsAuth") == Some(true) {
+                    let _ = publish_snapshot(&st, &wh, None);
+                }
+
+                push_reply_async(&st, &wh, id, true, ping_result, None);
+            });
+        }
+
+        #[cfg(not(uw_sparkle_lab))]
+        "account:sign-in" => {
+            let provider_type = args
+                .get_str("providerType")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            {
+                let mut in_flight = state.sign_in_in_flight.lock().unwrap();
+                if let Some(ref active) = *in_flight {
+                    state.send_reply(
+                        win,
+                        id,
+                        true,
+                        json_obj! {
+                            "ok" => false,
+                            "error" => format!("Sign-in for {} is already in progress.", active),
+                            "cancelled" => false,
+                        },
+                        None,
+                    );
+                    return;
+                }
+                *in_flight = Some(provider_type.clone());
+            }
+            state.sign_in_cancel.store(false, Ordering::SeqCst);
+
+            struct SignInFlightGuard(Arc<SharedState>);
+            impl Drop for SignInFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut g) = self.0.sign_in_in_flight.lock() {
+                        *g = None;
+                    }
+                }
+            }
+
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let guard = SignInFlightGuard(st.clone());
+                let vault = st.engine.session_vault.clone();
+                let cancel = st.sign_in_cancel.clone();
+                let st_cb = st.clone();
+                let wh_cb = wh.clone();
+                let pt_cb = provider_type.clone();
+
+                let result = account_auth::sign_in_account(
+                    &vault,
+                    &provider_type,
+                    &cancel,
+                    move |status, message| {
+                        push_event_async(
+                            &st_cb,
+                            &wh_cb,
+                            "account:auth-state",
+                            json_obj! {
+                                "providerType" => pt_cb.as_str(),
+                                "status" => status,
+                                "message" => message,
+                            },
+                        );
+                    },
+                );
+                drop(guard);
+
+                match result {
+                    Ok(record) => {
+                        if let Some((next_cfg, true)) =
+                            st.engine.register_signed_in_account(&record)
+                        {
+                            push_event_async(
+                                &st,
+                                &wh,
+                                "config:updated",
+                                renderer_config(&next_cfg),
+                            );
+                        }
+                        let email = record.meta.email.clone();
+                        let account_key = record.meta.account_key.clone();
+                        let label = format_account_handle(
+                            email.as_deref(),
+                            record.meta.name.as_deref(),
+                            &account_key,
+                        );
+                        push_event_async(
+                            &st,
+                            &wh,
+                            "account:auth-state",
+                            json_obj! {
+                                "providerType" => provider_type.as_str(),
+                                "status" => "done",
+                                "message" => format!("Signed in {}", label),
+                                "accountKey" => account_key.as_str(),
+                                "email" => email.clone().map(Json::Str).unwrap_or(Json::Null),
+                            },
+                        );
+                        let _ = publish_snapshot(&st, &wh, None);
+                        run_subset_refresh(
+                            &st,
+                            &wh,
+                            &[provider_type.clone()],
+                            PollOpts {
+                                force: true,
+                                allow_cli_fallbacks: false,
+                            },
+                        );
+                        push_reply_async(
+                            &st,
+                            &wh,
+                            id,
+                            true,
+                            json_obj! {
+                                "ok" => true,
+                                "providerType" => provider_type,
+                                "accountKey" => account_key,
+                                "email" => email.map(Json::Str).unwrap_or(Json::Null),
+                                "label" => label,
+                            },
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        let cancelled = cancel.load(Ordering::SeqCst)
+                            || err.to_ascii_lowercase().contains("cancel");
+                        push_event_async(
+                            &st,
+                            &wh,
+                            "account:auth-state",
+                            json_obj! {
+                                "providerType" => provider_type.as_str(),
+                                "status" => if cancelled { "cancelled" } else { "error" },
+                                "message" => err.as_str(),
+                            },
+                        );
+                        push_reply_async(
+                            &st,
+                            &wh,
+                            id,
+                            true,
+                            json_obj! {
+                                "ok" => false,
+                                "error" => err,
+                                "cancelled" => cancelled,
+                            },
+                            None,
+                        );
+                    }
+                }
+            });
+        }
+
+        #[cfg(not(uw_sparkle_lab))]
+        "account:sign-in-cancel" => {
+            state.sign_in_cancel.store(true, Ordering::SeqCst);
+            state.send_reply(win, id, true, json_obj! { "ok" => true }, None);
+        }
+
         "shell:open-external" => {
             let ok = args
                 .as_str()
@@ -1506,6 +1851,10 @@ fn handle_invoke(
                 win.borrow()
                     .fit_to_height(h.ceil() as i32, false, false, auto_fit_enabled);
             } else if let Some(h) = args.get_f64("height") {
+                #[cfg(windows)]
+                if let Some(width) = args.get_i64("width") {
+                    win.borrow().fit_view_width(width.clamp(240, 16384) as i32);
+                }
                 let auto = args.get_bool("auto").unwrap_or(false);
                 let instant = args.get_bool("instant").unwrap_or(false);
                 win.borrow()
@@ -1646,9 +1995,8 @@ pub fn entry() {
         }),
     ));
 
-    let (resets, schedule) = std::sync::mpsc::channel::<Vec<ResetDeadline>>();
     let state = Arc::new(SharedState {
-        resets,
+        unlocks: Mutex::default(),
         analytics,
         engine: engine.clone(),
         updater: updater.clone(),
@@ -1671,6 +2019,7 @@ pub fn entry() {
         activity_hint_deadline: AtomicI64::new(0),
         last_poll_at: AtomicI64::new(0),
         is_quitting: AtomicBool::new(false),
+        reset_index: Mutex::new(crate::core::reset_index::load()),
         poll_in_flight: AtomicBool::new(false),
         quit_reason: Mutex::new("system"),
         last_renderer_recovery: AtomicI64::new(0),
@@ -1679,6 +2028,8 @@ pub fn entry() {
         activity_wake: (Mutex::new(0), Condvar::new()),
         post_work_gen: AtomicU64::new(0),
         account_watcher: Mutex::new(AccountWatcher::new(None)),
+        sign_in_cancel: Arc::new(AtomicBool::new(false)),
+        sign_in_in_flight: Mutex::new(None),
     });
 
     let cfg = engine.get_config();
@@ -1936,6 +2287,7 @@ pub fn entry() {
                         let _ = publish_snapshot_sync(&st_flush, w);
                         let act = st_flush.latest_activity.lock().unwrap().clone();
                         st_flush.send_event(w, "activity:update", act);
+                        st_flush.send_event(w, "reset:index", st_flush.reset_index.lock().unwrap().clone());
                         st_flush.send_event(w, "updater:state", st_flush.updater.get_state());
                     });
                 });
@@ -2016,6 +2368,7 @@ pub fn entry() {
         let reason = *cb_state_quit.quit_reason.lock().unwrap();
         log_event("quitting", json_obj! { "reason" => reason });
         cb_state_quit.is_quitting.store(true, Ordering::Release);
+        cb_state_quit.sign_in_cancel.store(true, Ordering::SeqCst);
         cb_state_quit.engine.stop_activity_watchers();
         cb_state_quit.account_watcher.lock().unwrap().dispose();
         cb_state_quit.engine.flush_caches();
@@ -2074,6 +2427,33 @@ pub fn entry() {
         }));
     }
 
+    // Public announcements continue independently of account polling and tray visibility.
+    #[cfg(not(uw_sparkle_lab))]
+    {
+        let st = state.clone();
+        let wh = win_handle.clone();
+        std::thread::spawn(move || {
+            let mut cache = st.reset_index.lock().unwrap().clone();
+            while !st.is_quitting.load(Ordering::Acquire) {
+                let wait = cache.get_i64("nextCheck").unwrap_or(0).saturating_sub(now_ms());
+                if wait > 0 {
+                    // Recheck the wall clock after sleep or hibernation.
+                    std::thread::sleep(Duration::from_millis(wait.min(30_000) as u64));
+                    continue;
+                }
+                let alerts = crate::core::reset_index::poll(&mut cache);
+                *st.reset_index.lock().unwrap() = cache.clone();
+                push_event_async(&st, &wh, "reset:index", cache.clone());
+                if !alerts.is_empty() {
+                    let handle = wh.clone();
+                    st.post_ui(move || handle.with_window(|w| {
+                        w.borrow().show_balloon("Provider reset announced", &alerts.join("\n"));
+                    }));
+                }
+            }
+        });
+    }
+
     // Initial quota poll on background thread
     #[cfg(not(uw_sparkle_lab))]
     {
@@ -2094,35 +2474,15 @@ pub fn entry() {
                 let snapshot = st.latest_snapshot.lock().unwrap().clone();
                 if let Some(raw) = snapshot.filter(|_| st.is_visible.load(Ordering::Acquire)) {
                     let visible = st.engine.visible_snapshot(&raw, Some(&st.engine.get_config()));
-                    let schedule = reset_schedule(&visible);
-                    if let Some((_, event)) = schedule.iter().find(|(_, e)| e.get_str("window") == Some("5h"))
-                        .or_else(|| schedule.first()) {
-                        notify_refill(&st, &wh, vec![event.clone()], true);
+                    if let Some(provider) = visible.get("providers").and_then(Json::as_array).and_then(|ps| ps.first()) {
+                        let mut preview = refill_event(provider, &json_obj! { "windowSeconds" => 18000 });
+                        preview.set("unlocked", Json::from(true));
+                        preview.set("account", Json::from("Preview"));
+                        notify_refill(&st, &wh, vec![preview], true);
                         return;
                     }
                 }
                 std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-    }
-
-    // Keep local deadlines armed even while hidden polling is parked.
-    {
-        let st = state.clone();
-        let wh = win_handle.clone();
-        std::thread::spawn(move || {
-            let mut times = Vec::<ResetDeadline>::new();
-            while !st.is_quitting.load(Ordering::Acquire) {
-                let delay = times.iter().map(|t| t.0).min().map_or(60000, |t| (t - now_ms()).clamp(0, 60000));
-                let update = schedule.recv_timeout(Duration::from_millis(delay as u64));
-                let now = now_ms();
-                let mut due = Vec::new();
-                for (_, event) in times.iter().filter(|t| t.0 <= now) {
-                    if !due.contains(event) { due.push(event.clone()); }
-                }
-                if let Ok(next) = update { times = next; }
-                times.retain(|t| t.0 > now);
-                notify_refill(&st, &wh, due, false);
             }
         });
     }

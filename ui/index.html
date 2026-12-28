@@ -42,6 +42,15 @@
           <button type="button" id="pill-update"></button>
           <button type="button" id="pill-dismiss" aria-label="Dismiss this version">×</button>
         </div>
+        <button type="button" class="icon-btn" id="btn-resets" aria-label="Reset checker" data-tip="Reset checker" aria-expanded="false" aria-controls="reset-checker">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-mini" aria-label="Mini view" data-tip="Mini view" aria-pressed="false">
+          <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="3"/>
+            <rect x="11" y="11" width="7" height="6" rx="1" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
         <button
           type="button"
           class="icon-btn"
@@ -98,7 +107,19 @@
     </div>
 
     <main class="content" id="main-view">
+      <section id="reset-checker" aria-label="Provider-wide resets" hidden>
+        <div class="reset-head">
+          <strong>Extra resets</strong>
+          <span id="reset-status" role="status"></span>
+        </div>
+        <div id="reset-rows"></div>
+        <div class="reset-foot">
+          <button type="button" id="reset-credit">Data from The Reset Index ↗</button>
+          <span id="reset-checked"></span>
+        </div>
+      </section>
       <div id="account-prompt" aria-live="polite" hidden></div>
+      <div id="return-notices" aria-live="polite" hidden></div>
       <div class="state-box" id="loading-state">
         <div class="signal" aria-hidden="true"><i></i><i></i><i></i></div>
         <p class="state-title">Checking local sessions…</p>

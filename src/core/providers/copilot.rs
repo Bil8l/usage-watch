@@ -462,6 +462,7 @@ impl CopilotProvider {
             "statusDetail" => status_detail,
             "fetchedAt" => fetched_at,
             "source" => source,
+            "supportsPing" => false,
             "subscription" => subscription,
             "sections" => vec![json_obj! {
                 "id" => "copilot-main",
@@ -650,6 +651,7 @@ mod tests {
         let payload = CopilotProvider::normalize(&data, &Json::object(), now).unwrap();
 
         assert_eq!(payload.get_str("plan"), Some("Individual"));
+        assert_eq!(payload.get_bool("supportsPing"), Some(false));
         let buckets = payload
             .get("sections")
             .and_then(|s| s.as_array())

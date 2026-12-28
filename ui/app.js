@@ -6,6 +6,8 @@ const AUTO_PROVIDERS = [
   { id: 'cursor', label: 'Cursor', shortLabel: 'Cursor', defaultTint: '#38BDF8', billingUrl: 'https://www.cursor.com/settings', billingLabel: 'Cursor Billing' }
 ];
 
+const PING_ELIGIBLE_PROVIDERS = new Set(['codex', 'claude', 'antigravity']);
+
 const TINT_SWATCHES = [
   { hex: '', name: 'None' },
   { hex: '#60A5FA', name: 'Blue' },
@@ -33,6 +35,8 @@ let state = {
   openSubModalAccountKey: null,
   openClaimProvider: null,
   claimStatus: {}, // { [providerId]: { busy, ok, message, fallbackUrl } }
+  pingStatus: {}, // { [providerType:accountKey]: { busy, ok, verificationState, message, needsAuth, checkedAt } }
+  authFlow: null, // { providerType, busy, status, message, email, accountKey }
   probingAgent: null,
   discovering: false,
   rescanning: false,
@@ -46,6 +50,8 @@ let state = {
 let savedToastTimer = null;
 let rescanStatusTimer = null;
 let acpScanStatusTimer = null;
+let authBannerTimer = null;
+const pingDismissTimers = new Map();
 let opacityDebounceTimer = null;
 let autoFitFrame = null;
 let lastFittedHeight = null;
@@ -269,7 +275,7 @@ function formatTicketExpiry(expiresIso, now = Date.now()) {
 
 function formatPct(value) {
   if (value === null || value === undefined || !Number.isFinite(value)) return '--';
-  return Number.isInteger(value) ? `${value}%` : `${value.toFixed(1)}%`;
+  return `${Math.round(value)}%`;
 }
 
 function getLevelClass(remainingPct, blockedBy, unlimited) {
@@ -381,6 +387,9 @@ function getAccountsForProvider(providerType) {
     if (seen.has(p.accountKey)) {
       const current = list.find(a => a.accountKey === p.accountKey);
       current.label = p.accountLabel;
+      if (p.supportsPing !== undefined) current.supportsPing = p.supportsPing;
+      if (p.hasPersistentSession !== undefined) current.hasPersistentSession = p.hasPersistentSession;
+      if (p.sessionAuthError !== undefined) current.sessionAuthError = p.sessionAuthError;
       continue;
     }
     seen.add(p.accountKey);
@@ -390,10 +399,578 @@ function getAccountsForProvider(providerType) {
       email: p.accountEmail || null,
       label: p.accountLabel,
       alias: p.hasNickname ? p.accountLabel : '',
-      sourceLabel: p.accountSource || ''
+      sourceLabel: p.accountSource || '',
+      supportsPing: p.supportsPing,
+      hasPersistentSession: p.hasPersistentSession,
+      sessionAuthError: p.sessionAuthError || null
     });
   }
   return list;
+}
+
+function accountPingKey(providerType, accountKey) {
+  return `${providerType}:${accountKey || 'default'}`;
+}
+
+function getPingState(providerType, accountKey) {
+  return state.pingStatus[accountPingKey(providerType, accountKey)] || null;
+}
+
+function pingViewFor(p) {
+  const pType = p.providerType || (p.id?.includes(':') ? p.id.split(':')[0] : p.id);
+  const st = getPingState(pType, p.accountKey);
+  if (!st) return null;
+  const signingIn = Boolean(st.needsAuth && state.authFlow?.busy && state.authFlow.providerType === pType);
+  return [st.busy, st.verificationState, st.message, st.ok, st.needsAuth, signingIn];
+}
+
+function normalizeResetIso(val) {
+  if (!val) return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return new Date(val).toISOString();
+  if (typeof val === 'string' && /^\d+$/.test(val)) {
+    const n = Number(val);
+    return Number.isFinite(n) ? new Date(n).toISOString() : null;
+  }
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function isFiveHourBucket(b) {
+  if (!b) return false;
+  if (b.windowSeconds === 18000) return true;
+  const id = String(b.id || '');
+  const lbl = String(b.label || '');
+  return /^(?:codex-primary|claude-5h|gemini-5h|5h)$/i.test(id) || /^5\s*(?:h|hr|hour)/i.test(lbl);
+}
+
+function findAccount5hResetAt(providerType, accountKey) {
+  const key = accountKey || 'default';
+  const card = (state.snapshot?.providers || []).find((p) => {
+    const pt = p.providerType || (p.id?.includes(':') ? p.id.split(':')[0] : p.id);
+    return pt === providerType && (p.accountKey || 'default') === key;
+  });
+  for (const sec of card?.sections || []) {
+    for (const b of sec.buckets || []) {
+      if (isFiveHourBucket(b) && b.resetAt) return normalizeResetIso(b.resetAt) || b.resetAt;
+    }
+  }
+  return null;
+}
+
+function applyPingAfterToSnapshot(providerType, accountKey, after) {
+  const resetIso = normalizeResetIso(after?.resetAt ?? after?.resetAtMs);
+  if (!resetIso || !state.snapshot?.providers) return;
+  const key = accountKey || 'default';
+  for (const p of state.snapshot.providers) {
+    const pt = p.providerType || (p.id?.includes(':') ? p.id.split(':')[0] : p.id);
+    if (pt !== providerType || (p.accountKey || 'default') !== key) continue;
+    for (const sec of p.sections || []) {
+      for (const b of sec.buckets || []) {
+        if (!isFiveHourBucket(b)) continue;
+        if (!b.resetAt) b.resetAt = resetIso;
+        if (typeof after.remainingPct === 'number' && Number.isFinite(after.remainingPct)) {
+          b.remainingPct = after.remainingPct;
+          b.usedPct = typeof after.usedPct === 'number' ? after.usedPct : Math.max(0, 100 - after.remainingPct);
+          b.pendingSync = false;
+        }
+        return;
+      }
+    }
+  }
+}
+
+function formatPingFeedbackMessage(res, countdown) {
+  if (!res || !res.ok || res.verificationState === 'failed') {
+    return res?.error || res?.message || 'Could not send request.';
+  }
+  if (res.message) return res.message;
+  if (res.verificationState === 'started') {
+    return countdown
+      ? `Request sent · 5h timer started (${countdown})`
+      : 'Request sent · 5h timer started';
+  }
+  if (res.verificationState === 'already_active') {
+    return countdown
+      ? `Request sent · 5h timer active (${countdown})`
+      : 'Request sent · 5h timer active';
+  }
+  return 'Request sent · timer syncing…';
+}
+
+function refreshPingViews() {
+  if (document.hidden) return;
+  renderProviders();
+  if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
+    applyConfigToDom(state.config);
+    fitSettings();
+  }
+  scheduleAutoFit();
+}
+
+function dismissPingFeedback(key) {
+  if (pingDismissTimers.has(key)) {
+    clearTimeout(pingDismissTimers.get(key));
+    pingDismissTimers.delete(key);
+  }
+  if (!state.pingStatus[key]) return;
+  const next = { ...state.pingStatus };
+  delete next[key];
+  state.pingStatus = next;
+  refreshPingViews();
+}
+
+function schedulePingDismiss(key, delayMs = 12000) {
+  if (pingDismissTimers.has(key)) clearTimeout(pingDismissTimers.get(key));
+  pingDismissTimers.set(key, setTimeout(() => {
+    pingDismissTimers.delete(key);
+    if (state.pingStatus[key] && !state.pingStatus[key].busy) {
+      const next = { ...state.pingStatus };
+      delete next[key];
+      state.pingStatus = next;
+      refreshPingViews();
+    }
+  }, delayMs));
+}
+
+async function triggerAccountPing(providerType, accountKey) {
+  if (!providerType) return;
+  const normKey = accountKey || 'default';
+  const key = accountPingKey(providerType, normKey);
+  if (state.pingStatus[key]?.busy) return;
+  const liveCard = findLiveCard(providerType, normKey);
+  if (liveCard) {
+    const lock = pingLockState(liveCard, state.pingStatus[key], Date.now());
+    if (lock && (lock.timerActive || lock.pendingLocked || lock.exhausted)) return;
+  }
+  if (pingDismissTimers.has(key)) {
+    clearTimeout(pingDismissTimers.get(key));
+    pingDismissTimers.delete(key);
+  }
+  state.pingStatus = {
+    ...state.pingStatus,
+    [key]: {
+      busy: true,
+      ok: null,
+      verificationState: 'sending',
+      message: 'Sending request & verifying 5h timer…',
+      needsAuth: false,
+      checkedAt: Date.now()
+    }
+  };
+  refreshPingViews();
+
+  if (typeof window.usageWatch?.pingAccount !== 'function') {
+    state.pingStatus = {
+      ...state.pingStatus,
+      [key]: {
+        busy: false,
+        ok: false,
+        verificationState: 'failed',
+        message: 'Send Request is unavailable in this build.',
+        needsAuth: false,
+        checkedAt: Date.now()
+      }
+    };
+    schedulePingDismiss(key, 12000);
+    refreshPingViews();
+    return;
+  }
+
+  let res;
+  try {
+    res = await window.usageWatch.pingAccount(providerType, normKey);
+  } catch (err) {
+    res = { ok: false, verificationState: 'failed', error: err?.message || 'Request failed.' };
+  }
+
+  const ok = Boolean(res?.ok && res?.verificationState !== 'failed');
+  if (ok && res?.after) {
+    applyPingAfterToSnapshot(providerType, normKey, res.after);
+  }
+  const resetIso = normalizeResetIso(res?.after?.resetAt ?? res?.after?.resetAtMs)
+    || findAccount5hResetAt(providerType, normKey);
+  const countdown = resetIso ? formatCountdown(resetIso, Date.now()) : '';
+  const vState = !ok
+    ? 'failed'
+    : (res.verificationState || (res.timerVerified ? 'started' : 'pending_delay'));
+
+  state.pingStatus = {
+    ...state.pingStatus,
+    [key]: {
+      busy: false,
+      ok,
+      verificationState: vState,
+      message: formatPingFeedbackMessage(res, countdown),
+      needsAuth: Boolean(!ok && res?.needsAuth),
+      checkedAt: Date.now()
+    }
+  };
+  schedulePingDismiss(key, 12000);
+  refreshPingViews();
+}
+
+const PING_TIMER_MAX_MS = 18_900_000;
+
+// Mirrors score_five_hour_bucket in src/core/account_ping.rs.
+function pingBucketScore(b) {
+  const id = String(b?.id || '').trim().toLowerCase();
+  const label = String(b?.label || '').trim().toLowerCase();
+  const ws = Number.isFinite(Number(b?.windowSeconds)) && b?.windowSeconds !== null && b?.windowSeconds !== ''
+    ? Math.round(Number(b.windowSeconds)) : null;
+  if (id.includes('weekly') || id.includes('week') || id.includes('7d') || label.includes('weekly') ||
+      id.includes('monthly') || label.includes('monthly')) return 0;
+  if (id === 'codex-primary' || id === 'claude-5h' || id === 'gemini-5h') {
+    return ws !== null && ws > 21600 ? 0 : 3;
+  }
+  if (ws !== null && ws >= 17400 && ws <= 18600) return 2;
+  if (id.includes('5h') || label.includes('5h') || label.includes('five hour')) return 1;
+  return 0;
+}
+
+function getAccount5hWindow(prov, now = Date.now()) {
+  let bucket = null;
+  let best = 0;
+  for (const sec of prov?.sections || []) {
+    for (const b of sec.buckets || []) {
+      const score = pingBucketScore(b);
+      if (score > best) { best = score; bucket = b; }
+    }
+  }
+  if (prov?.sections?.length > 0 && !bucket) return null;
+  const iso = bucket?.resetAt ? normalizeResetIso(bucket.resetAt) : null;
+  const resetAtMs = iso ? Date.parse(iso) : null;
+  const timerActive = Boolean(bucket && resetAtMs !== null && resetAtMs > now &&
+    resetAtMs - now <= PING_TIMER_MAX_MS &&
+    !bucket.pendingSync && !bucket.expiredWindow && !bucket.estimatedReset);
+  const exhausted = Boolean(bucket?.remainingPct === 0 || pauseWindow(prov));
+  return { has5h: Boolean(bucket), bucket, resetAtMs, timerActive, exhausted };
+}
+
+function pingLockState(prov, st, now = Date.now()) {
+  const win = getAccount5hWindow(prov, now);
+  if (!win) return null;
+  const isBusy = Boolean(st?.busy);
+  const pendingLocked = Boolean(!isBusy && st?.ok && st.verificationState === 'pending_delay' &&
+    (now - (st.checkedAt || 0)) < 60_000);
+  return { ...win, isBusy, pendingLocked };
+}
+
+function pingLockView(prov, now = Date.now()) {
+  const pType = prov?.providerType || (prov?.id?.includes(':') ? prov.id.split(':')[0] : prov?.id);
+  const lock = pingLockState(prov, getPingState(pType, prov?.accountKey), now);
+  if (!lock) return null;
+  return [lock.has5h, lock.timerActive, lock.resetAtMs, lock.exhausted, lock.pendingLocked];
+}
+
+function findLiveCard(providerType, accountKey) {
+  const key = accountKey || 'default';
+  return (state.snapshot?.providers || []).find((p) => {
+    const pt = p.providerType || (p.id?.includes(':') ? p.id.split(':')[0] : p.id);
+    return pt === providerType && (p.accountKey || 'default') === key;
+  }) || null;
+}
+
+function pingClock(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+function decoratePingButton(btn, baseClass, lock, st, { needsSession, authErr, name }) {
+  const isBusy = Boolean(lock.isBusy);
+  let cls = '';
+  let icon = 'zap';
+  let tip;
+  let hint;
+  let disabled = true;
+  let unlockMs = null;
+  let locked = false;
+  if (isBusy) {
+    cls = 'is-busy'; icon = 'refresh-cw';
+    tip = 'Sending request…'; hint = 'Verifying 5h timer';
+  } else if (lock.timerActive) {
+    cls = 'is-timer-active'; locked = true; unlockMs = lock.resetAtMs;
+    tip = '5h timer active'; hint = `Resets at ${pingClock(lock.resetAtMs)} · unlocks after reset`;
+  } else if (lock.pendingLocked) {
+    cls = 'is-pending-lock'; unlockMs = (st.checkedAt || 0) + 60_000;
+    tip = 'Request sent'; hint = 'Waiting for 5h timer to sync';
+  } else if (lock.exhausted) {
+    cls = 'is-timer-active'; locked = true;
+    tip = '5h limit reached'; hint = 'Unlocks after reset';
+  } else if (needsSession) {
+    cls = 'is-needs-auth'; disabled = false;
+    tip = 'Send request'; hint = authErr || 'Sign in to enable Send Request';
+  } else {
+    cls = 'is-ready'; icon = 'zap-filled'; disabled = false;
+    tip = 'Send request'; hint = 'Start 5h timer';
+  }
+  btn.className = `${baseClass} ${cls}`;
+  btn.disabled = disabled;
+  if (locked) btn.dataset.pingLocked = 'true';
+  if (unlockMs !== null && Number.isFinite(unlockMs)) btn.dataset.unlockMs = String(unlockMs);
+  btn.setAttribute('aria-label', name ? `${tip} for ${name}` : tip);
+  btn.setAttribute('aria-busy', String(isBusy));
+  btn.dataset.tip = tip;
+  btn.dataset.hint = hint;
+  btn.appendChild(glyph(icon, 12));
+}
+
+function buildAccountPingButton(prov) {
+  if (prov?.supportsPing !== true) return null;
+  const pType = prov.providerType || (prov.id?.includes(':') ? prov.id.split(':')[0] : prov.id);
+  const acctKey = prov.accountKey || 'default';
+  const st = getPingState(pType, acctKey);
+  const lock = pingLockState(prov, st, Date.now());
+  if (!lock) return null;
+  const needsSession = prov.hasPersistentSession === false || Boolean(prov.sessionAuthError);
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.dataset.action = 'ping-account';
+  btn.dataset.providerType = pType;
+  btn.dataset.accountKey = acctKey;
+  decoratePingButton(btn, 'account-ping-btn', lock, st, { needsSession, authErr: prov.sessionAuthError });
+  return btn;
+}
+
+function buildPingFeedbackStrip(prov) {
+  if (prov?.supportsPing !== true) return null;
+  const pType = prov.providerType || (prov.id?.includes(':') ? prov.id.split(':')[0] : prov.id);
+  const acctKey = prov.accountKey || 'default';
+  const key = accountPingKey(pType, acctKey);
+  const st = state.pingStatus[key];
+  if (!st) return null;
+
+  const isSending = Boolean(st.busy);
+  const isVerified = Boolean(!isSending && st.ok && (st.verificationState === 'started' || st.verificationState === 'already_active'));
+  const isPending = Boolean(!isSending && st.ok && st.verificationState === 'pending_delay');
+  const isError = Boolean(!isSending && !st.ok);
+
+  const strip = document.createElement('div');
+  strip.className = `ping-feedback${isSending ? ' is-sending' : isVerified ? ' is-verified' : isPending ? ' is-pending' : ' is-error'}`;
+  strip.dataset.pingState = isSending ? 'sending' : (st.verificationState || 'done');
+  strip.setAttribute('role', 'status');
+  strip.setAttribute('aria-live', 'polite');
+
+  const iconName = isSending ? 'refresh-cw' : isVerified ? 'check' : isPending ? 'clock-3' : 'triangle-alert';
+  strip.appendChild(glyph(iconName, 12));
+
+  const txt = document.createElement('span');
+  txt.className = 'ping-feedback-text';
+  txt.textContent = st.message;
+  strip.appendChild(txt);
+
+  if (isError && st.needsAuth) {
+    const signingIn = Boolean(state.authFlow?.busy && state.authFlow.providerType === pType);
+    const signInBtn = document.createElement('button');
+    signInBtn.type = 'button';
+    signInBtn.className = 'ping-signin-btn';
+    signInBtn.disabled = Boolean(state.authFlow?.busy);
+    signInBtn.dataset.action = 'signin-provider';
+    signInBtn.dataset.providerType = pType;
+    signInBtn.textContent = signingIn ? 'Signing in…' : 'Sign in';
+    strip.appendChild(signInBtn);
+  }
+
+  if (!isSending) {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'ping-feedback-close';
+    closeBtn.dataset.action = 'dismiss-ping';
+    closeBtn.dataset.pingKey = key;
+    closeBtn.setAttribute('aria-label', 'Dismiss request verification');
+    closeBtn.appendChild(glyph('x', 11));
+    strip.appendChild(closeBtn);
+  }
+
+  return strip;
+}
+
+function syncAuthFlowUi() {
+  if (document.hidden) return;
+  renderProviders();
+  if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
+    applyConfigToDom(state.config);
+    fitSettings();
+  }
+}
+
+function scheduleAuthFlowClear(delayMs = 6000) {
+  if (authBannerTimer) clearTimeout(authBannerTimer);
+  authBannerTimer = setTimeout(() => {
+    authBannerTimer = null;
+    if (state.authFlow && !state.authFlow.busy) {
+      state.authFlow = null;
+      syncAuthFlowUi();
+    }
+  }, delayMs);
+}
+
+async function startProviderSignIn(providerType) {
+  if (!providerType || state.authFlow?.busy) return;
+  if (authBannerTimer) {
+    clearTimeout(authBannerTimer);
+    authBannerTimer = null;
+  }
+  state.authFlow = {
+    providerType,
+    busy: true,
+    status: 'waiting',
+    message: 'Waiting for browser sign-in…',
+    email: null,
+    accountKey: null
+  };
+  syncAuthFlowUi();
+
+  if (typeof window.usageWatch?.signInAccount !== 'function') {
+    state.authFlow = {
+      providerType,
+      busy: false,
+      status: 'error',
+      message: 'Browser sign-in is unavailable in this build.',
+      email: null,
+      accountKey: null
+    };
+    scheduleAuthFlowClear(8000);
+    syncAuthFlowUi();
+    return;
+  }
+
+  try {
+    const res = await window.usageWatch.signInAccount(providerType);
+    if (!state.authFlow || (!state.authFlow.busy && state.authFlow.status === 'cancelled')) {
+      return;
+    }
+    if (res?.ok) {
+      const who = res.label || res.email || 'account';
+      state.authFlow = {
+        providerType,
+        busy: false,
+        status: 'success',
+        message: `Signed in ${who}`,
+        email: res.email || null,
+        accountKey: res.accountKey || null
+      };
+      const nextPings = { ...state.pingStatus };
+      let cleared = false;
+      for (const k of Object.keys(nextPings)) {
+        if (k.startsWith(providerType + ':') && nextPings[k]?.needsAuth) {
+          delete nextPings[k];
+          cleared = true;
+        }
+      }
+      if (cleared) state.pingStatus = nextPings;
+      flashSaved();
+      scheduleAuthFlowClear(6000);
+    } else if (res?.cancelled) {
+      state.authFlow = {
+        providerType,
+        busy: false,
+        status: 'cancelled',
+        message: res?.message || 'Sign-in cancelled.',
+        email: null,
+        accountKey: null
+      };
+      scheduleAuthFlowClear(3500);
+    } else {
+      const errMsg = res?.error || res?.message || 'Sign-in failed.';
+      state.authFlow = {
+        providerType,
+        busy: false,
+        status: 'error',
+        message: errMsg,
+        email: null,
+        accountKey: null
+      };
+      if (!state.settingsOpen) {
+        const nextPings = { ...state.pingStatus };
+        let updated = false;
+        for (const k of Object.keys(nextPings)) {
+          if (k.startsWith(providerType + ':') && nextPings[k]?.needsAuth) {
+            nextPings[k] = { ...nextPings[k], message: errMsg };
+            updated = true;
+          }
+        }
+        if (updated) state.pingStatus = nextPings;
+      }
+      scheduleAuthFlowClear(10000);
+    }
+  } catch (err) {
+    if (!state.authFlow || (!state.authFlow.busy && state.authFlow.status === 'cancelled')) {
+      return;
+    }
+    const msg = String(err?.message || err || '');
+    const cancelled = /cancel/i.test(msg);
+    state.authFlow = {
+      providerType,
+      busy: false,
+      status: cancelled ? 'cancelled' : 'error',
+      message: cancelled ? 'Sign-in cancelled.' : (msg || 'Sign-in failed.'),
+      email: null,
+      accountKey: null
+    };
+    scheduleAuthFlowClear(cancelled ? 3500 : 10000);
+  }
+  syncAuthFlowUi();
+}
+
+async function cancelProviderSignIn() {
+  if (authBannerTimer) {
+    clearTimeout(authBannerTimer);
+    authBannerTimer = null;
+  }
+  if (state.authFlow) {
+    state.authFlow = {
+      ...state.authFlow,
+      busy: false,
+      status: 'cancelled',
+      message: 'Sign-in cancelled.'
+    };
+    scheduleAuthFlowClear(3000);
+    syncAuthFlowUi();
+  }
+  try {
+    await window.usageWatch?.cancelSignIn?.();
+  } catch {}
+}
+
+function buildAuthFlowBanner() {
+  const af = state.authFlow;
+  if (!af) return null;
+  const isWaiting = Boolean(af.busy);
+  const isOk = !isWaiting && af.status === 'success';
+  const isError = !isWaiting && af.status === 'error';
+
+  const banner = document.createElement('div');
+  banner.className = `va-auth-banner${isWaiting ? ' is-waiting' : isOk ? ' is-ok' : isError ? ' is-error' : ' is-cancelled'}`;
+  banner.dataset.authProvider = af.providerType || '';
+  banner.dataset.authStatus = af.status || '';
+  banner.setAttribute('role', 'status');
+  banner.setAttribute('aria-live', 'polite');
+
+  const iconName = isWaiting ? 'refresh-cw' : isOk ? 'check' : isError ? 'triangle-alert' : 'x';
+  banner.appendChild(glyph(iconName, 12));
+
+  const msg = document.createElement('span');
+  msg.className = 'va-auth-msg';
+  msg.textContent = af.message || (isWaiting ? 'Waiting for browser sign-in…' : '');
+  banner.appendChild(msg);
+
+  if (isWaiting) {
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'va-auth-cancel';
+    cancelBtn.dataset.action = 'cancel-signin';
+    cancelBtn.textContent = 'Cancel';
+    banner.appendChild(cancelBtn);
+  } else {
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'va-auth-dismiss';
+    closeBtn.dataset.action = 'dismiss-auth';
+    closeBtn.setAttribute('aria-label', 'Dismiss sign-in status');
+    closeBtn.appendChild(glyph('x', 11));
+    banner.appendChild(closeBtn);
+  }
+  return banner;
 }
 
 function getShortChipLabel(p) {
@@ -992,11 +1569,13 @@ function renderAccountsMatrix(cfg) {
   els.accountsMatrix.textContent = '';
 
   let totalRows = 0;
+  let authBannerRendered = false;
 
   for (const p of AUTO_PROVIDERS) {
     const isEnabled = cfg.providers?.[p.id]?.enabled !== false;
     if (!isEnabled) continue;
 
+    const isEligible = PING_ELIGIBLE_PROVIDERS.has(p.id);
     const provAccounts = getAccountsForProvider(p.id);
     const groupWrap = document.createElement('div');
     groupWrap.className = 'va-group';
@@ -1019,9 +1598,34 @@ function renderAccountsMatrix(cfg) {
     }
     const controls = document.createElement('div');
     controls.className = 'va-actions';
+    if (isEligible) {
+      const signingInThis = Boolean(state.authFlow?.busy && state.authFlow.providerType === p.id);
+      const signInBtn = document.createElement('button');
+      signInBtn.type = 'button';
+      signInBtn.className = `va-signin-btn${signingInThis ? ' is-busy' : ''}`;
+      signInBtn.disabled = Boolean(state.authFlow?.busy);
+      signInBtn.dataset.action = 'signin-provider';
+      signInBtn.dataset.providerType = p.id;
+      signInBtn.setAttribute('aria-label', `Sign in ${p.shortLabel || p.label} account`);
+      signInBtn.dataset.tip = `Sign in ${p.shortLabel || p.label} account`;
+      signInBtn.dataset.hint = 'Opens browser · saves isolated session';
+      signInBtn.append(
+        glyph(signingInThis ? 'refresh-cw' : 'log-in', 11),
+        document.createTextNode(signingInThis ? 'Signing in…' : '+ Sign in')
+      );
+      controls.appendChild(signInBtn);
+    }
     if (provAccounts.length) addAccountActions(controls, p);
     if (controls.childElementCount) groupHead.appendChild(controls);
     groupWrap.appendChild(groupHead);
+
+    if (state.authFlow && state.authFlow.providerType === p.id) {
+      const banner = buildAuthFlowBanner();
+      if (banner) {
+        groupWrap.appendChild(banner);
+        authBannerRendered = true;
+      }
+    }
 
     const listBox = document.createElement('div');
     listBox.className = 'settings-list';
@@ -1029,6 +1633,14 @@ function renderAccountsMatrix(cfg) {
     if (provAccounts.length > 0) {
       for (const acct of provAccounts) {
         totalRows += 1;
+        const matchedLive = (state.snapshot?.providers || []).find(
+          (sp) => (sp.providerType || sp.id) === acct.providerType && sp.accountKey === acct.accountKey
+        );
+        const hasSavedSession = Boolean(acct.hasPersistentSession ?? matchedLive?.hasPersistentSession);
+        const authErr = acct.sessionAuthError || matchedLive?.sessionAuthError || '';
+        const canPingAcct = isEligible || acct.supportsPing === true || matchedLive?.supportsPing === true;
+        const pingSt = getPingState(p.id, acct.accountKey);
+
         const row = document.createElement('div');
         row.className = 'va-row';
 
@@ -1084,6 +1696,28 @@ function renderAccountsMatrix(cfg) {
         nickWrap.appendChild(nickInput);
         nickWrap.appendChild(nickPencil);
         nameRow.appendChild(nickWrap);
+
+        if (isEligible) {
+          if (authErr || !hasSavedSession) {
+            const reconnectBtn = document.createElement('button');
+            reconnectBtn.type = 'button';
+            reconnectBtn.className = `va-session-signin${authErr ? ' is-error' : ''}`;
+            reconnectBtn.disabled = Boolean(state.authFlow?.busy);
+            reconnectBtn.dataset.action = 'signin-provider';
+            reconnectBtn.dataset.providerType = p.id;
+            reconnectBtn.setAttribute('aria-label', `Sign in ${accountName(acct)}`);
+            reconnectBtn.dataset.tip = authErr || 'Sign in to save persistent session';
+            reconnectBtn.textContent = 'Sign in';
+            nameRow.appendChild(reconnectBtn);
+          } else {
+            const savedPill = document.createElement('span');
+            savedPill.className = 'va-session-pill';
+            savedPill.dataset.tip = 'Persistent session saved';
+            savedPill.textContent = 'Saved';
+            nameRow.appendChild(savedPill);
+          }
+        }
+
         ident.appendChild(nameRow);
 
         const emailText = acct.email || acct.sourceLabel || '';
@@ -1106,16 +1740,35 @@ function renderAccountsMatrix(cfg) {
           notice.textContent = 'Saved session unavailable. Sign in again in ' + p.label + ', then refresh.';
           ident.appendChild(notice);
         }
+        if (pingSt) {
+          const pingNote = document.createElement('span');
+          const pDoneOk = !pingSt.busy && pingSt.ok && (pingSt.verificationState === 'started' || pingSt.verificationState === 'already_active');
+          const pPending = !pingSt.busy && pingSt.ok && pingSt.verificationState === 'pending_delay';
+          const pErr = !pingSt.busy && !pingSt.ok;
+          pingNote.className = `va-ping-note${pDoneOk ? ' is-verified' : pPending ? ' is-pending' : pErr ? ' is-error' : ''}`;
+          pingNote.textContent = pingSt.message;
+          ident.appendChild(pingNote);
+        }
         row.appendChild(ident);
 
         const actions = document.createElement('div');
         actions.className = 'va-actions';
 
+        const pingLock = canPingAcct ? pingLockState(matchedLive || acct, pingSt, Date.now()) : null;
+        if (pingLock) {
+          const pingBtn = document.createElement('button');
+          pingBtn.type = 'button';
+          pingBtn.dataset.action = 'ping-account';
+          pingBtn.dataset.providerType = p.id;
+          pingBtn.dataset.accountKey = acct.accountKey;
+          decoratePingButton(pingBtn, 'va-ping-btn', pingLock, pingSt, {
+            needsSession: !hasSavedSession || Boolean(authErr), authErr, name: accountName(acct)
+          });
+          actions.appendChild(pingBtn);
+        }
+
         const acctSubKey = `${acct.providerType}:${acct.accountKey}`;
         const savedAcctSub = cfg.accountSubscriptions?.[acctSubKey] || null;
-        const matchedLive = (state.snapshot?.providers || []).find(
-          (sp) => (sp.providerType || sp.id) === acct.providerType && sp.accountKey === acct.accountKey
-        );
         const dateBtn = buildMatrixDateButton(matchedLive, savedAcctSub, () => {
           openSubOverlay(matchedLive?.id || acct.providerType, acct.accountKey, true);
         });
@@ -1158,6 +1811,11 @@ function renderAccountsMatrix(cfg) {
     if (p.id === 'antigravity') listBox.appendChild(els.checkAgModels.closest('label'));
     groupWrap.appendChild(listBox);
     els.accountsMatrix.appendChild(groupWrap);
+  }
+
+  if (state.authFlow && !authBannerRendered) {
+    const banner = buildAuthFlowBanner();
+    if (banner) els.accountsMatrix.prepend(banner);
   }
 
   if (totalRows === 0) {
@@ -1420,8 +2078,9 @@ function applyConfigToDom(cfg) {
 
   if (!state.settingsOpen) return;
   const settingsKey = JSON.stringify([ui.hiddenAccounts, ui.removedProviders, ui.removedAgents, state.snapshot?.removedAccounts, cfg.providers, cfg.accountSubscriptions, cfg.acp, state.openTintPicker,
-    state.snapshot?.accounts?.map(a => [a.providerType, a.accountKey, a.alias, a.email, a.sourceLabel, a.needsReconnect]),
-    state.snapshot?.providers?.map(p => [p.id, p.accountKey, p.accountLabel, p.plan, p.subscription?.endsAt, p.subscription?.status, p.subscription?.willRenew])]);
+    state.authFlow, state.pingStatus,
+    state.snapshot?.accounts?.map(a => [a.providerType, a.accountKey, a.alias, a.email, a.sourceLabel, a.needsReconnect, a.hasPersistentSession, a.supportsPing, a.sessionAuthError]),
+    state.snapshot?.providers?.map(p => [p.id, p.accountKey, p.accountLabel, p.plan, p.subscription?.endsAt, p.subscription?.status, p.subscription?.willRenew, p.hasPersistentSession, p.supportsPing, p.sessionAuthError, pingLockView(p)])]);
   if (settingsKey === lastSettingsKey) return;
   lastSettingsKey = settingsKey;
   const focusLabel = els.settingsView.contains(document.activeElement) && document.activeElement.getAttribute('aria-label');
@@ -1662,13 +2321,25 @@ function showNextRefill() {
   showRefillTicket(refillQueue.shift());
 }
 
-function showRefillTicket({provider, window: period}) {
+function showRefillTicket({provider, window: period, unlocked, account}) {
   const gift = document.createElement('div');
   gift.className = 'refill-gift';
   gift.setAttribute('role', 'status');
   const reward = document.createElement('strong');
-  reward.textContent = '100%';
-  gift.append(providerMark(provider), period ? period + ' reset – ' : 'Reset – ', reward);
+  reward.textContent = unlocked ? 'Ready again!' : '100%';
+  const label = document.createElement('span');
+  label.textContent = unlocked ? (account || provider) + ' · ' + period + ' reset' : (period || 'Usage') + ' reset';
+  gift.append(providerMark(provider), label, reward);
+  if (unlocked) {
+    gift.classList.add('unlocked');
+    for (let i = 0; i < 18; i++) {
+      const bit = document.createElement('i');
+      bit.style.setProperty('--x', (i % 2 ? 1 : -1) * (15 + (i * 17) % 82) + 'px');
+      bit.style.setProperty('--y', -(8 + (i * 13) % 28) + 'px');
+      bit.style.animationDelay = (i % 5) * 38 + 'ms';
+      gift.appendChild(bit);
+    }
+  }
   const opening = !refillFooter;
   if (opening) {
     const el = document.createElement('div');
@@ -1700,12 +2371,83 @@ function showRefillTicket({provider, window: period}) {
   else reveal();
 }
 
+function pauseWindow(provider) {
+  if (!['antigravity', 'codex'].includes(provider.providerType || provider.id)) return null;
+  // When both windows are spent, the later reset determines access.
+  return (provider.sections?.[0]?.buckets || []).reduce((latest, b) => {
+    // A resumed poll can report a fraction such as 0.1% for a spent window.
+    // Match formatPct without treating missing or last-seen data as zero.
+    const showsZero = Number.isFinite(b.remainingPct) && Math.round(b.remainingPct) === 0;
+    const exhaustedSession = (provider.providerType || provider.id) === 'antigravity' &&
+      b.id === 'gemini-5h' && b.remainingPct === 0 && Date.parse(b.resetAt) > Date.now();
+    if (b.unlimited || (b.pendingSync && !b.weeklyPaused && !exhaustedSession) || (!showsZero && !b.blockedBy) ||
+        !(Date.parse(b.resetAt) > (latest ? Date.parse(latest.resetAt) : 0))) return latest;
+    return b;
+  }, null);
+}
+
+const pauseStarts = new Map();
+function pauseStart(provider, bucket, now) {
+  const key = JSON.stringify([provider.providerType, provider.accountKey || provider.id, bucket.id]);
+  const storageKey = 'quota.pause.' + key;
+  let saved = pauseStarts.get(key);
+  if (!saved) {
+    try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch {}
+  }
+  const history = Number.isFinite(bucket.exhaustedAt) && bucket.exhaustedAt <= now
+    ? bucket.exhaustedAt : now;
+  if (saved?.reset !== bucket.resetAt || !Number.isFinite(saved.start) || saved.start > history) {
+    saved = {reset:bucket.resetAt, start:history};
+    try { localStorage.setItem(storageKey, JSON.stringify(saved)); } catch {}
+  }
+  pauseStarts.set(key, saved);
+  return saved.start;
+}
+
+function updateResetRing(ring, now) {
+  const end = Number(ring.dataset.deadline);
+  const left = Math.max(0, Math.min(1, (end - now) / Math.max(1, end - Number(ring.dataset.start))));
+  ring.style.strokeDashoffset = String(100 * (1 - left));
+  const notice = ring.closest('.weekly-notice');
+  notice.dataset.stage = left > .75 ? 'red' : left > .5 ? 'orange' : left > .2 ? 'yellow' : 'green';
+  setText(notice.querySelector('time'), formatCountdown(Number(ring.dataset.deadline), now));
+}
+
+function resetIndicator(provider, bucket, now) {
+  const notice = document.createElement('div');
+  const weekly = bucket.windowSeconds === 604800 || /weekly/i.test(bucket.id + ' ' + bucket.label)
+    || (!bucket.windowSeconds && /secondary/i.test(bucket.id));
+  const period = weekly ? 'Weekly' : bucket.windowSeconds && bucket.windowSeconds !== 18000 ? 'Session' : '5-hour';
+  notice.className = 'weekly-notice';
+  notice.innerHTML = '<div class="reset-summary"><svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">' +
+    '<circle cx="18" cy="18" r="16" opacity=".18"/>' +
+    '<circle class="reset-ring" cx="18" cy="18" r="16" pathLength="100" stroke-dasharray="100" transform="rotate(-90 18 18)"/>' +
+    '</svg><div><strong>' + period + ' limit reached</strong><span>Resets in <time></time></span></div></div>';
+  notice.querySelector('time').dateTime = bucket.resetAt;
+  const ring = notice.querySelector('.reset-ring');
+  ring.dataset.deadline = Date.parse(bucket.resetAt);
+  const windowSeconds = weekly ? 604800 : bucket.windowSeconds || 18000;
+  ring.dataset.start = windowSeconds === 604800 || windowSeconds === 18000
+    ? Number(ring.dataset.deadline) - windowSeconds * 1000
+    : pauseStart(provider, bucket, now);
+  updateResetRing(ring, now);
+  return notice;
+}
+
 // Derive the refill from the saved timestamp without overwriting the provider reading.
 function projectQuota(provider, now) {
   if (!provider.sections) return provider;
   return {...provider, sections: provider.sections.map(section => ({
     ...section, buckets: section.buckets?.map(bucket => {
       const deadline = new Date(bucket.resetAt ?? NaN).getTime();
+      const hasLiveVaultSession = provider.hasPersistentSession === true && provider.status === 'live';
+      const needsSessionSync = (provider.providerType || provider.id) === 'antigravity' &&
+        bucket.windowSeconds === 18000 &&
+        ((!hasLiveVaultSession && provider.isActiveAccount === false) || provider.status === 'cached' || bucket.pendingSync);
+      if (needsSessionSync && !bucket.estimatedReset && !Number.isFinite(deadline) && bucket.remainingPct === 100 && !bucket.unlimited) {
+        return {...bucket, remainingPct:null, usedPct:null, pendingSync:true, rate:null,
+          detail:'Sign in to confirm the five-hour balance.'};
+      }
       if (deadline > now) nextReset = Math.min(nextReset, deadline);
       if (deadline <= now && !bucket.unlimited) {
         const sub = provider.subscription;
@@ -1719,6 +2461,12 @@ function projectQuota(provider, now) {
           pendingSync:true, lastVerifiedAt:null, blockedBy:null, expiredWindow:true,
           detail:label + 'Refresh or sign in to get the current reading.'};
       }
+      // Keep fractional balances in history, but show only usable whole percentages here.
+      if ((provider.providerType || provider.id) === 'antigravity' &&
+          (/weekly/i.test(bucket.id) || bucket.label === 'Weekly') && !bucket.unlimited &&
+          (bucket.weeklyPaused ?? (bucket.remainingPct > 0 && bucket.remainingPct < 1))) {
+        return {...bucket, remainingPct:0, usedPct:100};
+      }
       return bucket;
     })
   }))};
@@ -1730,6 +2478,7 @@ let lastSubDay = calendarDay();
 const liveNodes = { resets: [], subs: [], tickets: [], paces: [] };
 
 function refreshLiveNodeCache() {
+  liveNodes.rings = els.providerList.querySelectorAll('.reset-ring');
   liveNodes.resets = Array.from(els.providerList.querySelectorAll('[data-reset-at]'));
   liveNodes.subs = Array.from(els.providerList.querySelectorAll('[data-sub-ends-at]'));
   liveNodes.tickets = Array.from(els.providerList.querySelectorAll('[data-ticket-expires-at]'));
@@ -1765,12 +2514,28 @@ function tickCountdowns() {
     const syncDelay = updateSyncTimestamp(now);
     if (syncDelay !== null) nextDelay = Math.min(nextDelay, syncDelay);
 
+    let pingUnlockDue = false;
+    for (const el of document.querySelectorAll('.account-ping-btn[data-unlock-ms], .va-ping-btn[data-unlock-ms]')) {
+      const unlockMs = Number(el.dataset.unlockMs);
+      if (!Number.isFinite(unlockMs)) continue;
+      if (unlockMs <= now) pingUnlockDue = true;
+      else nextDelay = Math.min(nextDelay, unlockMs - now + 50);
+    }
+    if (pingUnlockDue) {
+      renderProviders();
+      if (state.settingsOpen && state.config) applyConfigToDom(state.config);
+    }
+
     if (state.settingsOpen) {
       if (Number.isFinite(nextDelay)) scheduleCountdownTick(nextDelay);
       return;
     }
 
     if (now >= nextReset) renderProviders();
+    for (const ring of liveNodes.rings || []) {
+      updateResetRing(ring, now);
+      nextDelay = Math.min(nextDelay, 1000);
+    }
     if (Number.isFinite(nextReset)) {
       nextDelay = Math.min(nextDelay, Math.max(250, nextReset - now + 50));
     }
@@ -2311,6 +3076,7 @@ function buildSectionBuckets(sec, displayMode, perfectRateEnabled, now) {
     const label = document.createElement('span');
     label.className = 'bucket-label';
     label.textContent = shortenHudBucketLabel(b.label);
+    if (/^weekly$/i.test(label.textContent)) label.dataset.mini = 'Wk';
     top.appendChild(label);
 
     const right = document.createElement('div');
@@ -2502,6 +3268,15 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   entity.dataset.providerName = prov.name;
   entity.dataset.isActiveAccount = String(prov.isActiveAccount !== false);
   entity.dataset.readingStatus = prov.status || '';
+  const mini = document.createElement('div');
+  mini.className = 'mini-identity';
+  const mark = providerMark(pType, prov.iconSvg);
+  if (mark) mini.appendChild(mark);
+  const nickname = document.createElement('span');
+  nickname.textContent = prov.accountLabel || prov.name;
+  mini.dataset.tip = [prov.name, prov.accountLabel, prov.status === 'cached' && 'Saved reading'].filter(Boolean).join(' · ');
+  mini.appendChild(nickname);
+  entity.appendChild(mini);
 
   // For multi-account groups, each equal tile gets a top-left drag grip handle + identity row.
   // Drag onto left/right edge for side-by-side grid, or top/bottom edge for vertical stack!
@@ -2598,6 +3373,9 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     const accRight = document.createElement('div');
     accRight.className = 'account-head-right';
 
+    const pingBtn = buildAccountPingButton(prov);
+    if (pingBtn) accRight.appendChild(pingBtn);
+
     const ticketBtn = buildResetTicketButton(prov, now);
     if (ticketBtn) accRight.appendChild(ticketBtn);
 
@@ -2645,6 +3423,9 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
     accHead.appendChild(accRight);
     entity.appendChild(accHead);
   }
+
+  const pingStrip = buildPingFeedbackStrip(prov);
+  if (pingStrip) entity.appendChild(pingStrip);
 
   if (!prov.sections || prov.sections.length === 0) {
     const note = document.createElement('p');
@@ -2725,6 +3506,21 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
   });
 
   entity.appendChild(sectionsWrap);
+  const miniPing = buildAccountPingButton(prov);
+  const fiveHBucket = getAccount5hWindow(prov)?.bucket;
+  if (miniPing && fiveHBucket) {
+    miniPing.classList.add('mini-ping-btn');
+    const wantedId = fiveHBucket.id || fiveHBucket.label;
+    const rows = sectionsWrap.querySelectorAll('.bucket-list > .bucket-row');
+    const fiveHRow = Array.from(rows).find((r) => r.dataset.bucketId === wantedId);
+    if (fiveHRow) fiveHRow.after(miniPing);
+  }
+  const pause = pauseWindow(prov);
+  if (pause) {
+    entity.classList.add('weekly-paused');
+    if (prov.resetCredits?.available > 0) entity.classList.add('has-ticket');
+    entity.appendChild(resetIndicator(prov, pause, now));
+  }
   if (subscriptionDueEnabled && !inlineBilling) {
     const subStrip = buildSubscriptionStrip(prov, now);
     if (subStrip) {
@@ -2758,7 +3554,8 @@ const cardMeta = new WeakMap();
 function accountView(p) {
   const sub = p.subscription;
   return [p.id, p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
-    p.isActiveAccount, p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
+    p.isActiveAccount, Boolean(p.supportsPing), p.hasPersistentSession ?? null, p.sessionAuthError || null, pingViewFor(p), pingLockView(p),
+    p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map(s => [s.id, s.label, s.buckets?.map(b => [
       b.id, b.label, b.remainingPct, b.usedPct, b.blockedBy, b.detail, b.unlimited, b.pendingSync, b.pendingSync && b.lastVerifiedAt,
@@ -2769,8 +3566,10 @@ function accountView(p) {
 
 function accountStructure(p, perfectRateEnabled) {
   const sub = p.subscription;
-  return [p.id, p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
-    p.isActiveAccount, p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
+  const pause = pauseWindow(p);
+  return [p.id, pause && [pause.id, pause.resetAt, pause.windowSeconds, pause.exhaustedAt], p.accountKey, p.accountLabel, p.name, p.plan, p.status, p.statusDetail,
+    p.isActiveAccount, Boolean(p.supportsPing), p.hasPersistentSession ?? null, p.sessionAuthError || null, pingViewFor(p), pingLockView(p),
+    p.resetCredits, sub && [sub.status, sub.endsAt, sub.label, sub.urgency, sub.billingPeriod, sub.estimated,
       sub.willRenew, sub.actionUrl, sub.detail],
     p.sections?.map((s, si) => [s.id || si, s.label, s.buckets?.map(b => {
       const hasNumericPct = b.remainingPct !== null && b.remainingPct !== undefined;
@@ -3086,6 +3885,61 @@ async function refreshQuotas(manual = true) {
   }
 }
 
+// Remember the deadline across polls: a fresh snapshot may already contain
+// the next window by the time the widget wakes up.
+const hiddenResets = new Map();
+function renderReturnNotices(accounts, hidden, now) {
+  const host = document.getElementById('return-notices');
+  const rows = [];
+  for (const id of hiddenResets.keys()) if (!hidden.has(id)) hiddenResets.delete(id);
+  for (const p of accounts) {
+    const id = (p.providerType || p.id) + ':' + p.accountKey;
+    if (!hidden.has(id)) continue;
+    const tracked = hiddenResets.get(id) || {};
+    hiddenResets.set(id, tracked);
+    const projected = projectQuota(p, now);
+    const pause = pauseWindow(projected);
+    const ticket = p.resetCredits;
+    const expiry = Date.parse(ticket?.expiresAt);
+    const available = ticket?.available > 0 && (!Number.isFinite(expiry) || expiry > now);
+    if (available && expiry > now) nextReset = Math.min(nextReset, expiry);
+    if (pause) {
+      tracked.deadline = Date.parse(pause.resetAt);
+      tracked.bucket = pause.id;
+      tracked.message = null;
+    } else if (tracked.deadline) {
+      const current = projected.sections?.[0]?.buckets?.find(b => b.id === tracked.bucket);
+      if (current?.remainingPct >= 1 && !current.pendingSync && !current.estimatedReset) {
+        tracked.message = 'Usage available again';
+        delete tracked.deadline;
+      } else if (now >= tracked.deadline) {
+        tracked.message = 'Reset due';
+      }
+    }
+    const key = available ? 'ticket-' + ticket.expiresAt + '-' + ticket.available : tracked.message;
+    if (!key) { tracked.dismissed = null; continue; }
+    if (tracked.dismissed === key) continue;
+    const row = document.createElement('div');
+    row.className = 'return-notice';
+    const label = document.createElement('span');
+    label.textContent = (p.accountLabel || accountName(p)) + ' · ' + (available ? 'Reset ticket available' : tracked.message);
+    const show = document.createElement('button');
+    show.textContent = 'Show account';
+    show.onclick = () => {
+      changeList('hiddenAccounts', id, false);
+      renderProviders();
+    };
+    const dismiss = document.createElement('button');
+    dismiss.textContent = '×';
+    dismiss.setAttribute('aria-label', 'Dismiss ' + label.textContent);
+    dismiss.onclick = () => { tracked.dismissed = key; renderProviders(); };
+    row.append(label, show, dismiss);
+    rows.push(row);
+  }
+  host.hidden = !rows.length;
+  host.replaceChildren(...rows);
+}
+
 function renderProviders() {
   const snap = state.snapshot;
   const displayMode = state.config?.ui?.displayMode || 'remaining';
@@ -3102,6 +3956,9 @@ function renderProviders() {
   if (!els.loadingState.hidden) els.loadingState.hidden = true;
   updateSyncTimestamp();
   const hidden = new Set(state.config?.ui?.hiddenAccounts || []);
+  const now = Date.now();
+  nextReset = Infinity;
+  if (snap) renderReturnNotices(snap.providers || [], hidden, now);
   const providers = (snap?.providers || []).filter(p =>
     !p.accountKey || !hidden.has((p.providerType || p.id) + ':' + p.accountKey));
 
@@ -3151,8 +4008,6 @@ function renderProviders() {
   }
 
 
-  const now = Date.now();
-  nextReset = Infinity;
   let patchedAny = false;
   for (const grp of groups) {
     grp.accounts = grp.accounts.map(p => projectQuota(p, now));
@@ -3335,6 +4190,9 @@ function renderProviders() {
     headRight.className = 'provider-head-right';
 
     if (!hasMultiAccounts) {
+      const pingBtn = buildAccountPingButton(first);
+      if (pingBtn) headRight.appendChild(pingBtn);
+
       const ticketBtn = buildResetTicketButton(first, now);
       if (ticketBtn) headRight.appendChild(ticketBtn);
 
@@ -3493,6 +4351,16 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.7', [
+    { kind:'fix', title:'Desktop activity', detail:'The working dot and light sweep follow local ChatGPT Work sessions.' },
+    { kind:'fix', title:'Signed-out resets', detail:'Saved Antigravity five-hour deadlines show an estimated refill after reset.' }
+  ]],
+  ['1.6.6', [
+    { kind:'feature', title:'Limit countdowns', detail:'See which limit you reached and how much time remains. Hover over the badge to see both usage rows.' },
+    { kind:'fix', title:'Antigravity accounts', detail:'Partial responses preserve recent readings and no longer turn an unconfirmed plan into Free.' },
+    { kind:'improvement', title:'Reset alerts', detail:'Usage Watch waits for a fresh reading after a limit is reached before celebrating restored usage.' },
+    { kind:'fix', title:'Activity indicator', detail:'Quota refreshes no longer overwrite newer activity updates.' }
+  ]],
   ['1.6.4', [
     { kind:'feature', title:'Reset alerts', detail:'A small ticket appears below your accounts at reset time. Windows also plays a chime and shows a notification without your account name.' },
     { kind:'fix', title:'Saved countdowns', detail:'Known reset times keep counting down when you switch accounts. Reset ~ marks an estimated refill until the next sync.' },
@@ -4308,6 +5176,8 @@ function measureDesiredWindowHeight() {
     bodyH = Math.ceil(els.loadingState.getBoundingClientRect().height);
   }
   if (els.accountPrompt.parentNode === els.mainView) bodyH += els.accountPrompt.offsetHeight;
+  bodyH += document.getElementById('return-notices').offsetHeight;
+  bodyH += document.getElementById('reset-checker').offsetHeight;
   const desired = topH + bannerH + bodyH + padH + 4;
   updateOverflowBar();
   return desired;
@@ -4416,6 +5286,9 @@ function setSettingsOpen(open, targetTab = null) {
     }
   }
   state.settingsOpen = Boolean(open);
+  document.getElementById('btn-mini').hidden = state.settingsOpen;
+  document.getElementById('btn-resets').hidden = state.settingsOpen;
+  if (state.settingsOpen) closeResetChecker();
   if (!open && !refillFooter) showNextRefill();
   if (!state.settingsOpen || targetTab) {
     state.whatsNewOpen = false;
@@ -4619,16 +5492,43 @@ function wireDialogFocus() {
   }
 }
 
+let lastActivityJson = '';
 function wireEvents() {
   wireTips();
   wireManagement();
   wireDialogFocus();
+
+  els.shell.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('[data-action]') : null;
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    if (action === 'ping-account') {
+      e.stopPropagation();
+      triggerAccountPing(btn.dataset.providerType, btn.dataset.accountKey);
+    } else if (action === 'dismiss-ping') {
+      e.stopPropagation();
+      dismissPingFeedback(btn.dataset.pingKey);
+    } else if (action === 'signin-provider') {
+      e.stopPropagation();
+      startProviderSignIn(btn.dataset.providerType);
+    } else if (action === 'cancel-signin') {
+      e.stopPropagation();
+      cancelProviderSignIn();
+    } else if (action === 'dismiss-auth') {
+      e.stopPropagation();
+      if (authBannerTimer) {
+        clearTimeout(authBannerTimer);
+        authBannerTimer = null;
+      }
+      state.authFlow = null;
+      syncAuthFlowUi();
+    }
+  });
   reduceMotion.addEventListener('change', () => {
     if (!reduceMotion.matches) return;
     for (const animation of document.getAnimations()) animation.cancel();
     scheduleAutoFit();
   });
-  let lastActivityJson = '';
   const pendingHidden = {
     quota: false,
     activity: false,
@@ -4707,6 +5607,33 @@ function wireEvents() {
   });
   document.addEventListener('keydown', () => document.documentElement.classList.add('keyboard'), true);
   document.addEventListener('pointerdown', () => document.documentElement.classList.remove('keyboard'), true);
+  const miniButton = document.getElementById('btn-mini');
+  let previousWidth = 0;
+  function setMini(enabled) {
+    els.shell.classList.toggle('is-mini', enabled);
+    miniButton.classList.toggle('is-active', enabled);
+    miniButton.setAttribute('aria-pressed', String(enabled));
+    miniButton.dataset.tip = enabled ? 'Restore full view' : 'Mini view';
+  }
+  try {
+    previousWidth = Number(localStorage.getItem('miniRestoreWidth'));
+    if (previousWidth > 0) setMini(true);
+  } catch {}
+  miniButton.addEventListener('click', async () => {
+    if (state.settingsOpen || refillFooter) return;
+    const enabled = !els.shell.classList.contains('is-mini');
+    if (enabled) previousWidth = innerWidth;
+    setMini(enabled);
+    try {
+      if (enabled) localStorage.setItem('miniRestoreWidth', String(previousWidth));
+      else localStorage.removeItem('miniRestoreWidth');
+    } catch {}
+    updateSpaceAwareLayout();
+    await window.usageWatch.fitHeight(measureDesiredWindowHeight(), {
+      width: enabled ? Math.min(288, previousWidth) : previousWidth, instant: true
+    });
+    requestAnimationFrame(() => requestFitHeight(false, true));
+  });
   els.btnPin.addEventListener('click', () => window.usageWatch.togglePin());
 
   els.btnRefresh.addEventListener('click', () => refreshQuotas());
@@ -4966,6 +5893,7 @@ function wireEvents() {
       else if (state.openClaimProvider) closeClaimOverlay();
       else if (state.whatsNewOpen) closeWhatsNew();
       else if (state.settingsOpen) setSettingsOpen(false);
+      else closeResetChecker();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
       e.preventDefault();
       refreshQuotas();
@@ -4981,23 +5909,15 @@ function wireEvents() {
   window.usageWatch.onQuotaUpdate((snap) => {
     state.snapshot = snap;
     state.refreshFailed = false;
-    let newActivity = false;
-    if (snap?.activity) {
-      const nextJson = JSON.stringify(snap.activity);
-      if (nextJson !== lastActivityJson) {
-        lastActivityJson = nextJson;
-        state.activity = snap.activity;
-        newActivity = true;
-      }
-    }
+    // Quota snapshots can be replayed after a newer activity event.
+    // Only the initial payload and the live activity channel own the dots.
     if (document.hidden) {
       pendingHidden.quota = true;
-      if (newActivity) pendingHidden.activity = true;
       return;
     }
     renderProviders();
     if (!state.updater?.sparkleLab) checkLocalSessions(45000);
-    if (newActivity) applyActivityToDom();
+    applyActivityToDom();
     if (state.availableAccounts.length > 0) renderAvailableAccounts();
     if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
       applyConfigToDom(state.config);
@@ -5053,6 +5973,40 @@ function wireEvents() {
   });
 
   window.usageWatch.onRefill?.(celebrateRefill);
+  window.usageWatch.onAuthState?.((evt) => {
+    if (!evt || typeof evt !== 'object') return;
+    const providerType = evt.providerType || state.authFlow?.providerType || '';
+    const rawStatus = String(evt.status || '').toLowerCase();
+    const isDoneOk = ['success', 'ok', 'completed', 'done', 'signed_in'].includes(rawStatus);
+    const isCancelled = ['cancelled', 'canceled'].includes(rawStatus);
+    const isError = ['error', 'failed'].includes(rawStatus);
+    const busy = !(isDoneOk || isCancelled || isError);
+    if (authBannerTimer && busy) {
+      clearTimeout(authBannerTimer);
+      authBannerTimer = null;
+    }
+    state.authFlow = {
+      providerType,
+      busy,
+      status: isDoneOk ? 'success' : isCancelled ? 'cancelled' : isError ? 'error' : 'waiting',
+      message: evt.message || (
+        isDoneOk ? `Signed in${evt.email ? ' ' + evt.email : ''}`
+        : isCancelled ? 'Sign-in cancelled.'
+        : isError ? (evt.error || 'Sign-in failed.')
+        : 'Waiting for browser sign-in…'
+      ),
+      email: evt.email || null,
+      accountKey: evt.accountKey || null
+    };
+    if (!busy) {
+      scheduleAuthFlowClear(isDoneOk ? 6000 : isCancelled ? 3500 : 10000);
+    }
+    if (document.hidden) {
+      pendingHidden.config = true;
+      return;
+    }
+    syncAuthFlowUi();
+  });
   window.usageWatch.onLoadingState((loading) => {
     state.loading = Boolean(loading);
     if (document.hidden) {
@@ -5149,7 +6103,120 @@ function wireProjectLinks(supportUrl) {
   }
 }
 
+const resetProviders = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
+
+function resetDisplay(entry, now) {
+  const { status, next, estimate, last } = entry;
+  const stamp = Date.parse(next);
+  const clock = date => date.toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'});
+  const shortDay = date => date.toLocaleDateString(undefined, {month: 'short', day: 'numeric'});
+  const localTime = value => {
+    const date = new Date(value);
+    return (date.toDateString() === new Date(now).toDateString() ? 'Today' : shortDay(date)) + ' ' + clock(date);
+  };
+  if (status === 'overdue' || (status === 'announced' && stamp <= now)) {
+    return ['overdue', 'Awaiting confirmation', entry.next_source];
+  }
+  if (status === 'announced') {
+    return ['announced', Number.isFinite(stamp) ? 'In ' + formatCountdown(next, now) : 'Time pending', entry.next_source];
+  }
+  if (status === 'estimate' && Date.parse(estimate?.from) <= Date.parse(estimate?.to)) {
+    if (Date.parse(estimate.to) <= now) return ['overdue', 'Estimate passed'];
+    const from = new Date(estimate.from), to = new Date(estimate.to);
+    const end = from.toDateString() === to.toDateString() ? clock(to) : localTime(to);
+    return ['estimate', 'Est. ' + localTime(from) + (+from === +to ? '' : ' – ' + end)];
+  }
+  // Day-only values in the feed are UTC calendar dates, without a local time.
+  const day = new Date(last?.day + 'T12:00:00');
+  if (Number.isNaN(+day)) return ['none', 'No announcement'];
+  return ['none', (last.type === 'banked' ? 'Banked ' : 'Last ') + shortDay(day), last.source];
+}
+
+function initResetChecker() {
+  const toggle = document.getElementById('btn-resets');
+  const panel = document.getElementById('reset-checker');
+  const status = document.getElementById('reset-status');
+  const rows = document.getElementById('reset-rows');
+  const checked = document.getElementById('reset-checked');
+  document.getElementById('reset-credit').onclick = () => window.usageWatch.openExternal('https://theresetcompany.ai');
+  let data = {}, timer;
+
+  function render() {
+    clearTimeout(timer);
+    const now = Date.now();
+    const {feed, failed, checkedAt, nextCheck} = data;
+    const stale = failed || (nextCheck && now > nextCheck + 15000);
+    const active = feed && Object.keys(resetProviders).some(key =>
+      feed[key]?.status === 'announced' && !(Date.parse(feed[key].next) <= now));
+    toggle.classList.toggle('has-announcement', Boolean(active));
+    toggle.dataset.tip = active ? 'Reset announced' : 'Reset checker';
+    if (document.hidden) return;
+    if (active || (!panel.hidden && feed)) timer = setTimeout(render, 15000);
+    if (panel.hidden) return;
+    status.classList.toggle('stale', Boolean(stale));
+    status.textContent = stale ? (feed ? 'Cached · retrying' : 'Offline · retrying') : feed ? 'Alerts on' : 'Checking…';
+    checked.textContent = checkedAt ? 'As of ' + new Date(checkedAt).toLocaleTimeString(undefined,
+      {hour: 'numeric', minute: '2-digit'}) : '';
+    checked.title = checkedAt ? new Date(checkedAt).toLocaleString() : '';
+    if (!feed) return;
+    Object.entries(resetProviders).forEach(([key, name], index) => {
+      const entry = feed[key];
+      const [kind, label, source] = resetDisplay(entry, now);
+      let row = rows.children[index];
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'reset-row';
+        const title = document.createElement('strong');
+        title.textContent = name;
+        row.append(providerMark(key), title);
+        rows.append(row);
+      }
+      row.dataset.kind = kind;
+      const link = typeof source === 'string' && /^https:\/\//i.test(source);
+      const tag = link ? 'button' : 'span';
+      let time = row.querySelector('.reset-time');
+      if (time?.localName !== tag) {
+        time?.remove();
+        time = document.createElement(tag);
+        time.className = 'reset-time';
+        row.append(time);
+      }
+      if (link) {
+        time.type = 'button';
+        time.onclick = () => window.usageWatch.openExternal(source);
+      }
+      const text = label + (link ? ' ↗' : '');
+      if (time.textContent !== text) time.textContent = text;
+      time.title = kind === 'announced' && Date.parse(entry.next)
+        ? new Date(entry.next).toLocaleString() : kind === 'estimate' ? 'Estimated reset · unconfirmed'
+        : kind === 'none' && entry.last?.day ? 'Last reset · ' + entry.last.day + ' UTC' : '';
+    });
+    scheduleAutoFit();
+  }
+
+  toggle.onclick = () => {
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+    if (!panel.hidden) els.mainView.scrollTop = 0;
+    render();
+    scheduleAutoFit();
+  };
+  document.addEventListener('visibilitychange', render);
+  function accept(update) {
+    if (!update || (update.checkedAt || 0) < (data.checkedAt || 0)) return;
+    data = update;
+    render();
+  }
+  window.usageWatch.onResetIndex(accept);
+  return accept;
+}
+
+function closeResetChecker() {
+  if (!document.getElementById('reset-checker').hidden) document.getElementById('btn-resets').click();
+}
+
 async function init() {
+  const acceptResetIndex = initResetChecker();
   const plat = (window.usageWatch && window.usageWatch.platform) || 'win32';
   const loginLabel = document.getElementById('label-login');
   if (loginLabel) {
@@ -5164,6 +6231,7 @@ async function init() {
   }
   wireEvents();
   const initial = await window.usageWatch.getState();
+  acceptResetIndex(initial.resetIndex);
   if (plat === 'darwin') {
     if (initial.temporaryMacCopy) {
       els.checkLogin.disabled = true;
@@ -5172,7 +6240,7 @@ async function init() {
   }
   state.config = initial.config;
   state.snapshot = initial.snapshot || state.snapshot;
-  state.activity = initial.activity || initial.snapshot?.activity || {};
+  if (!lastActivityJson) state.activity = initial.activity || initial.snapshot?.activity || {};
   state.updater = initial.updater || null;
   if (state.updater?.sparkleLab) {
     els.checkLogin.disabled = true;

@@ -1,5 +1,5 @@
 //! Unified JS preload bridge shared across WebView2 (Windows), WKWebView (macOS),
-//! and WebKit2GTK (Linux). Exposes the exact 23 `window.usageWatch` methods plus
+//! and WebKit2GTK (Linux). Exposes the `window.usageWatch` IPC methods plus
 //! `platform` and frameless drag/resize gesture handling.
 
 pub const PLATFORM_NAME: &str = if cfg!(target_os = "macos") {
@@ -104,6 +104,11 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
         invoke('account:add', { providerType, accountKey }),
       renameAccount: (providerType, accountKey, alias) =>
         invoke('account:rename', { providerType, accountKey, alias }),
+      pingAccount: (providerType, accountKey) =>
+        invoke('account:ping', { providerType, accountKey }),
+      signInAccount: (providerType) =>
+        invoke('account:sign-in', { providerType }),
+      cancelSignIn: () => invoke('account:sign-in-cancel'),
       openExternal: (url) => invoke('shell:open-external', url),
       updateConfig: (patch) => invoke('config:update', patch),
       togglePin: () => invoke('window:toggle-pin'),
@@ -114,8 +119,10 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
       onConfigUpdate: (cb) => subscribe('config:updated', cb),
       onAcpUpdate: (cb) => subscribe('acp:updated', cb),
       onRefill: (cb) => subscribe('quota:refill', cb),
+      onResetIndex: (cb) => subscribe('reset:index', cb),
       onLoadingState: (cb) => subscribe('quota:loading', cb),
       onActivityUpdate: (cb) => subscribe('activity:update', cb),
+      onAuthState: (cb) => subscribe('account:auth-state', cb),
       checkForUpdates: () => invoke('updater:check'),
       applyUpdate: () => invoke('updater:apply'),
       cancelUpdate: () => invoke('updater:cancel'),

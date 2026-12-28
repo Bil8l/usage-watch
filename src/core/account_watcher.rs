@@ -33,7 +33,8 @@ impl FileFilter {
                 lower.starts_with(prefix) && lower.ends_with(suffix)
             }
             FileFilter::AuthLike => {
-                let lower = name.to_ascii_lowercase();
+                let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                let lower = base.to_ascii_lowercase();
                 if lower.ends_with(".log")
                     || lower.ends_with(".tmp")
                     || lower.ends_with(".sqlite")
@@ -155,6 +156,7 @@ fn spawn_debounce_thread(
 
 pub struct AccountWatcher {
     home_dir: PathBuf,
+    custom_home: bool,
     debouncer: Option<Arc<Debouncer>>,
     debounce_thread: Option<JoinHandle<()>>,
     watchers: Vec<DirWatcher>,
@@ -162,8 +164,10 @@ pub struct AccountWatcher {
 
 impl AccountWatcher {
     pub fn new(home_dir_opt: Option<PathBuf>) -> Self {
+        let custom_home = home_dir_opt.is_some();
         Self {
             home_dir: home_dir_opt.unwrap_or_else(home_dir),
+            custom_home,
             debouncer: None,
             debounce_thread: None,
             watchers: Vec::new(),
@@ -176,18 +180,27 @@ impl AccountWatcher {
         let debouncer = Debouncer::new();
         self.debounce_thread = spawn_debounce_thread(Arc::clone(&debouncer), on_change);
 
-        let app_data = user_config_root(None);
+        let app_data = user_config_root(self.custom_home.then_some(self.home_dir.as_path()));
 
-        let specs: Vec<(PathBuf, FileFilter, &'static str)> = vec![
+        let specs: Vec<(PathBuf, bool, FileFilter, &'static str)> = vec![
             // Codex CLI auth.json switch
             (
                 self.home_dir.join(".codex"),
+                false,
                 FileFilter::Exact("auth.json"),
+                "codex:auth",
+            ),
+            // Orca Codex multi-account profiles (%APPDATA%/orca/codex-accounts/*/home/auth.json)
+            (
+                app_data.join("orca").join("codex-accounts"),
+                true,
+                FileFilter::AuthLike,
                 "codex:auth",
             ),
             // Claude Code credentials switch
             (
                 self.home_dir.join(".claude"),
+                false,
                 FileFilter::Exact(".credentials.json"),
                 "claude:auth",
             ),
@@ -197,23 +210,27 @@ impl AccountWatcher {
                     .join(".gemini")
                     .join("antigravity")
                     .join("daemon"),
+                false,
                 FileFilter::PrefixSuffix("hub_", ".json"),
                 "antigravity:hub",
             ),
             (
                 app_data.join("Antigravity"),
+                false,
                 FileFilter::Exact("credential-user-scope"),
                 "antigravity:scope",
             ),
             // Antigravity CLI OAuth token switch
             (
                 self.home_dir.join(".gemini").join("antigravity-cli"),
+                false,
                 FileFilter::Exact("antigravity-oauth-token"),
                 "antigravity:cli",
             ),
             // T3 Code settings / provider auth/token switch (ignore logs, caches, sqlite)
             (
                 self.home_dir.join(".t3").join("userdata"),
+                false,
                 FileFilter::Exact("settings.json"),
                 "t3:settings",
             ),
@@ -223,6 +240,7 @@ impl AccountWatcher {
                     .join("userdata")
                     .join("providers")
                     .join("antigravity"),
+                false,
                 FileFilter::AuthLike,
                 "t3:antigravity",
             ),
@@ -232,17 +250,18 @@ impl AccountWatcher {
                     .join("userdata")
                     .join("providers")
                     .join("codex"),
+                false,
                 FileFilter::AuthLike,
                 "t3:codex",
             ),
         ];
 
-        for (dir, filter, reason) in specs {
+        for (dir, recursive, filter, reason) in specs {
             if !dir.is_dir() {
                 continue;
             }
             let db = Arc::clone(&debouncer);
-            if let Some(watcher) = watch_dir(dir, false, move |name| {
+            if let Some(watcher) = watch_dir(dir, recursive, move |name| {
                 if !name.is_empty() && filter.matches(name) {
                     db.trigger(reason);
                 }
@@ -290,8 +309,53 @@ mod tests {
         assert!(!FileFilter::Exact("credential-user-scope").matches("window_state.json"));
         assert!(FileFilter::AuthLike.matches("antigravity-oauth-token"));
         assert!(FileFilter::AuthLike.matches("auth.json"));
+        assert!(FileFilter::AuthLike.matches("uuid-1234\\home\\auth.json"));
+        assert!(!FileFilter::AuthLike.matches("uuid-1234\\home\\debug.log"));
         assert!(!FileFilter::AuthLike.matches("debug.log"));
         assert!(!FileFilter::AuthLike.matches("statev2.sqlite-wal"));
+    }
+
+    #[test]
+    fn watches_orca_codex_accounts_change_as_codex_auth() {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "uw_watcher_orca_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let orca_home = user_config_root(Some(&root))
+            .join("orca")
+            .join("codex-accounts")
+            .join("profile-1")
+            .join("home");
+        fs::create_dir_all(&orca_home).unwrap();
+
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+
+        let mut watcher = AccountWatcher::new(Some(root.clone()));
+        watcher.start(Arc::new(move |reason| {
+            if let Ok(mut list) = events_cb.lock() {
+                list.push(reason.to_string());
+            }
+        }));
+
+        thread::sleep(Duration::from_millis(80));
+        fs::write(orca_home.join("auth.json"), "{\"tokens\":{\"access_token\":\"abc\"}}").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !events.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        watcher.dispose();
+        let captured = events.lock().unwrap().clone();
+        assert_eq!(captured, vec!["codex:auth".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

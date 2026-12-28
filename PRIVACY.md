@@ -8,6 +8,7 @@ The default configuration enables the built-in providers. Discovery and refresh 
 
 | Integration | Local sources and activity | Connections |
 | --- | --- | --- |
+| Reset checker | The latest public feed and announcement identifiers are cached locally to prevent repeat alerts. | While Usage Watch runs, including in the tray, it checks theresetcompany.ai without credentials or account data. The site receives your IP address. |
 | Antigravity | Running applications, local service information and available account files | Local services and Google services for account, plan and quota information |
 | Claude | Claude Code CLI, local credentials, Desktop session files and OS credential storage | The installed CLI and Anthropic usage and profile services |
 | ChatGPT / Codex | Local sign-in records, usage and activity files | ChatGPT for limits, subscriptions and reset credits. Confirming a credit claim can consume a credit. |

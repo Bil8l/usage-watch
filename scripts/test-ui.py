@@ -17,7 +17,10 @@ with tempfile.TemporaryDirectory(prefix="usage-watch-smoke-") as tmp:
     if sys.platform == "darwin":
         with (work / "src/platform/macos/native_ui.m").open("ab") as out:
             out.write(b"\n" + (root / "scripts/ui-smoke.m").read_bytes())
-    with (work / "ui/app.js").open("ab") as out:
+    # Keep the test's view toggles separate from the user's saved window mode.
+    app = work / "ui/app.js"
+    app.write_bytes(app.read_bytes().replace(b"localStorage.", b"sessionStorage."))
+    with app.open("ab") as out:
         out.write(b"\n" + (root / "scripts/ui-smoke.js").read_bytes())
     subprocess.run([os.getenv("CARGO", "cargo"), "build", "--locked", "--target-dir", "target"],
                    cwd=work, check=True)

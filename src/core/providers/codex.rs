@@ -16,8 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use crate::core::account_auth::{self, parse_codex_auth_json};
 use crate::core::account_registry::AccountRegistry;
 use crate::core::providers::DiscoveredLocalAccount;
+use crate::core::session_vault::{
+    CredentialSourceKind, SessionMeta, SessionRecord, SessionSecret, SessionVault,
+};
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{
@@ -139,15 +143,100 @@ pub fn format_plan_type(plan_type: Option<&str>) -> String {
 #[derive(Clone, Debug)]
 pub struct CodexCredential {
     pub token: String,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub client_id: Option<String>,
+    pub token_uri: Option<String>,
+    pub expires_at: Option<i64>,
+    pub updated_at: Option<i64>,
     pub account_id: Option<String>,
     pub account_key: String,
     pub email: Option<String>,
     pub name: Option<String>,
     pub alias: String,
     pub source_label: String,
+    pub source_kind: CredentialSourceKind,
     pub source_path: Option<PathBuf>,
     pub is_active_account: bool,
     pub last_snapshot: Option<Json>,
+    pub has_persistent_session: bool,
+    pub session_auth_error: Option<String>,
+}
+
+impl CodexCredential {
+    fn has_refresh(&self) -> bool {
+        self.refresh_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    fn to_session_record(&self, now: i64) -> SessionRecord {
+        let has_refresh_token = self.has_refresh();
+        SessionRecord {
+            meta: SessionMeta {
+                provider_type: "codex".to_string(),
+                account_key: self.account_key.clone(),
+                email: self.email.clone(),
+                name: self.name.clone(),
+                source_kind: self.source_kind,
+                source_path: self.source_path.clone(),
+                source_label: self.source_label.clone(),
+                has_refresh_token,
+                expires_at: self.expires_at,
+                updated_at: self.updated_at.unwrap_or(now),
+                last_refresh_at: self.updated_at,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: self.token.clone(),
+                refresh_token: self.refresh_token.clone(),
+                id_token: self.id_token.clone(),
+                expires_at: self.expires_at,
+                refresh_expires_at: None,
+                client_id: self.client_id.clone(),
+                client_secret: None,
+                token_uri: self.token_uri.clone(),
+                account_id: self.account_id.clone(),
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: None,
+                raw_extra: None,
+            },
+        }
+    }
+
+    fn from_session_record(rec: &SessionRecord, is_active_account: bool, now: i64) -> Self {
+        let has_persistent =
+            rec.meta.has_refresh_token || !is_jwt_expired(&rec.secret.access_token, now);
+        Self {
+            token: rec.secret.access_token.clone(),
+            refresh_token: rec.secret.refresh_token.clone(),
+            id_token: rec.secret.id_token.clone(),
+            client_id: rec.secret.client_id.clone(),
+            token_uri: rec.secret.token_uri.clone(),
+            expires_at: rec.secret.expires_at.or(rec.meta.expires_at),
+            updated_at: Some(rec.meta.updated_at),
+            account_id: rec.secret.account_id.clone(),
+            account_key: rec.meta.account_key.clone(),
+            email: rec.meta.email.clone(),
+            name: rec.meta.name.clone(),
+            alias: String::new(),
+            source_label: if rec.meta.source_label.is_empty() {
+                "Usage Watch".to_string()
+            } else {
+                rec.meta.source_label.clone()
+            },
+            source_kind: rec.meta.source_kind,
+            source_path: rec.meta.source_path.clone(),
+            is_active_account,
+            last_snapshot: None,
+            has_persistent_session: has_persistent,
+            session_auth_error: rec.meta.auth_error.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +254,14 @@ struct RegistryUpsert {
 }
 
 pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<CodexCredential> {
+    parse_codex_auth_file_with_kind(file_path, source_label, CredentialSourceKind::ActiveCliFile)
+}
+
+fn parse_codex_auth_file_with_kind(
+    file_path: &Path,
+    source_label: &str,
+    source_kind: CredentialSourceKind,
+) -> Option<CodexCredential> {
     let sig = fs::metadata(file_path).ok().map(|m| {
         let mtime = m
             .modified()
@@ -182,6 +279,7 @@ pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<Cod
                 if *cm == mtime && *cl == len {
                     return cached.clone().map(|mut c| {
                         c.source_label = source_label.to_string();
+                        c.source_kind = source_kind;
                         c
                     });
                 }
@@ -190,62 +288,17 @@ pub fn parse_codex_auth_file(file_path: &Path, source_label: &str) -> Option<Cod
     }
 
     let parsed = read_json_safe(file_path)?;
-    if !parsed.is_object() {
-        return None;
-    }
+    let now = now_ms();
+    let rec = parse_codex_auth_json(
+        &parsed,
+        Some(file_path.to_path_buf()),
+        source_kind,
+        source_label,
+        now,
+    )?;
 
-    let token = non_empty_str(
-        parsed
-            .get("tokens")
-            .and_then(|t| t.get_str("access_token"))
-            .or_else(|| parsed.get_str("accessToken"))
-            .or_else(|| parsed.get_str("access_token")),
-    )?
-    .to_string();
-
-    let account_id = non_empty_str(
-        parsed
-            .get("tokens")
-            .and_then(|t| t.get_str("account_id"))
-            .or_else(|| parsed.get_str("accountId")),
-    )
-    .map(String::from);
-
-    let id_token = non_empty_str(
-        parsed
-            .get("tokens")
-            .and_then(|t| t.get_str("id_token"))
-            .or_else(|| parsed.get_str("idToken")),
-    );
-
-    let jwt = id_token
-        .and_then(decode_jwt_payload)
-        .or_else(|| decode_jwt_payload(&token));
-    let email = jwt
-        .as_ref()
-        .and_then(|j| non_empty_str(j.get_str("email")))
-        .map(String::from);
-    let name = jwt
-        .as_ref()
-        .and_then(|j| non_empty_str(j.get_str("name")))
-        .map(String::from);
-
-    let account_key = account_id
-        .clone()
-        .unwrap_or_else(|| format!("tok-{}", short_hash(&token, 12)));
-
-    let cred = CodexCredential {
-        token,
-        account_id,
-        account_key,
-        email,
-        name,
-        alias: String::new(),
-        source_label: source_label.to_string(),
-        source_path: Some(file_path.to_path_buf()),
-        is_active_account: true,
-        last_snapshot: None,
-    };
+    let mut cred = CodexCredential::from_session_record(&rec, true, now);
+    cred.has_persistent_session = rec.meta.has_refresh_token;
 
     if let Some((mtime, len)) = sig {
         let cache = AUTH_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -862,6 +915,9 @@ impl CodexProvider {
         let status = non_empty_str(meta.get_str("status")).unwrap_or("live");
         let status_detail = meta.get_str("statusDetail").unwrap_or("");
         let source = non_empty_str(meta.get_str("source")).unwrap_or("oauth_api");
+        let has_persistent_session = meta.get_bool("hasPersistentSession").unwrap_or(false);
+        let session_auth_error =
+            non_empty_str(meta.get_str("sessionAuthError")).map(String::from);
 
         Some(json_obj! {
             "id" => card_id,
@@ -874,6 +930,9 @@ impl CodexProvider {
             "accountLabel" => account_label,
             "accountSource" => account_source,
             "isActiveAccount" => is_active,
+            "supportsPing" => true,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error,
             "status" => status,
             "statusDetail" => status_detail,
             "fetchedAt" => fetched_at,
@@ -888,7 +947,7 @@ impl CodexProvider {
         })
     }
 
-    /// Scan local credential sources only (auth files, config, T3 Code instances, and env).
+    /// Scan local credential sources only (auth files, config, Orca Codex, T3 Code instances, and env).
     /// Does not include remembered `AccountRegistry` tokens and does not filter dismissed accounts.
     fn scan_local_credentials(&self) -> Vec<(String, CodexCredential)> {
         let mut found: Vec<(String, CodexCredential)> = Vec::new();
@@ -906,11 +965,38 @@ impl CodexProvider {
             cred.account_key = key.clone();
 
             if let Some((_, existing)) = found.iter_mut().find(|(k, _)| *k == key) {
-                if cred.is_active_account && !existing.is_active_account {
+                let should_replace = (cred.is_active_account && !existing.is_active_account)
+                    || (cred.has_refresh() && !existing.has_refresh())
+                    || (cred.source_kind == CredentialSourceKind::ActiveCliFile
+                        && existing.source_kind != CredentialSourceKind::ActiveCliFile);
+                if should_replace {
                     if cred.alias.is_empty() && !existing.alias.is_empty() {
                         cred.alias = existing.alias.clone();
                     }
+                    if cred.email.is_none() {
+                        cred.email = existing.email.clone();
+                    }
+                    if cred.name.is_none() {
+                        cred.name = existing.name.clone();
+                    }
+                    if !cred.has_refresh() && existing.has_refresh() {
+                        cred.refresh_token = existing.refresh_token.clone();
+                        cred.client_id = cred.client_id.or_else(|| existing.client_id.clone());
+                        cred.token_uri = cred.token_uri.or_else(|| existing.token_uri.clone());
+                    }
                     *existing = cred;
+                } else {
+                    let cred_has_refresh = cred.has_refresh();
+                    if existing.email.is_none() {
+                        existing.email = cred.email;
+                    }
+                    if existing.name.is_none() {
+                        existing.name = cred.name;
+                    }
+                    if !existing.has_refresh() && cred_has_refresh {
+                        existing.refresh_token = cred.refresh_token;
+                        existing.has_persistent_session = true;
+                    }
                 }
             } else {
                 found.push((key, cred));
@@ -923,6 +1009,12 @@ impl CodexProvider {
                 &mut found,
                 CodexCredential {
                     token: tok.clone(),
+                    refresh_token: None,
+                    id_token: None,
+                    client_id: None,
+                    token_uri: None,
+                    expires_at: account_auth::jwt_exp_ms(tok),
+                    updated_at: None,
                     account_id: None,
                     account_key: format!("tok-{}", short_hash(tok, 12)),
                     email: jwt
@@ -935,9 +1027,12 @@ impl CodexProvider {
                         .map(String::from),
                     alias: String::new(),
                     source_label: "Config".to_string(),
+                    source_kind: CredentialSourceKind::ExternalProfile,
                     source_path: None,
                     is_active_account: true,
                     last_snapshot: None,
+                    has_persistent_session: false,
+                    session_auth_error: None,
                 },
             );
         }
@@ -948,7 +1043,11 @@ impl CodexProvider {
             }
             let label = non_empty_str(acc.get_str("label")).unwrap_or("Custom");
             if let Some(auth_path) = non_empty_str(acc.get_str("authPath")) {
-                if let Some(parsed) = parse_codex_auth_file(Path::new(auth_path), label) {
+                if let Some(parsed) = parse_codex_auth_file_with_kind(
+                    Path::new(auth_path),
+                    label,
+                    CredentialSourceKind::ExternalProfile,
+                ) {
                     add_cred(&mut found, parsed);
                 }
             } else if let Some(tok) = non_empty_str(acc.get_str("token")) {
@@ -961,6 +1060,12 @@ impl CodexProvider {
                     &mut found,
                     CodexCredential {
                         token: tok.to_string(),
+                        refresh_token: None,
+                        id_token: None,
+                        client_id: None,
+                        token_uri: None,
+                        expires_at: account_auth::jwt_exp_ms(tok),
+                        updated_at: None,
                         account_id: acct_id,
                         account_key: acct_key,
                         email: non_empty_str(acc.get_str("email"))
@@ -976,9 +1081,12 @@ impl CodexProvider {
                             .map(String::from),
                         alias: String::new(),
                         source_label: label.to_string(),
+                        source_kind: CredentialSourceKind::ExternalProfile,
                         source_path: None,
                         is_active_account: true,
                         last_snapshot: None,
+                        has_persistent_session: false,
+                        session_auth_error: None,
                     },
                 );
             }
@@ -1004,7 +1112,7 @@ impl CodexProvider {
             (h, up, ad, la)
         };
 
-        let mut file_candidates: Vec<(PathBuf, String)> = Vec::new();
+        let mut file_candidates: Vec<(PathBuf, String, CredentialSourceKind)> = Vec::new();
         if self.home_dir.is_none() {
             if let Ok(codex_home) = std::env::var("CODEX_HOME") {
                 let trimmed = codex_home.trim();
@@ -1012,29 +1120,59 @@ impl CodexProvider {
                     file_candidates.push((
                         PathBuf::from(trimmed).join("auth.json"),
                         "Codex CLI".to_string(),
+                        CredentialSourceKind::ActiveCliFile,
                     ));
                 }
             }
         }
         file_candidates.extend([
-            (home.join(".codex").join("auth.json"), "Codex CLI".to_string()),
+            (
+                home.join(".codex").join("auth.json"),
+                "Codex CLI".to_string(),
+                CredentialSourceKind::ActiveCliFile,
+            ),
             (
                 user_profile.join(".codex").join("auth.json"),
                 "Codex CLI".to_string(),
+                CredentialSourceKind::ActiveCliFile,
             ),
             (
                 app_data.join("ChatGPT").join("auth.json"),
                 "ChatGPT".to_string(),
+                CredentialSourceKind::ExternalProfile,
             ),
             (
                 local_app.join("ChatGPT").join("auth.json"),
                 "ChatGPT".to_string(),
+                CredentialSourceKind::ExternalProfile,
             ),
             (
                 app_data.join("com.openai.chat").join("auth.json"),
                 "ChatGPT".to_string(),
+                CredentialSourceKind::ExternalProfile,
             ),
         ]);
+
+        // Scan Orca Codex multi-account profiles:
+        // Windows: %APPDATA%\orca\codex-accounts\*\home\auth.json
+        // macOS:   ~/Library/Application Support/orca/codex-accounts/*/home/auth.json
+        // Linux:   ~/.config/orca/codex-accounts/*/home/auth.json
+        let orca_codex_dir = app_data.join("orca").join("codex-accounts");
+        if let Ok(entries) = fs::read_dir(&orca_codex_dir) {
+            let mut orca_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            orca_dirs.sort();
+            for sub_dir in orca_dirs {
+                file_candidates.push((
+                    sub_dir.join("home").join("auth.json"),
+                    "Orca".to_string(),
+                    CredentialSourceKind::ExternalProfile,
+                ));
+            }
+        }
 
         // Scan T3 Code provider instances for custom CODEX_HOME or isolated codex provider dirs
         let t3_userdata = home.join(".t3").join("userdata");
@@ -1060,8 +1198,11 @@ impl CodexProvider {
                         for env_var in envs {
                             if env_var.get_str("name") == Some("CODEX_HOME") {
                                 if let Some(val) = non_empty_str(env_var.get_str("value")) {
-                                    file_candidates
-                                        .push((PathBuf::from(val).join("auth.json"), label.clone()));
+                                    file_candidates.push((
+                                        PathBuf::from(val).join("auth.json"),
+                                        label.clone(),
+                                        CredentialSourceKind::ExternalProfile,
+                                    ));
                                 }
                             }
                         }
@@ -1071,22 +1212,36 @@ impl CodexProvider {
                         .get("config")
                         .and_then(|c| non_empty_str(c.get_str("codexHome")))
                     {
-                        file_candidates
-                            .push((PathBuf::from(codex_home).join("auth.json"), label.clone()));
+                        file_candidates.push((
+                            PathBuf::from(codex_home).join("auth.json"),
+                            label.clone(),
+                            CredentialSourceKind::ExternalProfile,
+                        ));
                     }
                 }
             }
         }
 
-        // Scan ~/.t3/userdata/providers/codex/*/auth.json (and */.codex/auth.json)
+        // Scan ~/.t3/userdata/providers/codex/*/{auth.json, .codex/auth.json, shadow/auth.json}
         let t3_codex_dir = t3_userdata.join("providers").join("codex");
         if let Ok(entries) = fs::read_dir(&t3_codex_dir) {
-            for entry in entries.flatten() {
-                let sub_dir = entry.path();
-                file_candidates.push((sub_dir.join("auth.json"), "T3 Code".to_string()));
+            let mut t3_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            t3_dirs.sort();
+            for sub_dir in t3_dirs {
+                file_candidates.push((
+                    sub_dir.join("auth.json"),
+                    "T3 Code".to_string(),
+                    CredentialSourceKind::ExternalProfile,
+                ));
                 file_candidates.push((
                     sub_dir.join(".codex").join("auth.json"),
                     "T3 Code".to_string(),
+                    CredentialSourceKind::ExternalProfile,
+                ));
+                file_candidates.push((
+                    sub_dir.join("shadow").join("auth.json"),
+                    "T3 Code".to_string(),
+                    CredentialSourceKind::ExternalProfile,
                 ));
             }
         }
@@ -1094,21 +1249,31 @@ impl CodexProvider {
         // Scan ~/.codex-accounts/*/auth.json (and */.codex/auth.json)
         let codex_accts_dir = home.join(".codex-accounts");
         if let Ok(entries) = fs::read_dir(&codex_accts_dir) {
-            for entry in entries.flatten() {
+            let mut acct_entries: Vec<_> = entries.flatten().collect();
+            acct_entries.sort_by_key(|e| e.path());
+            for entry in acct_entries {
                 let sub_dir = entry.path();
                 let sub_name = entry.file_name().to_string_lossy().into_owned();
-                file_candidates.push((sub_dir.join("auth.json"), sub_name.clone()));
-                file_candidates.push((sub_dir.join(".codex").join("auth.json"), sub_name));
+                file_candidates.push((
+                    sub_dir.join("auth.json"),
+                    sub_name.clone(),
+                    CredentialSourceKind::ExternalProfile,
+                ));
+                file_candidates.push((
+                    sub_dir.join(".codex").join("auth.json"),
+                    sub_name,
+                    CredentialSourceKind::ExternalProfile,
+                ));
             }
         }
 
         let mut seen_files: HashSet<String> = HashSet::new();
-        for (file, source) in file_candidates {
+        for (file, source, kind) in file_candidates {
             let norm = normalize_path_key(&file);
             if !seen_files.insert(norm) {
                 continue;
             }
-            if let Some(parsed) = parse_codex_auth_file(&file, &source) {
+            if let Some(parsed) = parse_codex_auth_file_with_kind(&file, &source, kind) {
                 add_cred(&mut found, parsed);
             }
         }
@@ -1130,7 +1295,13 @@ impl CodexProvider {
                     &mut found,
                     CodexCredential {
                         account_key: format!("tok-{}", short_hash(&t, 12)),
-                        token: t,
+                        token: t.clone(),
+                        refresh_token: None,
+                        id_token: None,
+                        client_id: None,
+                        token_uri: None,
+                        expires_at: account_auth::jwt_exp_ms(&t),
+                        updated_at: None,
                         account_id: None,
                         email: jwt
                             .as_ref()
@@ -1142,9 +1313,12 @@ impl CodexProvider {
                             .map(String::from),
                         alias: String::new(),
                         source_label: "Env".to_string(),
+                        source_kind: CredentialSourceKind::ExternalProfile,
                         source_path: None,
                         is_active_account: true,
                         last_snapshot: None,
+                        has_persistent_session: false,
+                        session_auth_error: None,
                     },
                 );
             }
@@ -1153,12 +1327,23 @@ impl CodexProvider {
         found
     }
 
+    /// Harvest all discovered local Codex credentials into `SessionVault` without clobbering
+    /// fresher or dedicated `VaultOAuth` refresh tokens.
+    pub fn harvest_local_sessions(&self, vault: &SessionVault) {
+        let now = now_ms();
+        for (_, cred) in self.scan_local_credentials() {
+            let rec = cred.to_session_record(now);
+            let _ = vault.harvest_if_newer(rec);
+        }
+    }
+
     /// Discover currently authenticated local Codex accounts for manual rescanning.
-    /// Excludes expired JWT tokens and never relies on cached snapshots or saved registry tokens.
+    /// Excludes expired JWT tokens unless a refresh token is present, and never relies on
+    /// cached snapshots or saved registry tokens.
     pub fn discover_local_accounts(&self, now: i64) -> Vec<DiscoveredLocalAccount> {
         self.scan_local_credentials()
             .into_iter()
-            .filter(|(_, cred)| !is_jwt_expired(&cred.token, now))
+            .filter(|(_, cred)| cred.has_refresh() || !is_jwt_expired(&cred.token, now))
             .map(|(_, cred)| {
                 let label = format_account_handle(
                     cred.email.as_deref(),
@@ -1176,10 +1361,76 @@ impl CodexProvider {
             .collect()
     }
 
-    /// Scan ALL local credential sources for Codex / ChatGPT / T3 Code accounts.
+    /// Scan ALL local credential sources for Codex / ChatGPT / Orca / T3 Code accounts.
     /// Deduplicates by accountId (or token hash) so every distinct account is returned.
     pub fn discover_credentials(&self, registry: &mut AccountRegistry) -> Vec<CodexCredential> {
+        self.discover_credentials_with_vault(registry, None)
+    }
+
+    pub fn discover_credentials_with_vault(
+        &self,
+        registry: &mut AccountRegistry,
+        vault: Option<&SessionVault>,
+    ) -> Vec<CodexCredential> {
+        let now = now_ms();
         let mut found = self.scan_local_credentials();
+
+        // Merge persistent sessions from SessionVault so vaulted accounts stay live even if
+        // the user logs out or switches CLI accounts.
+        if let Some(v) = vault {
+            for rec in v.list_by_provider("codex") {
+                let account_key = rec.meta.account_key.clone();
+                let has_persistent =
+                    rec.meta.has_refresh_token || !is_jwt_expired(&rec.secret.access_token, now);
+                if let Some((_, existing)) = found.iter_mut().find(|(k, _)| *k == account_key) {
+                    let adopt_vault_tokens = (rec.secret.has_refresh_token()
+                        && !existing.has_refresh())
+                        || (rec.meta.source_kind == CredentialSourceKind::VaultOAuth
+                            && rec.meta.auth_error.is_none())
+                        || (is_jwt_expired(&existing.token, now)
+                            && !is_jwt_expired(&rec.secret.access_token, now));
+                    if adopt_vault_tokens {
+                        existing.token = rec.secret.access_token.clone();
+                        if rec.secret.refresh_token.is_some() {
+                            existing.refresh_token = rec.secret.refresh_token.clone();
+                        }
+                        if rec.secret.id_token.is_some() {
+                            existing.id_token = rec.secret.id_token.clone();
+                        }
+                        if rec.secret.expires_at.is_some() {
+                            existing.expires_at = rec.secret.expires_at;
+                        }
+                        if rec.secret.client_id.is_some() {
+                            existing.client_id = rec.secret.client_id.clone();
+                        }
+                        if rec.secret.token_uri.is_some() {
+                            existing.token_uri = rec.secret.token_uri.clone();
+                        }
+                    }
+                    if existing.email.is_none() {
+                        existing.email = rec.meta.email.clone();
+                    }
+                    if existing.name.is_none() {
+                        existing.name = rec.meta.name.clone();
+                    }
+                    if existing.account_id.is_none() {
+                        existing.account_id = rec.secret.account_id.clone();
+                    }
+                    existing.has_persistent_session = has_persistent;
+                    existing.session_auth_error = rec.meta.auth_error.clone();
+                } else {
+                    let mut cred = CodexCredential::from_session_record(&rec, false, now);
+                    if let Some(entry) = registry.get("codex", &account_key) {
+                        if let Some(alias) = non_empty_str(entry.get_str("alias")) {
+                            cred.alias = alias.to_string();
+                        }
+                        cred.last_snapshot =
+                            entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+                    }
+                    found.push((account_key, cred));
+                }
+            }
+        }
 
         // Merge remembered accounts from AccountRegistry
         let remembered = registry.list_by_provider("codex", false);
@@ -1192,6 +1443,10 @@ impl CodexProvider {
                 if let Some(alias) = non_empty_str(entry.get_str("alias")) {
                     existing.alias = alias.to_string();
                 }
+                if existing.last_snapshot.is_none() {
+                    existing.last_snapshot =
+                        entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+                }
                 continue;
             }
             if let Some(tok) = non_empty_str(entry.get_str("token")) {
@@ -1199,6 +1454,12 @@ impl CodexProvider {
                     account_key.clone(),
                     CodexCredential {
                         token: tok.to_string(),
+                        refresh_token: None,
+                        id_token: None,
+                        client_id: None,
+                        token_uri: None,
+                        expires_at: account_auth::jwt_exp_ms(tok),
+                        updated_at: None,
                         account_id: non_empty_str(entry.get_str("accountId")).map(String::from),
                         account_key,
                         email: non_empty_str(entry.get_str("email")).map(String::from),
@@ -1207,9 +1468,12 @@ impl CodexProvider {
                         source_label: non_empty_str(entry.get_str("sourceLabel"))
                             .unwrap_or("Saved")
                             .to_string(),
+                        source_kind: CredentialSourceKind::ExternalProfile,
                         source_path: None,
                         is_active_account: false,
                         last_snapshot: entry.get("lastSnapshot").filter(|v| v.is_object()).cloned(),
+                        has_persistent_session: false,
+                        session_auth_error: None,
                     },
                 ));
             }
@@ -1235,6 +1499,8 @@ impl CodexProvider {
         status_detail: &str,
         now: i64,
         subscription_details: Option<&Json>,
+        has_persistent_session: bool,
+        session_auth_error: Option<&str>,
     ) -> Option<Json> {
         let cached = read_json_safe(&paths.usage)?;
         let data = cached.get("data")?;
@@ -1265,6 +1531,8 @@ impl CodexProvider {
             "alias" => cred.alias.clone(),
             "sourceLabel" => cred.source_label.clone(),
             "isActiveAccount" => cred.is_active_account,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error.map(String::from),
             "fetchedAt" => fetched_at,
             "status" => status,
             "statusDetail" => status_detail,
@@ -1277,14 +1545,50 @@ impl CodexProvider {
         &self,
         cred: &CodexCredential,
         card_id: &str,
+        vault: Option<&SessionVault>,
         force: bool,
         now: i64,
     ) -> (Option<Json>, Option<RegistryUpsert>) {
         let paths = self.get_account_cache_paths(&cred.account_key);
-        let tok_hash = short_hash(&cred.token, 12);
+        let mut active_token = cred.token.clone();
+        let mut active_account_id = cred.account_id.clone();
+        let mut has_persistent_session = cred.has_persistent_session;
+        let mut session_auth_error = cred.session_auth_error.clone();
 
-        // Skip network calls completely for expired remembered/inactive JWTs or accounts in 401/403 backoff.
-        let jwt_expired = !cred.is_active_account && is_jwt_expired(&cred.token, now);
+        // Proactively refresh expiring/expired tokens from SessionVault before skipping or hitting network.
+        if let Some(v) = vault {
+            if v.get_meta("codex", &cred.account_key).is_some() {
+                match account_auth::ensure_fresh_token(v, "codex", &cred.account_key, false, now) {
+                    Ok(rec) => {
+                        active_token = rec.secret.access_token;
+                        if rec.secret.account_id.is_some() {
+                            active_account_id = rec.secret.account_id;
+                        }
+                        has_persistent_session =
+                            rec.meta.has_refresh_token || !is_jwt_expired(&active_token, now);
+                        session_auth_error = rec.meta.auth_error;
+                    }
+                    Err(err) => {
+                        if err.needs_reauth() {
+                            session_auth_error = Some(err.message().to_string());
+                        }
+                        if let Some(meta) = v.get_meta("codex", &cred.account_key) {
+                            has_persistent_session =
+                                meta.has_refresh_token || !is_jwt_expired(&active_token, now);
+                            if session_auth_error.is_none() {
+                                session_auth_error = meta.auth_error;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tok_hash = short_hash(&active_token, 12);
+
+        // Skip network calls completely for expired unrefreshable JWTs or accounts in 401/403 backoff.
+        let jwt_expired = is_jwt_expired(&active_token, now)
+            && (!cred.is_active_account || session_auth_error.is_some());
         let in_auth_backoff = !force
             && AUTH_FAILURE_BACKOFF
                 .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1295,11 +1599,13 @@ impl CodexProvider {
                 .unwrap_or(false);
 
         if jwt_expired || in_auth_backoff {
-            let err_msg = if cred.is_active_account {
-                "Session expired · sign in to Codex"
-            } else {
-                "Session expired · switch back to refresh"
-            };
+            let err_msg = session_auth_error
+                .as_deref()
+                .unwrap_or(if cred.is_active_account {
+                    "Session expired · sign in to Codex"
+                } else {
+                    "Session expired · switch back to refresh"
+                });
             let status = if cred.is_active_account { "error" } else { "cached" };
             if let Some(cached_card) = Self::from_cache_for_account(
                 cred,
@@ -1309,6 +1615,8 @@ impl CodexProvider {
                 err_msg,
                 now,
                 None,
+                has_persistent_session,
+                session_auth_error.as_deref(),
             ) {
                 return (Some(cached_card), None);
             }
@@ -1316,11 +1624,14 @@ impl CodexProvider {
                 let mut fallback = snap.clone();
                 fallback.set("id", Json::from(card_id));
                 fallback.set("isActiveAccount", Json::from(cred.is_active_account));
+                fallback.set("supportsPing", Json::Bool(true));
+                fallback.set("hasPersistentSession", Json::Bool(has_persistent_session));
+                fallback.set("sessionAuthError", Json::from(session_auth_error.clone()));
                 fallback.set("status", Json::from("cached"));
                 fallback.set("statusDetail", Json::from(err_msg));
                 return (Some(fallback), None);
             }
-            if !cred.is_active_account {
+            if !cred.is_active_account && cred.source_kind != CredentialSourceKind::VaultOAuth {
                 return (None, None);
             }
         }
@@ -1339,6 +1650,8 @@ impl CodexProvider {
                 &detail,
                 now,
                 None,
+                has_persistent_session,
+                session_auth_error.as_deref(),
             );
             return (card, None);
         }
@@ -1358,10 +1671,10 @@ impl CodexProvider {
                         } else {
                             None
                         };
-                        let sub_details = if !cred.token.is_empty() {
+                        let sub_details = if !active_token.is_empty() {
                             self.fetch_subscription_details(
-                                &cred.token,
-                                cred.account_id.as_deref(),
+                                &active_token,
+                                active_account_id.as_deref(),
                                 false,
                                 now,
                                 &paths.subscription,
@@ -1372,13 +1685,15 @@ impl CodexProvider {
                         };
                         let meta = json_obj! {
                             "cardId" => card_id,
-                            "accountId" => cred.account_id.clone(),
+                            "accountId" => active_account_id.clone(),
                             "accountKey" => cred.account_key.clone(),
                             "email" => cred.email.clone(),
                             "name" => cred.name.clone(),
                             "alias" => cred.alias.clone(),
                             "sourceLabel" => cred.source_label.clone(),
                             "isActiveAccount" => cred.is_active_account,
+                            "hasPersistentSession" => has_persistent_session,
+                            "sessionAuthError" => session_auth_error.clone(),
                             "fetchedAt" => fetched_at,
                             "status" => "live",
                             "source" => "oauth_api",
@@ -1396,35 +1711,65 @@ impl CodexProvider {
             }
         }
 
-        // Fetch usage + subscription concurrently for this account
-        let (res, subscription_details) = std::thread::scope(|s| {
-            let sub_handle = s.spawn(|| {
-                self.fetch_subscription_details(
-                    &cred.token,
-                    cred.account_id.as_deref(),
-                    force,
-                    now,
-                    &paths.subscription,
-                )
-            });
+        let call_usage_and_sub = |tok: &str, acct_id: Option<&str>| {
+            std::thread::scope(|s| {
+                let sub_handle = s.spawn(|| {
+                    self.fetch_subscription_details(tok, acct_id, force, now, &paths.subscription)
+                });
 
-            let headers_owned =
-                Self::build_headers(&cred.token, cred.account_id.as_deref(), &[]);
-            let header_refs: Vec<(&str, &str)> = headers_owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let usage_res = json_request(
-                "GET",
-                "https://chatgpt.com/backend-api/wham/usage",
-                &header_refs,
-                None,
-                5000,
-                true,
-            );
-            let sub_res = sub_handle.join().ok().flatten();
-            (usage_res, sub_res)
-        });
+                let headers_owned = Self::build_headers(tok, acct_id, &[]);
+                let header_refs: Vec<(&str, &str)> = headers_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let usage_res = json_request(
+                    "GET",
+                    "https://chatgpt.com/backend-api/wham/usage",
+                    &header_refs,
+                    None,
+                    5000,
+                    true,
+                );
+                let sub_res = sub_handle.join().ok().flatten();
+                (usage_res, sub_res)
+            })
+        };
+
+        // Fetch usage + subscription concurrently for this account
+        let (mut res, mut subscription_details) =
+            call_usage_and_sub(&active_token, active_account_id.as_deref());
+
+        // On 401/403 with a vault session, force-refresh once and retry.
+        if (res.status == 401 || res.status == 403) && vault.is_some() {
+            if let Some(v) = vault {
+                if v.get_meta("codex", &cred.account_key).is_some() {
+                    match account_auth::ensure_fresh_token(v, "codex", &cred.account_key, true, now)
+                    {
+                        Ok(refreshed) => {
+                            active_token = refreshed.secret.access_token;
+                            if refreshed.secret.account_id.is_some() {
+                                active_account_id = refreshed.secret.account_id;
+                            }
+                            tok_hash = short_hash(&active_token, 12);
+                            has_persistent_session = refreshed.meta.has_refresh_token
+                                || !is_jwt_expired(&active_token, now);
+                            session_auth_error = refreshed.meta.auth_error;
+                            let (retry_res, retry_sub) =
+                                call_usage_and_sub(&active_token, active_account_id.as_deref());
+                            res = retry_res;
+                            if retry_sub.is_some() {
+                                subscription_details = retry_sub;
+                            }
+                        }
+                        Err(err) => {
+                            if err.needs_reauth() {
+                                session_auth_error = Some(err.message().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if res.status == 429 {
             let retry_sec = parse_retry_after(res.header("retry-after"));
@@ -1441,6 +1786,8 @@ impl CodexProvider {
                 &detail,
                 now,
                 subscription_details.as_ref(),
+                has_persistent_session,
+                session_auth_error.as_deref(),
             );
             return (card, None);
         }
@@ -1453,9 +1800,15 @@ impl CodexProvider {
                         g.remove(&cred.account_key);
                     }
                 }
+                if let Some(v) = vault {
+                    if session_auth_error.is_some() {
+                        let _ = v.set_auth_error("codex", &cred.account_key, None);
+                    }
+                }
+
                 let cache_obj = json_obj! {
                     "fetchedAt" => now,
-                    "accountId" => cred.account_id.clone(),
+                    "accountId" => active_account_id.clone(),
                     "data" => json.clone(),
                 };
                 write_json_safe(&paths.usage, &cache_obj);
@@ -1471,8 +1824,8 @@ impl CodexProvider {
 
                 let reset_credit_details = if avail > 0.0 || applicable > 0.0 {
                     self.fetch_reset_credit_details(
-                        &cred.token,
-                        cred.account_id.as_deref(),
+                        &active_token,
+                        active_account_id.as_deref(),
                         force,
                         now,
                         &paths.reset_credits,
@@ -1485,13 +1838,15 @@ impl CodexProvider {
 
                 let meta = json_obj! {
                     "cardId" => card_id,
-                    "accountId" => cred.account_id.clone(),
+                    "accountId" => active_account_id.clone(),
                     "accountKey" => cred.account_key.clone(),
                     "email" => cred.email.clone(),
                     "name" => cred.name.clone(),
                     "alias" => cred.alias.clone(),
                     "sourceLabel" => cred.source_label.clone(),
                     "isActiveAccount" => cred.is_active_account,
+                    "hasPersistentSession" => has_persistent_session,
+                    "sessionAuthError" => Json::Null,
                     "fetchedAt" => now,
                     "status" => "live",
                     "source" => "oauth_api",
@@ -1511,7 +1866,7 @@ impl CodexProvider {
                         "email" => c.get_str("accountEmail").map(String::from),
                         "name" => cred.name.clone(),
                         "sourceLabel" => cred.source_label.clone(),
-                        "token" => cred.token.clone(),
+                        "token" => active_token.clone(),
                         "isActiveNow" => cred.is_active_account,
                         "lastSnapshot" => c.clone(),
                     };
@@ -1537,7 +1892,9 @@ impl CodexProvider {
         }
 
         let err_msg = if res.status == 401 || res.status == 403 {
-            if cred.is_active_account {
+            if let Some(ref auth_err) = session_auth_error {
+                auth_err.clone()
+            } else if cred.is_active_account {
                 "Session expired · sign in to Codex".to_string()
             } else {
                 "Session expired · switch back to refresh".to_string()
@@ -1564,6 +1921,8 @@ impl CodexProvider {
             &err_msg,
             now,
             subscription_details.as_ref(),
+            has_persistent_session,
+            session_auth_error.as_deref(),
         ) {
             return (Some(cached_card), None);
         }
@@ -1572,12 +1931,15 @@ impl CodexProvider {
             let mut fallback = snap.clone();
             fallback.set("id", Json::from(card_id));
             fallback.set("isActiveAccount", Json::from(cred.is_active_account));
+            fallback.set("supportsPing", Json::Bool(true));
+            fallback.set("hasPersistentSession", Json::Bool(has_persistent_session));
+            fallback.set("sessionAuthError", Json::from(session_auth_error.clone()));
             fallback.set("status", Json::from("cached"));
             fallback.set("statusDetail", Json::from(err_msg));
             return (Some(fallback), None);
         }
 
-        if !cred.is_active_account {
+        if !cred.is_active_account && cred.source_kind != CredentialSourceKind::VaultOAuth {
             return (None, None);
         }
 
@@ -1593,12 +1955,15 @@ impl CodexProvider {
             "providerType" => "codex",
             "name" => "ChatGPT / Codex",
             "plan" => "Codex",
-            "accountId" => cred.account_id.clone(),
+            "accountId" => active_account_id,
             "accountKey" => cred.account_key.clone(),
             "accountEmail" => cred.email.clone(),
             "accountLabel" => account_label,
             "accountSource" => if cred.source_label.is_empty() { "Codex CLI".to_string() } else { cred.source_label.clone() },
-            "isActiveAccount" => true,
+            "isActiveAccount" => cred.is_active_account,
+            "supportsPing" => true,
+            "hasPersistentSession" => has_persistent_session,
+            "sessionAuthError" => session_auth_error,
             "status" => "error",
             "statusDetail" => err_msg,
             "fetchedAt" => now,
@@ -1610,16 +1975,32 @@ impl CodexProvider {
     }
 
     pub fn fetch_all(&self, registry: &mut AccountRegistry, force: bool) -> Vec<Json> {
+        self.fetch_all_with_vault(registry, None, force)
+    }
+
+    pub fn fetch_all_with_vault(
+        &self,
+        registry: &mut AccountRegistry,
+        vault: Option<&SessionVault>,
+        force: bool,
+    ) -> Vec<Json> {
         LEGACY_CLEANED.get_or_init(|| {
             self.cleanup_legacy_unkeyed_caches();
         });
-        let mut creds = self.discover_credentials(registry);
+        if let Some(v) = vault {
+            self.harvest_local_sessions(v);
+        }
+        let mut creds = self.discover_credentials_with_vault(registry, vault);
         if creds.is_empty() {
             return Vec::new();
         }
 
-        // Active accounts first, then remembered accounts
-        creds.sort_by(|a, b| b.is_active_account.cmp(&a.is_active_account));
+        // Active accounts first, then persistent vaulted accounts, then remembered accounts
+        creds.sort_by(|a, b| {
+            b.is_active_account
+                .cmp(&a.is_active_account)
+                .then_with(|| b.has_persistent_session.cmp(&a.has_persistent_session))
+        });
 
         let now = now_ms();
         let jobs: Vec<(&CodexCredential, String)> = creds
@@ -1635,7 +2016,7 @@ impl CodexProvider {
             let handles: Vec<_> = jobs
                 .iter()
                 .map(|(cred, card_id)| {
-                    s.spawn(move || self.fetch_account_inner(cred, card_id, force, now))
+                    s.spawn(move || self.fetch_account_inner(cred, card_id, vault, force, now))
                 })
                 .collect();
             handles
@@ -1654,6 +2035,62 @@ impl CodexProvider {
             }
         }
         cards
+    }
+
+    /// Clears the target account's usage cache and forces a fresh live `/wham/usage` fetch.
+    pub fn fetch_single_account_live(
+        &self,
+        vault: &SessionVault,
+        registry: &mut AccountRegistry,
+        account_key: &str,
+    ) -> Option<Json> {
+        let key = account_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.harvest_local_sessions(vault);
+        let paths = self.get_account_cache_paths(key);
+        let _ = fs::remove_file(&paths.usage);
+        if let Some(ab) = AUTH_FAILURE_BACKOFF.get() {
+            if let Ok(mut g) = ab.lock() {
+                g.remove(key);
+            }
+        }
+
+        let mut creds = self.discover_credentials_with_vault(registry, Some(vault));
+        creds.sort_by(|a, b| {
+            b.is_active_account
+                .cmp(&a.is_active_account)
+                .then_with(|| b.has_persistent_session.cmp(&a.has_persistent_session))
+        });
+
+        let now = now_ms();
+        let (cred, card_id) = if let Some((idx, found)) = creds
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.account_key == key || c.account_id.as_deref() == Some(key))
+        {
+            let cid = make_account_card_id("codex", &found.account_key, idx == 0);
+            (found.clone(), cid)
+        } else if let Some(rec) = vault.get("codex", key) {
+            let mut c = CodexCredential::from_session_record(&rec, false, now);
+            if let Some(entry) = registry.get("codex", &c.account_key) {
+                if let Some(alias) = non_empty_str(entry.get_str("alias")) {
+                    c.alias = alias.to_string();
+                }
+                c.last_snapshot = entry.get("lastSnapshot").filter(|v| v.is_object()).cloned();
+            }
+            let cid = make_account_card_id("codex", &c.account_key, creds.is_empty());
+            (c, cid)
+        } else {
+            return None;
+        };
+
+        let (card, upsert) = self.fetch_account_inner(&cred, &card_id, Some(vault), true, now);
+        if let Some(u) = upsert {
+            registry.upsert("codex", &u.account_key, u.patch, u.now);
+        }
+        card
     }
 
     pub fn fetch(&self, registry: &mut AccountRegistry, force: bool) -> Option<Json> {
@@ -1822,6 +2259,9 @@ mod tests {
 
         let payload = CodexProvider::normalize(&data, None, None, &Json::object(), now).unwrap();
         assert_eq!(payload.get_str("plan"), Some("Go"));
+        assert_eq!(payload.get_bool("supportsPing"), Some(true));
+        assert_eq!(payload.get_bool("hasPersistentSession"), Some(false));
+        assert!(payload.get("sessionAuthError").unwrap().is_null());
         let buckets = payload.get("sections").unwrap().as_array().unwrap()[0]
             .get("buckets")
             .unwrap()
@@ -2113,6 +2553,127 @@ mod tests {
         assert!(prov.reset_credits_cache_path.exists());
         prov.cleanup_legacy_unkeyed_caches();
         assert!(!prov.reset_credits_cache_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct MockStorage;
+    impl crate::core::account_registry::TokenStorage for MockStorage {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>> {
+            Some(plaintext.as_bytes().iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn decrypt(&self, ciphertext: &[u8]) -> Option<String> {
+            let plain: Vec<u8> = ciphertext.iter().map(|b| b ^ 0x5A).collect();
+            String::from_utf8(plain).ok()
+        }
+    }
+
+    fn make_test_jwt(payload: &Json) -> String {
+        let hdr = account_auth::base64url_encode(b"{\"alg\":\"RS256\",\"typ\":\"JWT\"}");
+        let body = account_auth::base64url_encode(payload.to_string_compact().as_bytes());
+        format!("{}.{}.sig", hdr, body)
+    }
+
+    #[test]
+    fn codex_discovers_orca_t3_shadow_and_harvests_into_session_vault() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw-codex-orca-vault-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let orca_acct1 = user_config_root(Some(&tmp))
+            .join("orca")
+            .join("codex-accounts")
+            .join("uuid-1111")
+            .join("home");
+        let t3_shadow = tmp
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("codex")
+            .join("inst-1")
+            .join("shadow");
+        fs::create_dir_all(&orca_acct1).unwrap();
+        fs::create_dir_all(&t3_shadow).unwrap();
+
+        let future_exp = (now_ms() / 1000) + 7200;
+        let orca_access = make_test_jwt(&json_obj! {
+            "email" => "orca1@example.com",
+            "exp" => future_exp,
+        });
+        let orca_id = make_test_jwt(&json_obj! {
+            "email" => "orca1@example.com",
+            "name" => "Orca One",
+        });
+        let orca_auth = json_obj! {
+            "auth_mode" => "chatgpt",
+            "tokens" => json_obj! {
+                "access_token" => orca_access.clone(),
+                "refresh_token" => "rt-orca-1",
+                "id_token" => orca_id.clone(),
+                "account_id" => "acct-orca-1",
+                "oauth_provenance" => json_obj! {
+                    "issuer" => "https://auth.openai.com",
+                    "client_id" => "app_custom_client",
+                },
+            },
+            "last_refresh" => "2026-12-10T00:00:00Z",
+        };
+        write_json_safe(&orca_acct1.join("auth.json"), &orca_auth);
+
+        let shadow_access = make_test_jwt(&json_obj! {
+            "email" => "shadow@example.com",
+            "exp" => future_exp,
+        });
+        let shadow_auth = json_obj! {
+            "tokens" => json_obj! {
+                "access_token" => shadow_access,
+                "refresh_token" => "rt-shadow-1",
+                "account_id" => "acct-shadow-1",
+            },
+        };
+        write_json_safe(&t3_shadow.join("auth.json"), &shadow_auth);
+
+        let cache_dir = tmp.join("cache");
+        let vault = SessionVault::new(cache_dir.clone(), Box::new(MockStorage));
+        let mut reg = AccountRegistry::new(cache_dir.clone(), None);
+        let prov = CodexProvider::new(cache_dir, Some(tmp.clone()), None, Vec::new());
+
+        // Harvest into vault
+        prov.harvest_local_sessions(&vault);
+        let orca_rec = vault.get("codex", "acct-orca-1").expect("orca harvested");
+        assert_eq!(orca_rec.meta.source_label, "Orca");
+        assert_eq!(orca_rec.meta.source_kind, CredentialSourceKind::ExternalProfile);
+        assert_eq!(orca_rec.meta.email.as_deref(), Some("orca1@example.com"));
+        assert_eq!(orca_rec.secret.refresh_token.as_deref(), Some("rt-orca-1"));
+        assert_eq!(orca_rec.secret.id_token.as_deref(), Some(orca_id.as_str()));
+        assert_eq!(orca_rec.secret.client_id.as_deref(), Some("app_custom_client"));
+        assert_eq!(
+            orca_rec.secret.token_uri.as_deref(),
+            Some("https://auth.openai.com/oauth/token")
+        );
+        assert_eq!(orca_rec.secret.expires_at, Some(future_exp * 1000));
+
+        let shadow_rec = vault
+            .get("codex", "acct-shadow-1")
+            .expect("t3 shadow harvested");
+        assert_eq!(shadow_rec.meta.source_label, "T3 Code");
+        assert_eq!(shadow_rec.meta.source_kind, CredentialSourceKind::ExternalProfile);
+
+        // Remove local Orca file to simulate user logout/switch — vaulted session stays discovered!
+        let _ = fs::remove_file(orca_acct1.join("auth.json"));
+        let discovered = prov.discover_credentials_with_vault(&mut reg, Some(&vault));
+        let orca_cred = discovered
+            .iter()
+            .find(|c| c.account_key == "acct-orca-1")
+            .expect("vaulted orca account stays live after local logout");
+        assert!(!orca_cred.is_active_account);
+        assert!(orca_cred.has_persistent_session);
+        assert_eq!(orca_cred.refresh_token.as_deref(), Some("rt-orca-1"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

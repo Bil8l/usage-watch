@@ -47,12 +47,15 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 1. Sign in to your AI tools on this computer, then open Usage Watch.
 2. In **Settings → Accounts**, select a provider to show or hide it. Select its dot to change the color. Use **Rescan** to find a missing account.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
+4. Open **Reset checker** with the clock button to see extra provider-wide resets for Codex, Claude and Antigravity. Usage Watch checks [The Reset Index](https://theresetcompany.ai) in the background, including in the tray. New announcements trigger a desktop notification. Estimates stay silent. Personal account timers stay separate.
 
-### [New in v1.6.4](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.4)
+### [New in v1.6.6](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.6)
 
-- **Reset alerts.** Keep Usage Watch running to get a ticket below the account list when a known window resets. Windows also plays a chime and shows a notification, even with the widget hidden. Neither alert includes your account name.
-- **Saved readings.** Muted bars show the last reading after you switch accounts. The timer keeps counting down from the saved deadline. **Reset ~** means the displayed refill to 100% is an estimate until the provider confirms your balance. **N/A** means no reading is available. Sign in to that account and refresh to check.
-- **Billing reminders.** Hover over the calendar for the exact date. The day count turns amber with five days left and red with one day left.
+
+- See whether your five-hour or weekly limit ran out. The ring shows the fraction of that window left. Hover to reveal the underlying usage.
+- Antigravity preserves recent readings when Google omits quota details. Whole percentages and remaining time are easier to compare.
+- Reset celebrations now wait for a fresh reading showing restored usage after exhaustion. Routine renewals stay quiet.
+- The activity indicator keeps its latest state during quota refreshes.
 
 Press **Ctrl+R** to refresh or **Ctrl+P** to pin the widget. On Mac, use **⌘R** and **⌘P**. Find updates and release history in **Settings → About**. On v1.5.7, updates are under **Preferences**.
 

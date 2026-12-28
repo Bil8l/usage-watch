@@ -21,8 +21,15 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::core::account_auth::{
+    ensure_fresh_token, is_token_expiring, parse_antigravity_oauth_json,
+    writeback_auth_file_if_matching,
+};
 use crate::core::account_registry::AccountRegistry;
 use crate::core::providers::DiscoveredLocalAccount;
+use crate::core::session_vault::{
+    CredentialSourceKind, SessionMeta, SessionRecord, SessionSecret, SessionVault,
+};
 use crate::json::Json;
 use crate::json_obj;
 use crate::time::{now_ms, to_iso_string_json, to_timestamp_ms_json, to_timestamp_ms_str};
@@ -103,7 +110,83 @@ struct T3Account {
     email: String,
     profiles: Vec<String>,
     access_token: String,
+    refresh_token: Option<String>,
     exp_ms: i64,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    source_path: Option<PathBuf>,
+    source_kind: CredentialSourceKind,
+    source_label: String,
+}
+
+impl T3Account {
+    fn from_session_record(
+        rec: SessionRecord,
+        profiles: Vec<String>,
+    ) -> Self {
+        let exp_ms = rec.secret.expires_at.or(rec.meta.expires_at).unwrap_or(0);
+        Self {
+            email: rec.meta.account_key,
+            profiles,
+            access_token: rec.secret.access_token,
+            refresh_token: rec.secret.refresh_token,
+            exp_ms,
+            client_id: rec.secret.client_id,
+            client_secret: rec.secret.client_secret,
+            source_path: rec.meta.source_path,
+            source_kind: rec.meta.source_kind,
+            source_label: rec.meta.source_label,
+        }
+    }
+
+    fn to_session_record(&self, now: i64) -> SessionRecord {
+        let expires_at = (self.exp_ms > 0).then_some(self.exp_ms);
+        let has_refresh_token = self
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        SessionRecord {
+            meta: SessionMeta {
+                provider_type: "antigravity".to_string(),
+                account_key: self.email.clone(),
+                email: Some(self.email.clone()),
+                name: None,
+                source_kind: self.source_kind,
+                source_path: self.source_path.clone(),
+                source_label: self.source_label.clone(),
+                has_refresh_token,
+                expires_at,
+                updated_at: now,
+                last_refresh_at: None,
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: self.access_token.clone(),
+                refresh_token: self.refresh_token.clone(),
+                id_token: None,
+                expires_at,
+                refresh_expires_at: None,
+                client_id: self.client_id.clone(),
+                client_secret: self.client_secret.clone(),
+                token_uri: None,
+                account_id: None,
+                organization_id: None,
+                project_id: None,
+                scopes: Vec::new(),
+                subscription_type: None,
+                raw_extra: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DirectOAuthOutcome {
+    Hit(FetchHit),
+    Unauthorized,
+    None,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +349,15 @@ pub(crate) fn classify_load_code_assist_tier(load_json: &Json) -> LoadAssistTier
             } else if inel.get_str("reasonCode") == Some("VALIDATION_REQUIRED") {
                 "Free plan · Verify your account to continue".to_string()
             } else {
-                "Free plan · not eligible for Antigravity".to_string()
+                // An excluded tier says nothing about the active subscription.
+                // Still query quota, including zero remaining at a weekly reset.
+                return LoadAssistTier {
+                    plan_name: "Unknown".to_string(),
+                    tier_id: String::new(),
+                    is_paid: false,
+                    eligible: true,
+                    status_detail: None,
+                };
             }
         } else {
             "Free plan · no active usage quota".to_string()
@@ -456,6 +547,36 @@ pub(crate) fn assemble_t3_oauth_groups(
     }
 
     groups
+}
+
+// A partial summary can contain only Claude/GPT while Gemini is exhausted.
+fn restore_gemini_weekly(groups: &mut Vec<Json>, cache: &Json, email: &str, now: i64) {
+    let owner = cache.get("user").and_then(|u| u.get("userStatus"))
+        .and_then(|s| s.get_str("email"));
+    if !owner.is_some_and(|e| e.eq_ignore_ascii_case(email)) {
+        return;
+    }
+    let gemini = |g: &Json| g.get_str("displayName").is_some_and(is_gemini_group_name);
+    let Some(old) = cache.get("summary").and_then(|s| s.get("groups"))
+        .and_then(|g| g.as_array()).and_then(|gs| gs.iter().find(|g| gemini(g)))
+        .and_then(|g| g.get("buckets")).and_then(|b| b.as_array())
+        .and_then(|bs| bs.iter().find(|b| is_weekly_bucket(b)
+            && b.get_f64("remainingFraction").is_some_and(|v| (0.0..=1.0).contains(&v))
+            && b.get("resetTime").and_then(to_timestamp_ms_json)
+                .is_some_and(|t| t > now && t - now <= 7 * 86400000)))
+    else { return };
+    if let Some(group) = groups.iter_mut().find(|g| gemini(g)) {
+        if let Some(bs) = group.get_mut("buckets").and_then(|b| b.as_array_mut()) {
+            if !bs.iter().any(is_weekly_bucket) {
+                bs.push(old.clone());
+            }
+        }
+    } else {
+        groups.insert(0, json_obj! {
+            "displayName" => "Gemini Models",
+            "buckets" => vec![old.clone()],
+        });
+    }
 }
 
 fn default_rpc_body() -> Json {
@@ -1008,6 +1129,7 @@ impl AntigravityProvider {
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         subs.sort();
+        let now = now_ms();
 
         for sub in subs {
             let sub_dir = self.t3_root.join(&sub);
@@ -1027,20 +1149,23 @@ impl AntigravityProvider {
                 let Some(parsed) = read_json_safe(&tf) else {
                     continue;
                 };
-                let email = parsed
-                    .get_str("id_token_email")
-                    .or_else(|| parsed.get_str("email"));
-                let access_token = parsed
-                    .get("token")
-                    .and_then(|t| t.get_str("access_token"))
-                    .or_else(|| parsed.get_str("access_token"));
-                let (Some(email), Some(access_token)) = (email, access_token) else {
+                let mtime_ms = fs::metadata(&tf)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .filter(|&t| t > 0)
+                    .unwrap_or(now);
+                let Some(rec) = parse_antigravity_oauth_json(
+                    &parsed,
+                    Some(tf.clone()),
+                    CredentialSourceKind::ExternalProfile,
+                    "T3 Code",
+                    mtime_ms,
+                ) else {
                     continue;
                 };
-                if !email.contains('@') || access_token.trim().is_empty() {
-                    continue;
-                }
-                let norm_email = email.trim().to_ascii_lowercase();
+                let norm_email = rec.meta.account_key.clone();
                 // The ACP identity owns the chat. A stale usage profile may still
                 // describe the previous account after a switch.
                 if let Some(ref pe) = profile_email {
@@ -1050,29 +1175,48 @@ impl AntigravityProvider {
                 }
                 profile_email = Some(norm_email.clone());
 
-                let exp_ms = parsed
-                    .get("token")
-                    .and_then(|t| t.get("expiry").or_else(|| t.get("expiry_date")))
-                    .and_then(to_timestamp_ms_json)
-                    .unwrap_or(0);
+                let exp_ms = rec.secret.expires_at.unwrap_or(0);
+                let incoming_has_rt = rec.secret.has_refresh_token();
 
                 if let Some(&idx) = by_email.get(&norm_email) {
                     let prev = &mut accounts[idx];
                     if !prev.profiles.iter().any(|p| p == &sub) {
                         prev.profiles.push(sub.clone());
                     }
-                    if exp_ms > prev.exp_ms {
-                        prev.access_token = access_token.trim().to_string();
+                    let prev_has_rt = prev
+                        .refresh_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let should_replace = exp_ms > prev.exp_ms
+                        || (!prev_has_rt && incoming_has_rt && exp_ms >= prev.exp_ms);
+                    if should_replace {
+                        prev.access_token = rec.secret.access_token;
+                        if incoming_has_rt {
+                            prev.refresh_token = rec.secret.refresh_token;
+                        }
                         prev.exp_ms = exp_ms;
+                        if rec.secret.client_id.is_some() {
+                            prev.client_id = rec.secret.client_id;
+                        }
+                        if rec.secret.client_secret.is_some() {
+                            prev.client_secret = rec.secret.client_secret;
+                        }
+                        prev.source_path = rec.meta.source_path;
+                    } else {
+                        if !prev_has_rt && incoming_has_rt {
+                            prev.refresh_token = rec.secret.refresh_token;
+                        }
+                        if prev.client_id.is_none() && rec.secret.client_id.is_some() {
+                            prev.client_id = rec.secret.client_id;
+                        }
+                        if prev.client_secret.is_none() && rec.secret.client_secret.is_some() {
+                            prev.client_secret = rec.secret.client_secret;
+                        }
                     }
                 } else {
                     let idx = accounts.len();
-                    accounts.push(T3Account {
-                        email: norm_email.clone(),
-                        profiles: vec![sub.clone()],
-                        access_token: access_token.trim().to_string(),
-                        exp_ms,
-                    });
+                    accounts.push(T3Account::from_session_record(rec, vec![sub.clone()]));
                     by_email.insert(norm_email, idx);
                 }
             }
@@ -1290,36 +1434,23 @@ impl AntigravityProvider {
             .join(".gemini")
             .join("antigravity-cli")
             .join("antigravity-oauth-token");
-        let parse_oauth_json = |parsed: &Json| -> Option<T3Account> {
-            let email = parsed
-                .get_str("id_token_email")
-                .or_else(|| parsed.get_str("email"))
-                .map(str::trim)
-                .filter(|s| s.contains('@'))?
-                .to_ascii_lowercase();
-            let access_token = parsed
-                .get("token")
-                .and_then(|t| t.get_str("access_token"))
-                .or_else(|| parsed.get_str("access_token"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let exp_ms = parsed
-                .get("token")
-                .and_then(|t| t.get("expiry").or_else(|| t.get("expiry_date")))
-                .and_then(to_timestamp_ms_json)
-                .unwrap_or(0);
-            Some(T3Account {
-                email,
-                profiles: Vec::new(),
-                access_token,
-                exp_ms,
-            })
-        };
 
         if let Some(parsed) = read_json_safe(&tok_path) {
-            if let Some(acct) = parse_oauth_json(&parsed) {
-                return Some(acct);
+            let mtime_ms = fs::metadata(&tok_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .filter(|&t| t > 0)
+                .unwrap_or(now);
+            if let Some(rec) = parse_antigravity_oauth_json(
+                &parsed,
+                Some(tok_path),
+                CredentialSourceKind::ActiveCliFile,
+                "CLI",
+                mtime_ms,
+            ) {
+                return Some(T3Account::from_session_record(rec, Vec::new()));
             }
         }
 
@@ -1340,7 +1471,16 @@ impl AntigravityProvider {
 
         let account = read_os_generic_secret("gemini", Some("antigravity-unified"))
             .and_then(|raw| Json::parse(&raw).ok())
-            .and_then(|j| parse_oauth_json(&j));
+            .and_then(|j| {
+                parse_antigravity_oauth_json(
+                    &j,
+                    None,
+                    CredentialSourceKind::OsKeyring,
+                    "CLI",
+                    now,
+                )
+            })
+            .map(|rec| T3Account::from_session_record(rec, Vec::new()));
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(CachedUnifiedCred {
                 fetched_at: now,
@@ -1350,14 +1490,78 @@ impl AntigravityProvider {
         account
     }
 
-    fn fetch_t3_account_direct_oauth(
+    /// Harvests all discovered local Antigravity OAuth sessions (T3 Code isolated profiles
+    /// and unified `agy` CLI credentials from disk / OS Credential Manager) into `vault`
+    /// using safe non-clobbering `harvest_if_newer`.
+    pub fn harvest_local_sessions(&self, vault: &SessionVault) {
+        let now = now_ms();
+        if self.t3_root.exists() {
+            if let Ok(entries) = fs::read_dir(&self.t3_root) {
+                let mut subs: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                subs.sort();
+                for sub in subs {
+                    let sub_dir = self.t3_root.join(&sub);
+                    let mut profile_email: Option<String> = None;
+                    let tok_candidates = [
+                        sub_dir
+                            .join("antigravity-acp")
+                            .join("antigravity-oauth-token"),
+                        sub_dir
+                            .join("usage-home")
+                            .join(".gemini")
+                            .join("antigravity-cli")
+                            .join("antigravity-oauth-token"),
+                    ];
+                    for tf in tok_candidates {
+                        let Some(parsed) = read_json_safe(&tf) else {
+                            continue;
+                        };
+                        let mtime_ms = fs::metadata(&tf)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .filter(|&t| t > 0)
+                            .unwrap_or(now);
+                        let Some(rec) = parse_antigravity_oauth_json(
+                            &parsed,
+                            Some(tf),
+                            CredentialSourceKind::ExternalProfile,
+                            "T3 Code",
+                            mtime_ms,
+                        ) else {
+                            continue;
+                        };
+                        if let Some(ref pe) = profile_email {
+                            if pe != &rec.meta.account_key {
+                                continue;
+                            }
+                        }
+                        profile_email = Some(rec.meta.account_key.clone());
+                        let _ = vault.harvest_if_newer(rec);
+                    }
+                }
+            }
+        }
+
+        if let Some(cli_acct) = self.read_unified_cli_credential(false, now) {
+            let rec = cli_acct.to_session_record(now);
+            let _ = vault.harvest_if_newer(rec);
+        }
+    }
+
+    fn fetch_t3_account_direct_oauth_inner(
         &self,
         acct: &T3Account,
         force: bool,
+        allow_stale_fallback: bool,
         now: i64,
-    ) -> Option<FetchHit> {
+    ) -> DirectOAuthOutcome {
         if acct.email.is_empty() || acct.access_token.is_empty() {
-            return None;
+            return DirectOAuthOutcome::None;
         }
         let cache_file = self
             .cache_dir
@@ -1369,7 +1573,7 @@ impl AntigravityProvider {
                     (cached.get_i64("fetchedAt"), cached.get("summary"))
                 {
                     if fetched_at > 0 && (now - fetched_at) < T3_OAUTH_CACHE_MS {
-                        return Some(FetchHit {
+                        return DirectOAuthOutcome::Hit(FetchHit {
                             summary: summary.clone(),
                             user: cached.get("user").cloned().unwrap_or_else(Json::object),
                             source: "t3_oauth".to_string(),
@@ -1412,23 +1616,34 @@ impl AntigravityProvider {
             };
             let load_url = format!("https://{}/v1internal:loadCodeAssist", CLOUDCODE_HOST);
             let load_res = json_request("POST", &load_url, &headers, Some(&load_body), 4500, true);
+            if load_res.status == 401 && !allow_stale_fallback {
+                return DirectOAuthOutcome::Unauthorized;
+            }
             let load_json_opt = if load_res.ok { load_res.json() } else { None };
 
             let Some(load_json) = load_json_opt else {
-                if let Some(stale) = read_json_safe(&cache_file) {
-                    if let Some(summary) = stale.get("summary") {
-                        return Some(FetchHit {
-                            summary: summary.clone(),
-                            user: stale.get("user").cloned().unwrap_or_else(Json::object),
-                            source: "t3_oauth_cache".to_string(),
-                            fetched_at: stale.get_i64("fetchedAt"),
-                            status_detail: non_empty_str(stale.get_str("statusDetail"))
-                                .map(str::to_string)
-                                .or_else(|| Some("Cached · sign in again to refresh".to_string())),
-                        });
+                if allow_stale_fallback {
+                    if let Some(stale) = read_json_safe(&cache_file) {
+                        if let Some(summary) = stale.get("summary") {
+                            return DirectOAuthOutcome::Hit(FetchHit {
+                                summary: summary.clone(),
+                                user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                                source: "t3_oauth_cache".to_string(),
+                                fetched_at: stale.get_i64("fetchedAt"),
+                                status_detail: non_empty_str(stale.get_str("statusDetail"))
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        Some("Cached · sign in again to refresh".to_string())
+                                    }),
+                            });
+                        }
                     }
                 }
-                return None;
+                return if load_res.status == 401 {
+                    DirectOAuthOutcome::Unauthorized
+                } else {
+                    DirectOAuthOutcome::None
+                };
             };
 
             let tier = classify_load_code_assist_tier(&load_json);
@@ -1436,14 +1651,18 @@ impl AntigravityProvider {
                 .unwrap_or("aicode-consumers")
                 .to_string();
             if let Ok(mut g) = la_cache.lock() {
-                g.insert(
-                    acct.email.clone(),
-                    CachedLoadAssist {
-                        fetched_at: now,
-                        tier: tier.clone(),
-                        project: project.clone(),
-                    },
-                );
+                if tier.plan_name == "Unknown" {
+                    g.remove(&acct.email);
+                } else {
+                    g.insert(
+                        acct.email.clone(),
+                        CachedLoadAssist {
+                            fetched_at: now,
+                            tier: tier.clone(),
+                            project: project.clone(),
+                        },
+                    );
+                }
             }
             (tier, project)
         };
@@ -1471,7 +1690,7 @@ impl AntigravityProvider {
                 "statusDetail" => tier.status_detail.clone(),
             };
             write_json_safe(&cache_file, &cache_obj);
-            return Some(FetchHit {
+            return DirectOAuthOutcome::Hit(FetchHit {
                 summary,
                 user,
                 source: "t3_oauth".to_string(),
@@ -1506,6 +1725,10 @@ impl AntigravityProvider {
             )
         });
 
+        let any_401 = [&models_res, &summary_res, &quota_res]
+            .iter()
+            .any(|r| r.as_ref().is_some_and(|res| res.status == 401));
+
         let models_json = models_res
             .as_ref()
             .filter(|r| r.ok)
@@ -1519,6 +1742,26 @@ impl AntigravityProvider {
             .filter(|r| r.ok)
             .and_then(|r| r.json());
 
+        if any_401 && models_json.is_none() && summary_json.is_none() && quota_json.is_none() {
+            if !allow_stale_fallback {
+                return DirectOAuthOutcome::Unauthorized;
+            }
+            if let Some(stale) = read_json_safe(&cache_file) {
+                if let Some(summary) = stale.get("summary") {
+                    return DirectOAuthOutcome::Hit(FetchHit {
+                        summary: summary.clone(),
+                        user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                        source: "t3_oauth_cache".to_string(),
+                        fetched_at: stale.get_i64("fetchedAt"),
+                        status_detail: non_empty_str(stale.get_str("statusDetail"))
+                            .map(str::to_string)
+                            .or_else(|| Some("Cached · sign in again to refresh".to_string())),
+                    });
+                }
+            }
+            return DirectOAuthOutcome::Unauthorized;
+        }
+
         let mut groups = assemble_t3_oauth_groups(
             models_json.as_ref(),
             summary_json.as_ref(),
@@ -1527,7 +1770,7 @@ impl AntigravityProvider {
         );
 
         if groups.is_empty() {
-            if !tier.is_paid {
+            if tier.plan_name == "Free" {
                 let summary = json_obj! { "groups" => Json::array() };
                 let detail = Some("Free plan · no active usage quota".to_string());
                 let cache_obj = json_obj! {
@@ -1537,7 +1780,7 @@ impl AntigravityProvider {
                     "statusDetail" => detail.clone(),
                 };
                 write_json_safe(&cache_file, &cache_obj);
-                return Some(FetchHit {
+                return DirectOAuthOutcome::Hit(FetchHit {
                     summary,
                     user,
                     source: "t3_oauth".to_string(),
@@ -1545,7 +1788,7 @@ impl AntigravityProvider {
                     status_detail: detail,
                 });
             }
-            return None;
+            return DirectOAuthOutcome::None;
         }
 
         // Fill missing Gemini weekly via double-verified `agy` CLI check
@@ -1583,6 +1826,11 @@ impl AntigravityProvider {
             }
         }
 
+        if tier.is_paid {
+            if let Some(cache) = read_json_safe(&cache_file) {
+                restore_gemini_weekly(&mut groups, &cache, &acct.email, now);
+            }
+        }
         let summary = json_obj! { "groups" => groups };
 
         let cache_obj = json_obj! {
@@ -1592,13 +1840,188 @@ impl AntigravityProvider {
         };
         write_json_safe(&cache_file, &cache_obj);
 
-        Some(FetchHit {
+        DirectOAuthOutcome::Hit(FetchHit {
             summary,
             user,
             source: "t3_oauth".to_string(),
             fetched_at: None,
             status_detail: None,
         })
+    }
+
+    fn fetch_t3_account_direct_oauth(
+        &self,
+        acct: &T3Account,
+        force: bool,
+        now: i64,
+    ) -> Option<FetchHit> {
+        match self.fetch_t3_account_direct_oauth_inner(acct, force, true, now) {
+            DirectOAuthOutcome::Hit(hit) => Some(hit),
+            DirectOAuthOutcome::Unauthorized | DirectOAuthOutcome::None => None,
+        }
+    }
+
+    fn writeback_antigravity_source_if_needed(
+        record: &SessionRecord,
+        account_key: &str,
+        prior_access_token: Option<&str>,
+        now: i64,
+    ) {
+        if prior_access_token.is_some_and(|old| old == record.secret.access_token) {
+            return;
+        }
+        if !matches!(
+            record.meta.source_kind,
+            CredentialSourceKind::ExternalProfile | CredentialSourceKind::ActiveCliFile
+        ) {
+            return;
+        }
+        if let Some(ref source_path) = record.meta.source_path {
+            let _ = writeback_auth_file_if_matching(
+                "antigravity",
+                source_path,
+                account_key,
+                &record.secret,
+                now,
+            );
+        }
+    }
+
+    fn fetch_vaulted_account_direct_oauth(
+        &self,
+        vault: &SessionVault,
+        account_key: &str,
+        base_acct: Option<&T3Account>,
+        force: bool,
+        now: i64,
+    ) -> Option<FetchHit> {
+        let cache_file = self
+            .cache_dir
+            .join(format!("ag_oauth_{}.json", short_hash(account_key, 10)));
+
+        // Fast 45s cache hit before acquiring refresh locks or doing network I/O
+        if !force {
+            if let Some(cached) = read_json_safe(&cache_file) {
+                if let (Some(fetched_at), Some(summary)) =
+                    (cached.get_i64("fetchedAt"), cached.get("summary"))
+                {
+                    if fetched_at > 0 && (now - fetched_at) < T3_OAUTH_CACHE_MS {
+                        return Some(FetchHit {
+                            summary: summary.clone(),
+                            user: cached.get("user").cloned().unwrap_or_else(Json::object),
+                            source: "t3_oauth".to_string(),
+                            fetched_at: Some(fetched_at),
+                            status_detail: non_empty_str(cached.get_str("statusDetail"))
+                                .map(str::to_string),
+                        });
+                    }
+                }
+            }
+        }
+
+        let prior_tok = vault
+            .get("antigravity", account_key)
+            .map(|r| r.secret.access_token);
+        let profiles = base_acct
+            .map(|a| a.profiles.clone())
+            .unwrap_or_default();
+
+        let fresh_rec = match ensure_fresh_token(vault, "antigravity", account_key, false, now) {
+            Ok(rec) => {
+                Self::writeback_antigravity_source_if_needed(
+                    &rec,
+                    account_key,
+                    prior_tok.as_deref(),
+                    now,
+                );
+                Some(rec)
+            }
+            Err(_) => vault
+                .get("antigravity", account_key)
+                .filter(|r| !is_token_expiring(&r.secret, now, 0)),
+        };
+
+        let Some(rec) = fresh_rec else {
+            if let Some(stale) = read_json_safe(&cache_file) {
+                if let Some(summary) = stale.get("summary") {
+                    let err_detail = vault
+                        .get_meta("antigravity", account_key)
+                        .and_then(|m| m.auth_error)
+                        .or_else(|| {
+                            non_empty_str(stale.get_str("statusDetail")).map(str::to_string)
+                        })
+                        .or_else(|| Some("Cached · sign in again to refresh".to_string()));
+                    return Some(FetchHit {
+                        summary: summary.clone(),
+                        user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                        source: "t3_oauth_cache".to_string(),
+                        fetched_at: stale.get_i64("fetchedAt"),
+                        status_detail: err_detail,
+                    });
+                }
+            }
+            return None;
+        };
+
+        let mut acct = T3Account::from_session_record(rec.clone(), profiles.clone());
+        match self.fetch_t3_account_direct_oauth_inner(&acct, force, false, now) {
+            DirectOAuthOutcome::Hit(hit) => Some(hit),
+            DirectOAuthOutcome::Unauthorized => {
+                // Retry once with force_refresh = true on HTTP 401!
+                let prev_access = acct.access_token.clone();
+                if let Ok(refreshed) =
+                    ensure_fresh_token(vault, "antigravity", account_key, true, now)
+                {
+                    Self::writeback_antigravity_source_if_needed(
+                        &refreshed,
+                        account_key,
+                        Some(prev_access.as_str()),
+                        now,
+                    );
+                    acct = T3Account::from_session_record(refreshed, profiles);
+                    if let DirectOAuthOutcome::Hit(hit) =
+                        self.fetch_t3_account_direct_oauth_inner(&acct, true, true, now)
+                    {
+                        return Some(hit);
+                    }
+                }
+                if let Some(stale) = read_json_safe(&cache_file) {
+                    if let Some(summary) = stale.get("summary") {
+                        let err_detail = vault
+                            .get_meta("antigravity", account_key)
+                            .and_then(|m| m.auth_error)
+                            .or_else(|| {
+                                non_empty_str(stale.get_str("statusDetail")).map(str::to_string)
+                            })
+                            .or_else(|| Some("Cached · sign in again to refresh".to_string()));
+                        return Some(FetchHit {
+                            summary: summary.clone(),
+                            user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                            source: "t3_oauth_cache".to_string(),
+                            fetched_at: stale.get_i64("fetchedAt"),
+                            status_detail: err_detail,
+                        });
+                    }
+                }
+                None
+            }
+            DirectOAuthOutcome::None => {
+                if let Some(stale) = read_json_safe(&cache_file) {
+                    if let Some(summary) = stale.get("summary") {
+                        return Some(FetchHit {
+                            summary: summary.clone(),
+                            user: stale.get("user").cloned().unwrap_or_else(Json::object),
+                            source: "t3_oauth_cache".to_string(),
+                            fetched_at: stale.get_i64("fetchedAt"),
+                            status_detail: non_empty_str(stale.get_str("statusDetail"))
+                                .map(str::to_string)
+                                .or_else(|| Some("Cached · sign in again to refresh".to_string())),
+                        });
+                    }
+                }
+                None
+            }
+        }
     }
 
     pub fn get_daemon_dirs(&self) -> Vec<PathBuf> {
@@ -1794,7 +2217,15 @@ impl AntigravityProvider {
     // The IDE and CLI can use different accounts, even with unified sessions enabled.
     fn resolve_cli_account_email(&self, now: i64) -> Option<String> {
         self.read_unified_cli_credential(false, now)
-            .filter(|acct| acct.exp_ms == 0 || acct.exp_ms > now)
+            .filter(|acct| {
+                acct.exp_ms == 0
+                    || acct.exp_ms > now
+                    || acct
+                        .refresh_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+            })
             .map(|acct| acct.email)
     }
 
@@ -1867,6 +2298,28 @@ impl AntigravityProvider {
             }
             Some(row)
         });
+        // Partial responses can outlive the CLI cache. History has no reset
+        // timestamp, so show only a recent observation, explicitly as last seen.
+        let saved = saved.or_else(|| {
+            if !buckets.iter().any(|b| is_weekly_bucket(b)
+                && b.get_f64("remainingPct").is_some_and(|v| v < 1.0)
+                && b.get("resetAt").and_then(to_timestamp_ms_json).is_some_and(|t| t > now)) {
+                return None;
+            }
+            let history = read_json_safe(&self.cache_dir.join("usage_history.json"))?;
+            let key = format!("antigravity:{}:gemini-5h", short_hash(email, 8));
+            let last = history.get("buckets")?.get(&key)?.as_array()?.last()?;
+            let at = last.get_i64("t")?;
+            let rem = last.get_f64("rem")?;
+            if !(0..18000000).contains(&(now - at)) || !(0.0..=100.0).contains(&rem) {
+                return None;
+            }
+            Some(json_obj! {
+                "id" => "gemini-5h", "label" => "5h", "remainingPct" => rem,
+                "usedPct" => 100.0 - rem, "pendingSync" => true,
+                "lastVerifiedAt" => at, "windowSeconds" => 18000,
+            })
+        });
         buckets.insert(0, saved.unwrap_or_else(|| json_obj! {
             "id" => "gemini-5h",
             "label" => "5h",
@@ -1881,6 +2334,16 @@ impl AntigravityProvider {
     fn fetch_agy_cli_account(
         &self,
         email: &str,
+        force: bool,
+        now: i64,
+    ) -> Option<FetchHit> {
+        self.fetch_agy_cli_account_with_vault(email, None, force, now)
+    }
+
+    fn fetch_agy_cli_account_with_vault(
+        &self,
+        email: &str,
+        vault: Option<&SessionVault>,
         force: bool,
         now: i64,
     ) -> Option<FetchHit> {
@@ -1906,8 +2369,38 @@ impl AntigravityProvider {
         }
 
         // 1. Primary path (ZERO subprocesses!): fetch directly via Cloud Code HTTPS API using
-        //    the unified OAuth credential from OS Credential Manager / antigravity-oauth-token.
-        if let Some(cred) = self.read_unified_cli_credential(force, now) {
+        //    the unified OAuth credential from OS Credential Manager / antigravity-oauth-token
+        //    (or refreshed via `SessionVault` when available).
+        if let Some(v) = vault {
+            let norm_key = email.trim().to_ascii_lowercase();
+            let cli_cred = self
+                .read_unified_cli_credential(force, now)
+                .filter(|c| c.email.eq_ignore_ascii_case(&norm_key));
+            if v.get("antigravity", &norm_key).is_some() || cli_cred.is_some() {
+                if let Some(ref c) = cli_cred {
+                    let _ = v.harvest_if_newer(c.to_session_record(now));
+                }
+                if let Some(mut hit) = self.fetch_vaulted_account_direct_oauth(
+                    v,
+                    &norm_key,
+                    cli_cred.as_ref(),
+                    force,
+                    now,
+                ) {
+                    if hit.source == "t3_oauth" {
+                        hit.source = "agy_cli".to_string();
+                        hit.fetched_at = Some(now);
+                        let cache_obj = json_obj! {
+                            "fetchedAt" => now,
+                            "summary" => hit.summary.clone(),
+                            "user" => hit.user.clone(),
+                        };
+                        write_json_safe(&cache_file, &cache_obj);
+                        return Some(hit);
+                    }
+                }
+            }
+        } else if let Some(cred) = self.read_unified_cli_credential(force, now) {
             if cred.email.eq_ignore_ascii_case(email) && (cred.exp_ms == 0 || cred.exp_ms > now) {
                 if let Some(mut hit) = self.fetch_t3_account_direct_oauth(&cred, force, now) {
                     if hit.source == "t3_oauth" {
@@ -2588,6 +3081,7 @@ impl AntigravityProvider {
             "name" => "Antigravity",
             "plan" => plan_name,
             "paidPlan" => paid_plan,
+            "aiCreditBalance" => ai_credit_entry.map(|_| ai_credits),
             "verifiedTier" => tier_id,
             "accountId" => account_email.map(|e| e.to_ascii_lowercase()),
             "accountKey" => account_key,
@@ -2600,9 +3094,41 @@ impl AntigravityProvider {
             "statusDetail" => status_detail,
             "fetchedAt" => fetched_at,
             "source" => source,
+            "supportsPing" => true,
+            "hasPersistentSession" => false,
+            "sessionAuthError" => Json::Null,
             "subscription" => subscription,
             "sections" => sections,
         })
+    }
+
+    fn annotate_card_session_meta(card: &mut Json, vault: Option<&SessionVault>, now: i64) {
+        card.set("supportsPing", Json::Bool(true));
+        let account_key = card
+            .get_str("accountKey")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(|s| s.to_ascii_lowercase());
+        let (has_persistent, auth_err) = match (vault, account_key.as_deref()) {
+            (Some(v), Some(key)) => match v.get("antigravity", key) {
+                Some(rec) => {
+                    let usable = rec.secret.has_refresh_token()
+                        || !is_token_expiring(&rec.secret, now, 0);
+                    let has_session = usable && rec.meta.auth_error.is_none();
+                    (has_session, rec.meta.auth_error)
+                }
+                None => (
+                    false,
+                    v.get_meta("antigravity", key).and_then(|m| m.auth_error),
+                ),
+            },
+            _ => (false, None),
+        };
+        card.set("hasPersistentSession", Json::Bool(has_persistent));
+        card.set(
+            "sessionAuthError",
+            auth_err.map(Json::Str).unwrap_or(Json::Null),
+        );
     }
 
     fn record_hit(
@@ -2663,6 +3189,17 @@ impl AntigravityProvider {
         };
 
         let previous = reg_entry.as_ref().and_then(|e| e.get("lastSnapshot"));
+        if card.get_str("plan") == Some("Unknown") {
+            if let Some(old) = previous.filter(|old| {
+                old.get_bool("paidPlan") == Some(true)
+                    && old.get_str("accountKey") == Some(key.as_str())
+            }) {
+                if let Some(plan) = old.get_str("plan") {
+                    card.set("plan", Json::from(plan));
+                    card.set("paidPlan", Json::from(true));
+                }
+            }
+        }
         apply_verified_weekly_carry_forward(
             &mut card,
             &key,
@@ -2757,7 +3294,9 @@ impl AntigravityProvider {
             // Note: never spawn headless `language_server` during account discovery!
         }
 
-        // Also inspect standalone Antigravity CLI OAuth token (file or OS Credential Manager).
+        // 3. Also inspect standalone Antigravity CLI OAuth token (file or OS Credential Manager).
+        // Note: `discover_local_accounts` strictly skips expired credentials so rescanning
+        // does not offer expired local tokens when the user is signed out.
         if let Some(cli_acct) = self.read_unified_cli_credential(false, now) {
             if (cli_acct.exp_ms == 0 || cli_acct.exp_ms > now)
                 && !by_key.contains_key(&cli_acct.email)
@@ -2814,10 +3353,24 @@ impl AntigravityProvider {
         registry: &mut AccountRegistry,
         opts: &AntigravityFetchOpts,
     ) -> (Vec<Json>, HashMap<String, String>, Option<String>) {
+        self.fetch_all_with_vault(registry, None, opts)
+    }
+
+    pub fn fetch_all_with_vault(
+        &self,
+        registry: &mut AccountRegistry,
+        vault: Option<&SessionVault>,
+        opts: &AntigravityFetchOpts,
+    ) -> (Vec<Json>, HashMap<String, String>, Option<String>) {
         let now = now_ms();
         let force = opts.refresh_antigravity;
+        if let Some(v) = vault {
+            self.harvest_local_sessions(v);
+        }
         let t3_accounts = self.discover_t3_antigravity_tokens();
         let t3_emails: HashSet<String> = t3_accounts.iter().map(|a| a.email.clone()).collect();
+        let t3_by_email: HashMap<String, &T3Account> =
+            t3_accounts.iter().map(|a| (a.email.clone(), a)).collect();
 
         let mut t3_profiles_map: HashMap<String, String> = HashMap::new();
         for acct in &t3_accounts {
@@ -2839,29 +3392,31 @@ impl AntigravityProvider {
         // 1. Fast path: probe ALL live PID-verified IDE daemon hubs in parallel (up to 8).
         // Only pass forceRefresh=true on explicit user refresh so background polls don't
         // force the IDE's language server to hit Google every 30s.
-        let live_hubs = self.find_live_daemon_hubs();
-        if !live_hubs.is_empty() {
-            let hubs_slice = &live_hubs[..live_hubs.len().min(8)];
-            let results: Vec<Option<FetchHit>> = thread::scope(|s| {
-                let handles: Vec<_> = hubs_slice
-                    .iter()
-                    .map(|h| s.spawn(move || Self::query_hub(h, true, force)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().ok().flatten())
-                    .collect()
-            });
-            for hit in results.into_iter().flatten() {
-                Self::record_hit(
-                    hit,
-                    None,
-                    &t3_emails,
-                    &mut live_order,
-                    &mut live_cards_by_key,
-                    registry,
-                    now,
-                );
+        if !self.custom_home {
+            let live_hubs = self.find_live_daemon_hubs();
+            if !live_hubs.is_empty() {
+                let hubs_slice = &live_hubs[..live_hubs.len().min(8)];
+                let results: Vec<Option<FetchHit>> = thread::scope(|s| {
+                    let handles: Vec<_> = hubs_slice
+                        .iter()
+                        .map(|h| s.spawn(move || Self::query_hub(h, true, force)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().ok().flatten())
+                        .collect()
+                });
+                for hit in results.into_iter().flatten() {
+                    Self::record_hit(
+                        hit,
+                        None,
+                        &t3_emails,
+                        &mut live_order,
+                        &mut live_cards_by_key,
+                        registry,
+                        now,
+                    );
+                }
             }
         }
 
@@ -2877,7 +3432,7 @@ impl AntigravityProvider {
                         .and_then(|e| e.get_bool("dismissed"))
                         .unwrap_or(false)
             })
-            .take(6)
+            .take(12)
             .collect();
 
         if !missing_t3.is_empty() {
@@ -2885,7 +3440,16 @@ impl AntigravityProvider {
                 let handles: Vec<_> = missing_t3
                     .iter()
                     .map(|acct| {
-                        s.spawn(move || self.fetch_t3_account_direct_oauth(acct, force, now))
+                        s.spawn(move || match vault {
+                            Some(v) => self.fetch_vaulted_account_direct_oauth(
+                                v,
+                                &acct.email,
+                                Some(acct),
+                                force,
+                                now,
+                            ),
+                            None => self.fetch_t3_account_direct_oauth(acct, force, now),
+                        })
                     })
                     .collect();
                 handles
@@ -2920,9 +3484,7 @@ impl AntigravityProvider {
                     .unwrap_or(true);
             if needs_cli_fetch {
                 cli_fetched_in_poll = true;
-                if let Some(hit) =
-                    self.fetch_agy_cli_account(email, force, now)
-                {
+                if let Some(hit) = self.fetch_agy_cli_account_with_vault(email, vault, force, now) {
                     let label = if t3_emails.contains(email) {
                         Some("CLI + T3")
                     } else {
@@ -2941,8 +3503,75 @@ impl AntigravityProvider {
             }
         }
 
-        // 3. Fallback: running process inspection if no daemon hubs or T3/CLI accounts responded
-        if live_cards_by_key.is_empty() {
+        // 2c. Poll ANY remaining vaulted Antigravity accounts LIVE via Cloud Code OAuth
+        //     (instead of letting them drop to static "Inactive · switch account in IDE to refresh" cache!).
+        if let Some(v) = vault {
+            let vault_records = v.list_by_provider("antigravity");
+            let missing_vault: Vec<SessionRecord> = vault_records
+                .into_iter()
+                .filter(|rec| {
+                    let key = rec.meta.account_key.trim().to_ascii_lowercase();
+                    if key.is_empty() || key == "default" {
+                        return false;
+                    }
+                    let dismissed = registry
+                        .get("antigravity", &key)
+                        .and_then(|e| e.get_bool("dismissed"))
+                        .unwrap_or(false);
+                    if dismissed {
+                        return false;
+                    }
+                    // Skip if already live (allow replacing a cached fallback if we haven't tried vault yet)
+                    let already_live = live_cards_by_key
+                        .get(&key)
+                        .is_some_and(|c| c.get_str("status") == Some("live"));
+                    !already_live && !t3_by_email.contains_key(&key)
+                })
+                .take(16)
+                .collect();
+
+            if !missing_vault.is_empty() {
+                let vault_hits: Vec<(String, Option<FetchHit>)> = thread::scope(|s| {
+                    let handles: Vec<_> = missing_vault
+                        .iter()
+                        .map(|rec| {
+                            let key = rec.meta.account_key.trim().to_ascii_lowercase();
+                            let src_label = if !rec.meta.source_label.trim().is_empty() {
+                                rec.meta.source_label.clone()
+                            } else {
+                                "Usage Watch".to_string()
+                            };
+                            s.spawn(move || {
+                                let hit = self.fetch_vaulted_account_direct_oauth(
+                                    v, &key, None, force, now,
+                                );
+                                (src_label, hit)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|handle| handle.join().ok())
+                        .collect()
+                });
+                for (src_label, hit_opt) in vault_hits {
+                    if let Some(hit) = hit_opt {
+                        Self::record_hit(
+                            hit,
+                            Some(src_label.as_str()),
+                            &t3_emails,
+                            &mut live_order,
+                            &mut live_cards_by_key,
+                            registry,
+                            now,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: running process inspection if no daemon hubs or T3/CLI/Vault accounts responded
+        if !self.custom_home && live_cards_by_key.is_empty() {
             let procs = self.find_running_process_fallback();
             for p in procs {
                 if p.http_port.is_some() {
@@ -2963,7 +3592,8 @@ impl AntigravityProvider {
 
         // 4. Fallback: headless language server ONLY on explicit manual refresh with a 15-min
         //    cooldown (never on background polls, preventing self-triggering hub watcher loops).
-        if force
+        if !self.custom_home
+            && force
             && live_cards_by_key.is_empty()
             && (!self.get_daemon_dirs().is_empty() || self.find_language_server_binary().is_some())
         {
@@ -2997,6 +3627,7 @@ impl AntigravityProvider {
             let Some(mut final_card) = live_cards_by_key.get(key).cloned() else {
                 continue;
             };
+            self.reconcile_saved_plan(&mut final_card, key);
             self.supplement_session(
                 &mut final_card,
                 key,
@@ -3005,23 +3636,33 @@ impl AntigravityProvider {
                 force,
                 now,
             );
+            Self::annotate_card_session_meta(&mut final_card, vault, now);
             if let Some(entry) = registry.get("antigravity", key) {
                 if let Some(old) = entry.get("lastSnapshot") {
-                    restore_missing_windows(&mut final_card, old, key);
+                    restore_missing_windows(&mut final_card, old, key, now);
+                    self.track_weekly_pause(&mut final_card, old, key, now);
                 }
             }
+            let saved_session = registry.get("antigravity", key)
+                .and_then(|entry| entry.get("verifiedSession").cloned());
+            reconcile_session(&mut final_card, saved_session.as_ref(), now);
             let card_id = make_account_card_id("antigravity", key, idx == 0);
             final_card.set("id", Json::from(card_id));
 
             let is_live = final_card.get_str("status") == Some("live");
             if is_live {
-                let patch = json_obj! {
+                let mut patch = json_obj! {
                     "accountId" => final_card.get("accountId").cloned().unwrap_or(Json::Null),
                     "email" => final_card.get("accountEmail").cloned().unwrap_or(Json::Null),
                     "sourceLabel" => final_card.get("accountSource").cloned().unwrap_or(Json::Null),
                     "isActiveNow" => true,
                     "lastSnapshot" => final_card.clone(),
                 };
+                if let Some(row) = session_row(&final_card).filter(|r| {
+                    r.get_bool("pendingSync") != Some(true) && valid_session(r, now)
+                }) {
+                    patch.set("verifiedSession", row.clone());
+                }
                 registry.upsert("antigravity", key, patch, now);
             }
             cards.push(final_card);
@@ -3068,26 +3709,277 @@ impl AntigravityProvider {
 
             card.set("id", Json::from(card_id));
             card.set("providerType", Json::from("antigravity"));
-            card.set("accountKey", Json::from(acct_key));
+            card.set("accountKey", Json::from(acct_key.as_str()));
             card.set("accountEmail", Json::from(entry_email));
             card.set("accountLabel", Json::from(label));
             card.set("isActiveAccount", Json::from(false));
             card.set("status", Json::from("cached"));
-            card.set(
-                "statusDetail",
-                Json::from("Inactive · switch account in IDE to refresh"),
-            );
+            Self::annotate_card_session_meta(&mut card, vault, now);
+            reconcile_session(&mut card, entry.get("verifiedSession"), now);
+            self.track_weekly_pause(&mut card, snap, &acct_key, now);
+            let detail = card
+                .get_str("sessionAuthError")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Inactive · switch account in IDE to refresh")
+                .to_string();
+            card.set("statusDetail", Json::from(detail));
             cards.push(card);
         }
 
         (cards, t3_profiles_map, cli_email)
     }
+
+    /// Forces a fresh direct Cloud Code OAuth fetch for `account_key` (clearing its
+    /// `ag_oauth_<hash>.json` cache file first so stale responses cannot suppress live timer
+    /// detection) and applies standard Antigravity card normalization, session reconciliation,
+    /// and registry persistence.
+    pub fn fetch_single_account_live(
+        &self,
+        vault: &SessionVault,
+        registry: &mut AccountRegistry,
+        account_key: &str,
+    ) -> Option<Json> {
+        let now = now_ms();
+        let key = account_key.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "default" {
+            return None;
+        }
+
+        if vault.get("antigravity", &key).is_none() {
+            self.harvest_local_sessions(vault);
+        }
+
+        let cache_file = self
+            .cache_dir
+            .join(format!("ag_oauth_{}.json", short_hash(&key, 10)));
+        let _ = fs::remove_file(&cache_file);
+
+        let t3_accounts = self.discover_t3_antigravity_tokens();
+        let t3_emails: HashSet<String> = t3_accounts.iter().map(|a| a.email.clone()).collect();
+        let base_t3 = t3_accounts.iter().find(|a| a.email == key);
+
+        let hit = self.fetch_vaulted_account_direct_oauth(vault, &key, base_t3, true, now)?;
+        if hit.source == "t3_oauth_cache" {
+            return None;
+        }
+
+        let explicit_label = if t3_emails.contains(&key) {
+            Some("T3 Code".to_string())
+        } else {
+            vault
+                .get_meta("antigravity", &key)
+                .map(|m| m.source_label)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some("Usage Watch".to_string()))
+        };
+
+        let mut live_order: Vec<String> = Vec::new();
+        let mut live_cards_by_key: HashMap<String, Json> = HashMap::new();
+        Self::record_hit(
+            hit,
+            explicit_label.as_deref(),
+            &t3_emails,
+            &mut live_order,
+            &mut live_cards_by_key,
+            registry,
+            now,
+        );
+
+        let mut final_card = live_cards_by_key.remove(&key)?;
+        self.reconcile_saved_plan(&mut final_card, &key);
+        let cli_email = self.resolve_cli_account_email(now);
+        self.supplement_session(
+            &mut final_card,
+            &key,
+            cli_email.as_deref() == Some(key.as_str()),
+            false,
+            true,
+            now,
+        );
+        Self::annotate_card_session_meta(&mut final_card, Some(vault), now);
+        if let Some(entry) = registry.get("antigravity", &key) {
+            if let Some(old) = entry.get("lastSnapshot") {
+                restore_missing_windows(&mut final_card, old, &key, now);
+                self.track_weekly_pause(&mut final_card, old, &key, now);
+            }
+        }
+        let saved_session = registry
+            .get("antigravity", &key)
+            .and_then(|entry| entry.get("verifiedSession").cloned());
+        reconcile_session(&mut final_card, saved_session.as_ref(), now);
+
+        let existing_card_id = registry
+            .get("antigravity", &key)
+            .and_then(|e| {
+                e.get("lastSnapshot")
+                    .and_then(|s| s.get_str("id"))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                let known = registry.list_by_provider("antigravity", false);
+                let is_primary = known
+                    .first()
+                    .and_then(|e| e.get_str("accountKey"))
+                    .map(|k| k.eq_ignore_ascii_case(&key))
+                    .unwrap_or(known.is_empty());
+                make_account_card_id("antigravity", &key, is_primary)
+            });
+        final_card.set("id", Json::from(existing_card_id));
+
+        if final_card.get_str("status") == Some("live") {
+            let mut patch = json_obj! {
+                "accountId" => final_card.get("accountId").cloned().unwrap_or(Json::Null),
+                "email" => final_card.get("accountEmail").cloned().unwrap_or(Json::Null),
+                "sourceLabel" => final_card.get("accountSource").cloned().unwrap_or(Json::Null),
+                "isActiveNow" => true,
+                "lastSnapshot" => final_card.clone(),
+            };
+            if let Some(row) = session_row(&final_card)
+                .filter(|r| r.get_bool("pendingSync") != Some(true) && valid_session(r, now))
+            {
+                patch.set("verifiedSession", row.clone());
+            }
+            registry.upsert("antigravity", &key, patch, now);
+        }
+
+        Some(final_card)
+    }
+
+    fn track_weekly_pause(&self, card: &mut Json, old: &Json, key: &str, now: i64) {
+        if key == "default" || old.get_str("accountKey") != Some(key)
+            || card.get_str("accountKey") != Some(key) { return; }
+        let Some(previous) = gemini_week(old) else { return };
+        let Some(current) = gemini_week(card) else { return };
+        let Some(reset) = current.get("resetAt").and_then(to_timestamp_ms_json) else { return };
+        if reset <= now || previous.get("resetAt").and_then(to_timestamp_ms_json) != Some(reset) {
+            return;
+        }
+        let Some(rem) = current.get_f64("remainingPct") else { return };
+        let prior = previous.get_f64("remainingPct").unwrap_or(100.0);
+        let mut paused = previous.get_bool("weeklyPaused").unwrap_or(prior < 1.0);
+        // Upgrade older snapshots without treating every account at 1% as exhausted.
+        if !paused && previous.get_bool("weeklyPaused").is_none() && rem < 2.0 {
+            let id = format!("antigravity:{}:gemini-weekly", short_hash(key, 8));
+            paused = read_json_safe(&self.cache_dir.join("usage_history.json"))
+                .as_ref().and_then(|h| h.get("buckets")).and_then(|b| b.get(&id))
+                .and_then(Json::as_array).is_some_and(|samples| {
+                    samples.iter().rev().take_while(|s| {
+                        s.get_i64("t").is_some_and(|t| t <= now && t > reset - 604800000)
+                            && s.get_f64("rem").is_some_and(|r| r < 2.0)
+                    }).any(|s| s.get_f64("rem").is_some_and(|r| r < 1.0))
+                });
+        }
+        let credits_added = card.get_i64("aiCreditBalance").zip(old.get_i64("aiCreditBalance"))
+            .is_some_and(|(new, old)| new > old);
+        let live_session = card.get("sections").and_then(Json::as_array)
+            .and_then(|ss| ss.iter().find(|s| s.get_str("id") == Some("gemini-models")))
+            .and_then(|s| s.get("buckets")).and_then(Json::as_array)
+            .is_some_and(|rows| rows.iter().any(|b| is_5h_bucket(b)
+                && b.get_bool("pendingSync") != Some(true)
+                && b.get_f64("remainingPct").is_some_and(|v| v > 0.0)
+                && b.get("resetAt").and_then(to_timestamp_ms_json).is_some_and(|t| t > now)));
+        let replenished = card.get_str("status") == Some("live")
+            && (credits_added || rem == 100.0 || (live_session && rem >= 2.0 && rem > prior));
+        // Google sometimes omits the spent weekly window and returns only
+        // an idle 5h window. The carried percentage predates that response.
+        let missing_week = current.get_bool("pendingSync") == Some(true)
+            && rem.round() == 1.0 && !live_session
+            && card.get("sections").and_then(Json::as_array)
+                .and_then(|ss| ss.iter().find(|s| s.get_str("id") == Some("gemini-models")))
+                .and_then(|s| s.get("buckets")).and_then(Json::as_array)
+                .is_some_and(|rows| rows.iter().any(|b| is_5h_bucket(b)
+                    && b.get_bool("pendingSync") != Some(true)
+                    && b.get_f64("remainingPct") == Some(100.0)
+                    && b.get("resetAt").and_then(to_timestamp_ms_json).is_none()));
+        let hold = !replenished && (paused || missing_week ||
+            (rem < 1.0 && (prior >= 1.0 || rem < prior)));
+        if let Some(row) = card.get_mut("sections").and_then(Json::as_array_mut)
+            .and_then(|ss| ss.iter_mut().find(|s| s.get_str("id") == Some("gemini-models")))
+            .and_then(|s| s.get_mut("buckets")).and_then(Json::as_array_mut)
+            .and_then(|bs| bs.iter_mut().find(|b| is_weekly_bucket(b))) {
+            row.set("weeklyPaused", Json::from(hold));
+        }
+    }
 }
 
-fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
+fn gemini_week(card: &Json) -> Option<&Json> {
+    card.get("sections")?.as_array()?.iter().find(|s| s.get_str("id") == Some("gemini-models"))?
+        .get("buckets")?.as_array()?.iter().find(|b| is_weekly_bucket(b))
+}
+
+fn session_row(card: &Json) -> Option<&Json> {
+    card.get("sections")?.as_array()?.iter().find(|s| s.get_str("id") == Some("gemini-models"))?
+        .get("buckets")?.as_array()?.iter().find(|b| b.get_str("id") == Some("gemini-5h"))
+}
+
+fn valid_session(row: &Json, now: i64) -> bool {
+    session_deadline(row).is_some_and(|t| t > now && t - now <= MAX_FIVE_HOUR_RESET_AHEAD_MS)
+}
+
+fn session_deadline(row: &Json) -> Option<i64> {
+    row.get_f64("remainingPct").is_some_and(|v| (0.0..100.0).contains(&v))
+        .then(|| row.get("resetAt").and_then(to_timestamp_ms_json)).flatten()
+}
+
+fn card_is_inactive_session(card: &Json) -> bool {
+    let is_cached = card.get_str("status") == Some("cached");
+    if is_cached {
+        return true;
+    }
+    let live_vault_session = card.get_str("status") == Some("live")
+        && card.get_bool("hasPersistentSession") == Some(true);
+    if live_vault_session {
+        return false;
+    }
+    card.get_bool("isActiveAccount") == Some(false)
+}
+
+// The registry scopes verifiedSession to the provider and account. Never let a
+// resetless logout response erase it, even before the active flag changes.
+fn reconcile_session(card: &mut Json, saved: Option<&Json>, now: i64) {
+    let Some(key) = card.get_str("accountKey") else { return };
+    if key.is_empty() || key == "default" || card.get_bool("paidPlan") != Some(true)
+        || card.get_str("accountEmail").is_some_and(|e| !e.eq_ignore_ascii_case(key)) { return; }
+    let inactive = card_is_inactive_session(card);
+    let is_live = card.get_str("status") == Some("live");
+    let Some(row) = card.get_mut("sections").and_then(Json::as_array_mut)
+        .and_then(|ss| ss.iter_mut().find(|s| s.get_str("id") == Some("gemini-models")))
+        .and_then(|s| s.get_mut("buckets")).and_then(Json::as_array_mut)
+        .and_then(|bs| bs.iter_mut().find(|b| b.get_str("id") == Some("gemini-5h"))) else {return};
+    if row.get_bool("unlimited") == Some(true) { return; }
+    let pct = row.get_f64("remainingPct");
+    let full = pct == Some(100.0);
+    let reset = row.get("resetAt").and_then(to_timestamp_ms_json);
+    if let Some(prev) = saved.filter(|r| valid_session(r, now)) {
+        let prev_reset = prev.get("resetAt").and_then(to_timestamp_ms_json);
+        let live_new_window = is_live && reset.is_some() && reset != prev_reset;
+        if !live_new_window && (pct.is_none() || (full && (inactive || reset.is_none() || reset == prev_reset))) {
+            *row = prev.clone();
+            row.set("pendingSync", Json::from(true));
+            return;
+        }
+    }
+    // Preserve the elapsed timestamp for the UI's estimated refill across polls.
+    if inactive && reset.is_none() && (full || pct.is_none()) {
+        if let Some(prev) = saved.filter(|r| session_deadline(r).is_some_and(|t| t > 0 && t <= now)) {
+            *row = prev.clone();
+            row.set("pendingSync", Json::from(true));
+            return;
+        }
+    }
+    if full && inactive && reset.is_none() {
+        row.set("remainingPct", Json::Null);
+        row.set("usedPct", Json::Null);
+        row.set("pendingSync", Json::from(true));
+    }
+}
+
+fn restore_missing_windows(card: &mut Json, old: &Json, key: &str, now: i64) {
     if key == "default" || old.get_str("accountKey") != Some(key)
         || old.get_str("accountEmail").is_some_and(|e| !e.eq_ignore_ascii_case(key))
         || card.get_bool("paidPlan") != Some(true) { return; }
+    let inactive = card_is_inactive_session(card);
     let Some(previous) = old.get("sections").and_then(Json::as_array) else { return };
     let Some(sections) = card.get_mut("sections").and_then(Json::as_array_mut) else { return };
     for section in sections {
@@ -3095,11 +3987,20 @@ fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
             .and_then(|s| s.get("buckets")).and_then(Json::as_array) else { continue };
         let Some(buckets) = section.get_mut("buckets").and_then(Json::as_array_mut) else { continue };
         for bucket in buckets {
-            if bucket.get_bool("pendingSync") != Some(true) { continue; }
+            // An alternate model can report full quota when the signed-in session disappears.
+            let fallback_full = (inactive || bucket.get("resetAt").and_then(to_timestamp_ms_json).is_none())
+                && bucket.get_i64("windowSeconds") == Some(18000)
+                && bucket.get_f64("remainingPct") == Some(100.0);
+            let pending = bucket.get_bool("pendingSync") == Some(true);
+            if !pending && !fallback_full { continue; }
             let Some(saved) = rows.iter().find(|r| r.get_str("id") == bucket.get_str("id")
                 && r.get_f64("remainingPct").is_some()) else { continue };
+            let preserve_session = fallback_full
+                && saved.get_f64("remainingPct").is_some_and(|pct| pct < 100.0)
+                && saved.get("resetAt").and_then(to_timestamp_ms_json).is_some_and(|t| t > now);
+            if !pending && !preserve_session { continue; }
             let verified = saved.get_i64("lastVerifiedAt").or_else(|| old.get_i64("fetchedAt"));
-            if bucket.get_f64("remainingPct").is_some() && bucket.get_i64("lastVerifiedAt") >= verified { continue; }
+            if !preserve_session && bucket.get_f64("remainingPct").is_some() && bucket.get_i64("lastVerifiedAt") >= verified { continue; }
             *bucket = saved.clone();
             bucket.set("pendingSync", Json::from(true));
             if let Some(at) = verified {
@@ -3111,6 +4012,82 @@ fn restore_missing_windows(card: &mut Json, old: &Json, key: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_week_near_one_percent_needs_idle_session() {
+        let provider = AntigravityProvider::new(PathBuf::new(), None);
+        let now = 1797696000000i64;
+        for (pending, session, expected) in [(true, 100, true), (false, 100, false), (true, 70, false)] {
+            let mut card = json_obj! {
+                "accountKey" => "test", "status" => "live",
+                "sections" => vec![json_obj! {
+                    "id" => "gemini-models",
+                    "buckets" => vec![
+                        json_obj! { "id" => "gemini-5h", "remainingPct" => session },
+                        json_obj! { "id" => "gemini-weekly", "remainingPct" => 1.1,
+                            "resetAt" => now + 60000, "pendingSync" => pending, "weeklyPaused" => false }
+                    ],
+                }],
+            };
+            let old = card.clone();
+            provider.track_weekly_pause(&mut card, &old, "test", now);
+            assert_eq!(gemini_week(&card).unwrap().get_bool("weeklyPaused"), Some(expected));
+        }
+    }
+
+    #[test]
+    fn weekly_pause_survives_noise_but_not_refill_or_new_window() {
+        let now = 1797696000000i64;
+        let provider = AntigravityProvider::new(PathBuf::new(), None);
+        let key = "test@example.org";
+        let sample = |rem: f64, reset: i64, credits: i64| json_obj! {
+            "accountKey" => key, "status" => "live", "aiCreditBalance" => credits,
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-weekly", "remainingPct" => rem, "resetAt" => reset,
+                }],
+            }],
+        };
+        let reset = now + 60000;
+        let mut old = sample(0.3, reset, 0);
+        for rem in [0.7, 1.0, 1.1, 0.9, 1.0] {
+            let mut card = sample(rem, reset, 0);
+            provider.track_weekly_pause(&mut card, &old, key, now);
+            let row = gemini_week(&card).unwrap();
+            assert_eq!(row.get_bool("weeklyPaused"), Some(true));
+            assert_eq!(row.get_f64("remainingPct"), Some(rem));
+            old = card;
+        }
+        for mut card in [sample(1.0, reset, 20), sample(100.0, reset, 0),
+                         sample(70.0, reset + 604800000, 0)] {
+            provider.track_weekly_pause(&mut card, &old, key, now);
+            assert_ne!(gemini_week(&card).unwrap().get_bool("weeklyPaused"), Some(true));
+        }
+    }
+
+    #[test]
+    fn partial_summary_keeps_only_matching_unexpired_weekly() {
+        let now = 1797696000000i64;
+        let cache = json_obj! {
+            "user" => json_obj! { "userStatus" => json_obj! { "email" => "a@example.org" } },
+            "summary" => json_obj! { "groups" => vec![json_obj! {
+                "displayName" => "Gemini Models",
+                "buckets" => vec![json_obj! {
+                    "bucketId" => "gemini-weekly", "remainingFraction" => 0.003,
+                    "resetTime" => now + 60000,
+                }],
+            }] },
+        };
+        let mut groups = vec![json_obj! { "displayName" => "Claude and GPT models" }];
+        restore_gemini_weekly(&mut groups, &cache, "b@example.org", now);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now + 60000);
+        assert_eq!(groups.len(), 1);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now);
+        restore_gemini_weekly(&mut groups, &cache, "a@example.org", now);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].get("buckets").unwrap().as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn saved_session_survives_partial_poll_only_for_matching_account() {
         let mut card = json_obj! { "paidPlan" => true, "sections" => vec![json_obj! {
@@ -3124,12 +4101,59 @@ mod tests {
             }]
         }] };
         let blank = card.clone();
-        restore_missing_windows(&mut card, &old, "bob");
+        restore_missing_windows(&mut card, &old, "bob", 0);
         assert_eq!(card, blank);
-        restore_missing_windows(&mut card, &old, "alice");
+        restore_missing_windows(&mut card, &old, "alice", 0);
         let row = &card.get("sections").unwrap().as_array().unwrap()[0].get("buckets").unwrap().as_array().unwrap()[0];
         assert_eq!(row.get_i64("remainingPct"), Some(42));
         assert_eq!(row.get_str("resetAt"), Some("2026-12-18T00:00:00Z"));
+    }
+
+    #[test]
+    fn logout_cannot_refill_an_unexpired_session() {
+        let now = 1800000000000_i64;
+        let sample = |pct: i64, active: bool| json_obj! {
+            "accountKey" => "alice", "paidPlan" => true, "isActiveAccount" => active,
+            "sections" => vec![json_obj! { "id" => "gemini-models", "buckets" => vec![
+                json_obj! { "id" => "gemini-5h", "windowSeconds" => 18000,
+                    "remainingPct" => pct, "resetAt" => format_iso_utc(now + 60000) }
+            ] }]
+        };
+        let old = sample(0, true);
+        for (active, key, at, expected) in [(false, "alice", now, 0), (true, "alice", now, 100),
+            (false, "bob", now, 100), (false, "alice", now + 60000, 100)] {
+            let mut card = sample(100, active);
+            restore_missing_windows(&mut card, &old, key, at);
+            let row = &card.get("sections").unwrap().as_array().unwrap()[0]
+                .get("buckets").unwrap().as_array().unwrap()[0];
+            assert_eq!(row.get_i64("remainingPct"), Some(expected));
+            assert_eq!(row.get_bool("pendingSync").unwrap_or(false), expected == 0);
+        }
+    }
+
+    #[test]
+    fn logout_active_then_cached_then_missing_keeps_deadline() {
+        let now = 1800000000000_i64;
+        let saved = json_obj! { "id" => "gemini-5h", "windowSeconds" => 18000,
+            "remainingPct" => 0, "resetAt" => format_iso_utc(now + 60000) };
+        let sample = |active: bool, pct: Option<i64>| json_obj! {
+            "accountKey" => "alice", "paidPlan" => true, "isActiveAccount" => active,
+            "sections" => vec![json_obj! { "id" => "gemini-models", "buckets" => vec![
+                json_obj! { "id" => "gemini-5h", "windowSeconds" => 18000, "remainingPct" => pct }
+            ] }]
+        };
+        for (active, pct) in [(true, Some(100)), (false, Some(100)), (false, None)] {
+            let mut card = sample(active, pct);
+            reconcile_session(&mut card, Some(&saved), now);
+            let row = session_row(&card).unwrap();
+            assert_eq!(row.get_i64("remainingPct"), Some(0));
+            assert_eq!(row.get("resetAt"), saved.get("resetAt"));
+        }
+        let mut expired = sample(false, Some(100));
+        reconcile_session(&mut expired, Some(&saved), now + 60000);
+        let row = session_row(&expired).unwrap();
+        assert_eq!(row.get_str("resetAt"), saved.get_str("resetAt"));
+        assert_eq!(row.get_bool("pendingSync"), Some(true));
     }
 
     use super::*;
@@ -3557,6 +4581,12 @@ mod tests {
             t_inel.status_detail.as_deref(),
             Some("Free plan · Verify your account to continue")
         );
+        let excluded = classify_load_code_assist_tier(&json_obj! {
+            "ineligibleTiers" => vec![json_obj! { "tierId" => "free-tier" }]
+        });
+        assert!(excluded.eligible);
+        assert!(excluded.tier_id.is_empty());
+        assert_eq!(excluded.plan_name, "Unknown");
 
         // Empty loadCodeAssist payload must never default to Pro
         let empty_load = json_obj! { "isWorkspaceUser" => false };
@@ -3853,5 +4883,446 @@ mod tests {
         assert!(hub_port_might_be_listening(57305, &listening));
         assert!(hub_port_might_be_listening(11679, &listening)); // httpsPort = httpPort - 1
         assert!(!hub_port_might_be_listening(40000, &listening));
+    }
+
+    struct XorTestStorage;
+    impl crate::core::account_registry::TokenStorage for XorTestStorage {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn encrypt(&self, plaintext: &str) -> Option<Vec<u8>> {
+            Some(plaintext.bytes().map(|b| b ^ 0x5A).collect())
+        }
+        fn decrypt(&self, ciphertext: &[u8]) -> Option<String> {
+            String::from_utf8(ciphertext.iter().map(|b| b ^ 0x5A).collect()).ok()
+        }
+    }
+
+    #[test]
+    fn harvests_t3_and_unified_cli_oauth_sessions_with_refresh_and_client_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "uw-ag-harvest-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let home = dir.join("home");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let acp_tok = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("profile_1")
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token");
+        write_json_safe(
+            &acp_tok,
+            &json_obj! {
+                "token" => json_obj! {
+                    "access_token" => "ya29.t3-access",
+                    "refresh_token" => "1//t3-refresh",
+                    "expiry" => "2099-05-01T00:00:00Z",
+                },
+                "client_id" => "t3-client-id",
+                "client_secret" => "t3-client-secret",
+                "id_token_email" => "T3User@Example.com",
+            },
+        );
+
+        // Stale usage-home for a different email inside the same T3 profile must NOT be harvested
+        let stale_usage_tok = home
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("profile_1")
+            .join("usage-home")
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        write_json_safe(
+            &stale_usage_tok,
+            &json_obj! {
+                "token" => json_obj! {
+                    "access_token" => "ya29.stale-other",
+                    "refresh_token" => "1//stale-other",
+                    "expiry" => "2099-06-01T00:00:00Z",
+                },
+                "id_token_email" => "other@example.com",
+            },
+        );
+
+        let cli_tok = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        write_json_safe(
+            &cli_tok,
+            &json_obj! {
+                "token" => json_obj! {
+                    "access_token" => "ya29.cli-access",
+                    "refresh_token" => "1//cli-refresh",
+                    "expiry" => "2099-07-01T00:00:00Z",
+                },
+                "id_token_email" => "CliUser@Example.com",
+            },
+        );
+
+        let provider = AntigravityProvider::new(cache.clone(), Some(home.clone()));
+        let t3_list = provider.discover_t3_antigravity_tokens();
+        assert_eq!(t3_list.len(), 1);
+        assert_eq!(t3_list[0].email, "t3user@example.com");
+        assert_eq!(t3_list[0].refresh_token.as_deref(), Some("1//t3-refresh"));
+        assert_eq!(t3_list[0].client_id.as_deref(), Some("t3-client-id"));
+        assert_eq!(t3_list[0].client_secret.as_deref(), Some("t3-client-secret"));
+        assert_eq!(t3_list[0].source_path.as_deref(), Some(acp_tok.as_path()));
+
+        let vault = SessionVault::new(cache.clone(), Box::new(XorTestStorage));
+        provider.harvest_local_sessions(&vault);
+
+        let rec_t3 = vault
+            .get("antigravity", "t3user@example.com")
+            .expect("t3 account harvested");
+        assert_eq!(rec_t3.secret.access_token, "ya29.t3-access");
+        assert_eq!(rec_t3.secret.refresh_token.as_deref(), Some("1//t3-refresh"));
+        assert_eq!(rec_t3.secret.client_id.as_deref(), Some("t3-client-id"));
+        assert_eq!(
+            rec_t3.secret.client_secret.as_deref(),
+            Some("t3-client-secret")
+        );
+        assert_eq!(rec_t3.meta.source_kind, CredentialSourceKind::ExternalProfile);
+        assert_eq!(rec_t3.meta.source_path.as_deref(), Some(acp_tok.as_path()));
+        assert!(vault.get("antigravity", "other@example.com").is_none());
+
+        let rec_cli = vault
+            .get("antigravity", "cliuser@example.com")
+            .expect("cli account harvested");
+        assert_eq!(rec_cli.secret.access_token, "ya29.cli-access");
+        assert_eq!(
+            rec_cli.secret.refresh_token.as_deref(),
+            Some("1//cli-refresh")
+        );
+        assert_eq!(rec_cli.meta.source_kind, CredentialSourceKind::ActiveCliFile);
+        assert_eq!(rec_cli.meta.source_path.as_deref(), Some(cli_tok.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_all_with_vault_merges_vaulted_live_accounts_and_sets_ping_session_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "uw-ag-vault-live-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let home = dir.join("home");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let now = now_ms();
+        let vaulted_email = "vaulted@example.com";
+        let ide_only_email = "ideonly@example.com";
+
+        let vault = SessionVault::new(cache.clone(), Box::new(XorTestStorage));
+        assert!(vault.upsert(SessionRecord {
+            meta: SessionMeta {
+                provider_type: "antigravity".to_string(),
+                account_key: vaulted_email.to_string(),
+                email: Some(vaulted_email.to_string()),
+                name: Some("Vaulted User".to_string()),
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(now + 3_600_000),
+                updated_at: now,
+                last_refresh_at: Some(now),
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "ya29.vaulted-live".to_string(),
+                refresh_token: Some("1//vaulted-rt".to_string()),
+                expires_at: Some(now + 3_600_000),
+                ..SessionSecret::default()
+            },
+        }));
+
+        // Populate fresh ag_oauth_<hash>.json cache for vaulted@example.com so no live Google
+        // HTTPS calls are needed during unit tests while exercising the full vaulted live path.
+        let oauth_cache = cache.join(format!("ag_oauth_{}.json", short_hash(vaulted_email, 10)));
+        let reset_iso = format_iso_utc(now + 4 * 3_600_000);
+        let weekly_iso = format_iso_utc(now + 5 * 86_400_000);
+        write_json_safe(
+            &oauth_cache,
+            &json_obj! {
+                "fetchedAt" => now - 2_000,
+                "summary" => json_obj! {
+                    "groups" => vec![json_obj! {
+                        "displayName" => "Gemini Models",
+                        "buckets" => vec![
+                            json_obj! {
+                                "bucketId" => "gemini-5h",
+                                "displayName" => "Five Hour Limit Remaining",
+                                "remainingFraction" => 0.88,
+                                "resetTime" => reset_iso.clone(),
+                            },
+                            json_obj! {
+                                "bucketId" => "gemini-weekly",
+                                "displayName" => "Weekly Limit Remaining",
+                                "remainingFraction" => 0.75,
+                                "resetTime" => weekly_iso,
+                            },
+                        ],
+                    }],
+                },
+                "user" => json_obj! {
+                    "userStatus" => json_obj! {
+                        "email" => vaulted_email,
+                        "planStatus" => json_obj! { "planInfo" => json_obj! { "planName" => "Pro" } },
+                        "userTier" => json_obj! { "id" => "g1-pro-tier" },
+                    }
+                },
+            },
+        );
+
+        // Remember BOTH accounts in AccountRegistry (simulating previously signed-in IDE sessions).
+        let mut reg = AccountRegistry::new(cache.clone(), None);
+        let make_remembered_snap = |email: &str| {
+            json_obj! {
+                "id" => format!("antigravity:{}", short_hash(email, 8)),
+                "providerType" => "antigravity",
+                "name" => "Antigravity",
+                "plan" => "Pro",
+                "paidPlan" => true,
+                "accountKey" => email,
+                "accountEmail" => email,
+                "accountLabel" => email,
+                "status" => "live",
+                "sections" => vec![json_obj! {
+                    "id" => "gemini-models",
+                    "label" => "Gemini Models",
+                    "buckets" => vec![json_obj! {
+                        "id" => "gemini-weekly",
+                        "label" => "Weekly",
+                        "remainingPct" => 50.0,
+                        "usedPct" => 50.0,
+                    }],
+                }],
+            }
+        };
+        reg.upsert(
+            "antigravity",
+            vaulted_email,
+            json_obj! {
+                "email" => vaulted_email,
+                "lastSnapshot" => make_remembered_snap(vaulted_email),
+            },
+            now - 60_000,
+        );
+        reg.upsert(
+            "antigravity",
+            ide_only_email,
+            json_obj! {
+                "email" => ide_only_email,
+                "lastSnapshot" => make_remembered_snap(ide_only_email),
+            },
+            now - 60_000,
+        );
+
+        let provider = AntigravityProvider::new(cache.clone(), Some(home));
+        let (cards, _, _) = provider.fetch_all_with_vault(
+            &mut reg,
+            Some(&vault),
+            &AntigravityFetchOpts::default(),
+        );
+
+        assert_eq!(cards.len(), 2);
+        let v_card = cards
+            .iter()
+            .find(|c| c.get_str("accountKey") == Some(vaulted_email))
+            .expect("vaulted card");
+        assert_eq!(v_card.get_str("status"), Some("live"));
+        assert_ne!(
+            v_card.get_str("statusDetail"),
+            Some("Inactive · switch account in IDE to refresh")
+        );
+        assert_eq!(v_card.get_bool("supportsPing"), Some(true));
+        assert_eq!(v_card.get_bool("hasPersistentSession"), Some(true));
+        assert!(v_card.get("sessionAuthError").unwrap().is_null());
+
+        let ide_card = cards
+            .iter()
+            .find(|c| c.get_str("accountKey") == Some(ide_only_email))
+            .expect("ide-only remembered card");
+        assert_eq!(ide_card.get_str("status"), Some("cached"));
+        assert_eq!(
+            ide_card.get_str("statusDetail"),
+            Some("Inactive · switch account in IDE to refresh")
+        );
+        assert_eq!(ide_card.get_bool("supportsPing"), Some(true));
+        assert_eq!(ide_card.get_bool("hasPersistentSession"), Some(false));
+        assert!(ide_card.get("sessionAuthError").unwrap().is_null());
+
+        // Setting an auth_error on the vault record flips hasPersistentSession -> false and surfaces sessionAuthError
+        assert!(vault.set_auth_error(
+            "antigravity",
+            vaulted_email,
+            Some("Session expired · sign in again".to_string())
+        ));
+        let mut check_card = v_card.clone();
+        AntigravityProvider::annotate_card_session_meta(&mut check_card, Some(&vault), now);
+        assert_eq!(check_card.get_bool("supportsPing"), Some(true));
+        assert_eq!(check_card.get_bool("hasPersistentSession"), Some(false));
+        assert_eq!(
+            check_card.get_str("sessionAuthError"),
+            Some("Session expired · sign in again")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_vaulted_card_keeps_idle_100_and_post_ping_new_reset_at_unclobbered() {
+        let now = 1_800_000_000_000_i64;
+        let email = "vaulted@example.com";
+
+        let dir = std::env::temp_dir().join(format!(
+            "uw-ag-vault-reconcile-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let vault = SessionVault::new(cache.clone(), Box::new(XorTestStorage));
+        assert!(vault.upsert(SessionRecord {
+            meta: SessionMeta {
+                provider_type: "antigravity".to_string(),
+                account_key: email.to_string(),
+                email: Some(email.to_string()),
+                name: None,
+                source_kind: CredentialSourceKind::VaultOAuth,
+                source_path: None,
+                source_label: "Usage Watch".to_string(),
+                has_refresh_token: true,
+                expires_at: Some(now + 3_600_000),
+                updated_at: now,
+                last_refresh_at: Some(now),
+                auth_error: None,
+                last_ping: None,
+            },
+            secret: SessionSecret {
+                access_token: "ya29.live".to_string(),
+                refresh_token: Some("1//rt".to_string()),
+                expires_at: Some(now + 3_600_000),
+                ..SessionSecret::default()
+            },
+        }));
+
+        // 1. Idle live vaulted card (`isActiveAccount: false`, `remainingPct: 100.0`, `resetAt: null`)
+        //    must NOT be wiped to `null` / `pendingSync: true` by `reconcile_session`.
+        let mut idle_card = json_obj! {
+            "accountKey" => email,
+            "accountEmail" => email,
+            "paidPlan" => true,
+            "isActiveAccount" => false,
+            "status" => "live",
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h",
+                    "windowSeconds" => 18000,
+                    "remainingPct" => 100.0,
+                    "usedPct" => 0.0,
+                    "resetAt" => Json::Null,
+                }],
+            }],
+        };
+        AntigravityProvider::annotate_card_session_meta(&mut idle_card, Some(&vault), now);
+        reconcile_session(&mut idle_card, None, now);
+        let idle_row = session_row(&idle_card).expect("5h row");
+        assert_eq!(idle_row.get_f64("remainingPct"), Some(100.0));
+        assert_ne!(idle_row.get_bool("pendingSync"), Some(true));
+
+        // 2. Post-ping live vaulted card (`remainingPct: 100.0` after a 1-token ping, with a fresh
+        //    5h `resetAt` different from an older `verifiedSession` / `lastSnapshot`) must keep
+        //    its new `resetAt` and `pendingSync != true` so `extract_timer_probe` verifies `started`!
+        let prev_reset = format_iso_utc(now + 120_000);
+        let new_reset = format_iso_utc(now + 5 * 3_600_000);
+        let saved_session = json_obj! {
+            "id" => "gemini-5h",
+            "windowSeconds" => 18000,
+            "remainingPct" => 65.0,
+            "usedPct" => 35.0,
+            "resetAt" => prev_reset.clone(),
+        };
+        let old_snapshot = json_obj! {
+            "accountKey" => email,
+            "accountEmail" => email,
+            "paidPlan" => true,
+            "status" => "live",
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![saved_session.clone()],
+            }],
+        };
+        let mut pinged_card = json_obj! {
+            "accountKey" => email,
+            "accountEmail" => email,
+            "paidPlan" => true,
+            "isActiveAccount" => false,
+            "status" => "live",
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h",
+                    "windowSeconds" => 18000,
+                    "remainingPct" => 100.0,
+                    "usedPct" => 0.0,
+                    "resetAt" => new_reset.clone(),
+                }],
+            }],
+        };
+        AntigravityProvider::annotate_card_session_meta(&mut pinged_card, Some(&vault), now);
+        restore_missing_windows(&mut pinged_card, &old_snapshot, email, now);
+        reconcile_session(&mut pinged_card, Some(&saved_session), now);
+
+        let pinged_row = session_row(&pinged_card).expect("post-ping 5h row");
+        assert_eq!(pinged_row.get_f64("remainingPct"), Some(100.0));
+        assert_eq!(pinged_row.get_str("resetAt"), Some(new_reset.as_str()));
+        assert_ne!(pinged_row.get_bool("pendingSync"), Some(true));
+
+        let probe = crate::core::account_ping::extract_timer_probe(&pinged_card, now);
+        assert!(probe.timer_active);
+        assert_eq!(probe.bucket_id.as_deref(), Some("gemini-5h"));
+
+        // 3. Contrast: non-vaulted cached/inactive card with resetless 100% STILL preserves saved session.
+        let mut cached_card = json_obj! {
+            "accountKey" => email,
+            "accountEmail" => email,
+            "paidPlan" => true,
+            "isActiveAccount" => false,
+            "status" => "cached",
+            "sections" => vec![json_obj! {
+                "id" => "gemini-models",
+                "buckets" => vec![json_obj! {
+                    "id" => "gemini-5h",
+                    "windowSeconds" => 18000,
+                    "remainingPct" => 100.0,
+                }],
+            }],
+        };
+        AntigravityProvider::annotate_card_session_meta(&mut cached_card, None, now);
+        reconcile_session(&mut cached_card, Some(&saved_session), now);
+        let cached_row = session_row(&cached_card).expect("cached 5h row");
+        assert_eq!(cached_row.get_f64("remainingPct"), Some(65.0));
+        assert_eq!(cached_row.get_str("resetAt"), Some(prev_reset.as_str()));
+        assert_eq!(cached_row.get_bool("pendingSync"), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
