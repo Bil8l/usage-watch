@@ -1028,25 +1028,165 @@ fn classify_refresh_http_error(res: &HttpResponse) -> RefreshFailure {
     }
 }
 
+fn extract_oauth_secret_for_client_id(text: &str, client_id: &str) -> Option<String> {
+    if client_id.is_empty() {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(client_id) {
+        let after = search_from + rel + client_id.len();
+        let window_end = text.len().min(after + 256);
+        let window = &text[after..window_end];
+        for quote in ['"', '\''] {
+            let needle = format!("{quote}GOCSPX-");
+            if let Some(pos) = window.find(&needle) {
+                let start = pos + 1;
+                let rest = &window[start..];
+                if let Some(end) = rest.find(quote) {
+                    let candidate = &rest[..end];
+                    if (20..=64).contains(&candidate.len())
+                        && candidate
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn installed_antigravity_oauth_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let home = home_dir();
+
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join("Programs");
+            paths.push(p.join("Antigravity IDE").join("resources").join("app").join("out").join("main.js"));
+            paths.push(p.join("Antigravity").join("resources").join("app").join("out").join("main.js"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let p = PathBuf::from(pf);
+            paths.push(p.join("Antigravity IDE").join("resources").join("app").join("out").join("main.js"));
+            paths.push(p.join("Antigravity").join("resources").join("app").join("out").join("main.js"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for base in [PathBuf::from("/Applications"), home.join("Applications")] {
+            paths.push(base.join("Antigravity IDE.app/Contents/Resources/app/out/main.js"));
+            paths.push(base.join("Antigravity.app/Contents/Resources/app/out/main.js"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for base in [
+            PathBuf::from("/usr/share/antigravity-ide"),
+            PathBuf::from("/opt/antigravity-ide"),
+            PathBuf::from("/usr/share/antigravity"),
+            PathBuf::from("/opt/antigravity"),
+            home.join(".local/share/antigravity-ide"),
+        ] {
+            paths.push(base.join("resources/app/out/main.js"));
+        }
+    }
+
+    let _ = &home;
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin_name in ["antigravity-ide", "antigravity-ide.cmd", "antigravity", "antigravity.cmd"] {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    if let Some(parent) = dir.parent() {
+                        let js = parent.join("resources").join("app").join("out").join("main.js");
+                        if !paths.contains(&js) {
+                            paths.push(js);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+fn discover_installed_antigravity_client_secret(client_id: &str) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(client_id) {
+            return hit.clone();
+        }
+    }
+
+    let mut found = None;
+    for path in installed_antigravity_oauth_paths() {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(secret) = extract_oauth_secret_for_client_id(&text, client_id) {
+            found = Some(secret);
+            break;
+        }
+    }
+
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(client_id.to_string(), found.clone());
+    }
+    found
+}
+
 fn resolve_antigravity_client(secret: &SessionSecret) -> (String, Option<String>) {
-    let custom_cid = secret.client_id.clone().or_else(|| {
-        std::env::var("UW_ANTIGRAVITY_CLIENT_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-    let client_id = custom_cid
-        .clone()
+    let env_cid = std::env::var("UW_ANTIGRAVITY_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_custom_session_cid = secret
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s != ANTIGRAVITY_OAUTH_CLIENT_ID);
+    let client_id = secret
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(env_cid)
         .unwrap_or_else(|| ANTIGRAVITY_OAUTH_CLIENT_ID.to_string());
     let client_secret = secret
         .client_secret
-        .clone()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
         .or_else(|| {
-            std::env::var("UW_ANTIGRAVITY_CLIENT_SECRET")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+            if has_custom_session_cid {
+                None
+            } else {
+                std::env::var("UW_ANTIGRAVITY_CLIENT_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }
+        })
+        .or_else(|| discover_installed_antigravity_client_secret(&client_id));
     (client_id, client_secret)
 }
 
@@ -2958,6 +3098,23 @@ mod tests {
         let (cid2, csec2) = resolve_antigravity_client(&custom_sec);
         assert_eq!(cid2, "custom-client-id.apps.googleusercontent.com");
         assert!(csec2.is_none());
+
+        // Verify paired client_id -> client_secret extraction from minified Antigravity IDE JS bundle.
+        let sample_js = r#"oAe="111-first.apps.googleusercontent.com",lAe="GOCSPX-firstSecretValue1234567890",zQe="222-second.apps.googleusercontent.com",jQe='GOCSPX-secondSecretValue987654321'"#;
+        assert_eq!(
+            extract_oauth_secret_for_client_id(sample_js, "111-first.apps.googleusercontent.com")
+                .as_deref(),
+            Some("GOCSPX-firstSecretValue1234567890")
+        );
+        assert_eq!(
+            extract_oauth_secret_for_client_id(sample_js, "222-second.apps.googleusercontent.com")
+                .as_deref(),
+            Some("GOCSPX-secondSecretValue987654321")
+        );
+        assert_eq!(
+            extract_oauth_secret_for_client_id(sample_js, "999-unknown.apps.googleusercontent.com"),
+            None
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
