@@ -1079,6 +1079,30 @@ impl QuotaEngine {
         next
     }
 
+    fn sync_activity_tracker_hints(
+        &self,
+        en_ag: bool,
+        ag_t3_profiles: HashMap<String, String>,
+        ag_cli_account: Option<String>,
+        en_codex: bool,
+        codex_res: &[Json],
+    ) {
+        if !en_ag && !en_codex {
+            return;
+        }
+        let mut tracker = self.activity_tracker.lock().unwrap();
+        if en_ag {
+            tracker.set_t3_profiles(ag_t3_profiles);
+            tracker.set_ag_cli_account(ag_cli_account);
+        }
+        if en_codex {
+            tracker.set_codex_accounts(crate::core::providers::codex::extract_account_hints(
+                codex_res,
+                now_ms(),
+            ));
+        }
+    }
+
     /// Fast targeted poll for specific newly-enabled provider IDs (e.g. when the user toggles
     /// Claude on in Settings). Runs lock-free with respect to `poll_lock` and does not block on
     /// unrelated providers or `activity_tracker`.
@@ -1235,11 +1259,13 @@ impl QuotaEngine {
             }
             canonical.save_if_dirty(now_ms());
         }
-        if en_ag {
-            let mut tracker = self.activity_tracker.lock().unwrap();
-            tracker.set_t3_profiles(ag_t3_profiles);
-            tracker.set_ag_cli_account(ag_cli_account);
-        }
+        self.sync_activity_tracker_hints(
+            en_ag,
+            ag_t3_profiles,
+            ag_cli_account,
+            en_codex,
+            &codex_res,
+        );
 
         let now = now_ms();
         let mut providers: Vec<Json> = Vec::new();
@@ -1495,11 +1521,13 @@ impl QuotaEngine {
             canonical.save_if_dirty(now_ms());
         }
 
-        if en_ag {
-            let mut tracker = self.activity_tracker.lock().unwrap();
-            tracker.set_t3_profiles(ag_t3_profiles);
-            tracker.set_ag_cli_account(ag_cli_account);
-        }
+        self.sync_activity_tracker_hints(
+            en_ag,
+            ag_t3_profiles,
+            ag_cli_account,
+            en_codex,
+            &codex_res,
+        );
 
         let now = now_ms();
         let mut providers: Vec<Json> = Vec::new();

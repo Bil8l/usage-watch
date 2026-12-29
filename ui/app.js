@@ -52,6 +52,7 @@ let rescanStatusTimer = null;
 let acpScanStatusTimer = null;
 let authBannerTimer = null;
 const pingDismissTimers = new Map();
+const pingPendingUntil = new Map();
 let opacityDebounceTimer = null;
 let autoFitFrame = null;
 let lastFittedHeight = null;
@@ -130,6 +131,11 @@ const els = {
   inputOpacity: document.getElementById('input-opacity'),
   opacityVal: document.getElementById('opacity-val'),
   checkAutofit: document.getElementById('check-autofit'),
+  checkMascot: document.getElementById('check-mascot'),
+  mascotOptions: document.getElementById('mascot-options'),
+  selectMascotChar: document.getElementById('select-mascot-char'),
+  selectMascotPalette: document.getElementById('select-mascot-palette'),
+  mascotPaletteDot: document.getElementById('mascot-palette-dot'),
   checkAgModels: document.getElementById('check-ag-models'),
   manageOverlay: document.getElementById('manage-overlay'),
   selectPoll: document.getElementById('select-poll'),
@@ -469,7 +475,7 @@ function applyPingAfterToSnapshot(providerType, accountKey, after) {
     for (const sec of p.sections || []) {
       for (const b of sec.buckets || []) {
         if (!isFiveHourBucket(b)) continue;
-        if (!b.resetAt) b.resetAt = resetIso;
+        if (!b.resetAt || Date.parse(b.resetAt) <= Date.now()) b.resetAt = resetIso;
         if (typeof after.remainingPct === 'number' && Number.isFinite(after.remainingPct)) {
           b.remainingPct = after.remainingPct;
           b.usedPct = typeof after.usedPct === 'number' ? after.usedPct : Math.max(0, 100 - after.remainingPct);
@@ -579,6 +585,7 @@ async function triggerAccountPing(providerType, accountKey) {
   }
 
   let res;
+  window.UsageWatchMascot?.onPing(providerType);
   try {
     res = await window.usageWatch.pingAccount(providerType, normKey);
   } catch (err) {
@@ -596,6 +603,12 @@ async function triggerAccountPing(providerType, accountKey) {
     ? 'failed'
     : (res.verificationState || (res.timerVerified ? 'started' : 'pending_delay'));
 
+  const checkedAt = Date.now();
+  if (vState === 'pending_delay') {
+    pingPendingUntil.set(key, checkedAt + 60_000);
+  } else {
+    pingPendingUntil.delete(key);
+  }
   state.pingStatus = {
     ...state.pingStatus,
     [key]: {
@@ -604,7 +617,7 @@ async function triggerAccountPing(providerType, accountKey) {
       verificationState: vState,
       message: formatPingFeedbackMessage(res, countdown),
       needsAuth: Boolean(!ok && res?.needsAuth),
-      checkedAt: Date.now()
+      checkedAt
     }
   };
   schedulePingDismiss(key, 12000);
@@ -660,10 +673,16 @@ function getAccount5hWindow(prov, now = Date.now()) {
 function pingLockState(prov, st, now = Date.now()) {
   const win = getAccount5hWindow(prov, now);
   if (!win) return null;
+  const pType = prov?.providerType || (prov?.id?.includes(':') ? prov.id.split(':')[0] : prov?.id);
+  const key = accountPingKey(pType, prov?.accountKey);
   const isBusy = Boolean(st?.busy);
-  const pendingLocked = Boolean(!isBusy && st?.ok && st.verificationState === 'pending_delay' &&
-    (now - (st.checkedAt || 0)) < 60_000);
-  return { ...win, isBusy, pendingLocked };
+  const statusUntil = (!isBusy && st?.ok && st.verificationState === 'pending_delay')
+    ? (st.checkedAt || 0) + 60_000 : 0;
+  const mapUntil = pingPendingUntil.get(key) || 0;
+  if (mapUntil > 0 && mapUntil <= now) pingPendingUntil.delete(key);
+  const pendingUntilMs = Math.max(statusUntil, mapUntil);
+  const pendingLocked = Boolean(!isBusy && pendingUntilMs > now);
+  return { ...win, isBusy, pendingLocked, pendingUntilMs };
 }
 
 function pingLockView(prov, now = Date.now()) {
@@ -702,7 +721,7 @@ function decoratePingButton(btn, baseClass, lock, st, { needsSession, authErr, n
     tip = lock.bucketExhausted ? '5h limit reached' : '5h timer active';
     hint = `Resets at ${pingClock(lock.resetAtMs)} · unlocks after reset`;
   } else if (lock.pendingLocked) {
-    cls = 'is-pending-lock'; unlockMs = (st.checkedAt || 0) + 60_000;
+    cls = 'is-pending-lock'; unlockMs = lock.pendingUntilMs || ((st?.checkedAt || 0) + 60_000);
     tip = 'Request sent'; hint = 'Waiting for 5h timer to sync';
   } else if (lock.exhausted) {
     cls = 'is-timer-active'; locked = true;
@@ -2066,7 +2085,7 @@ function applyConfigToDom(cfg) {
   document.querySelectorAll('.seg-btn[data-setting]').forEach((btn) => {
     const key = btn.dataset.setting;
     const val = btn.dataset.value;
-    const current = String(ui[key]);
+    const current = String(ui[key] ?? (key === 'mascotEnergy' ? 'lively' : ''));
     btn.classList.toggle('is-selected', current === val);
     btn.setAttribute('aria-pressed', String(current === val));
   });
@@ -2080,8 +2099,26 @@ function applyConfigToDom(cfg) {
     els.checkAutofit.checked = af;
     els.checkAutofit.setAttribute('aria-checked', String(af));
   }
+  const mascotOn = ui.mascot !== false;
+  const mascotChar = ui.mascotCharacter || 'pip';
+  const mascotPalette = ui.mascotPalette || 'chameleon';
+  const mascotEnergy = ui.mascotEnergy || 'lively';
+  if (els.checkMascot) {
+    els.checkMascot.checked = mascotOn;
+    els.checkMascot.setAttribute('aria-checked', String(mascotOn));
+  }
+  if (els.mascotOptions) els.mascotOptions.hidden = !mascotOn;
+  if (els.selectMascotChar) els.selectMascotChar.value = mascotChar;
+  if (els.selectMascotPalette) els.selectMascotPalette.value = mascotPalette;
+  if (els.mascotPaletteDot) els.mascotPaletteDot.dataset.palette = mascotPalette;
+  window.UsageWatchMascot?.setTheme(ui.theme === 'light' ? 'light' : 'dark');
+  window.UsageWatchMascot?.setCharacter?.(mascotChar);
+  window.UsageWatchMascot?.setPalette?.(mascotPalette);
+  window.UsageWatchMascot?.setEnergy?.(mascotEnergy);
+  window.UsageWatchMascot?.setEnabled(mascotOn);
   els.checkAgModels.checked = ui.showAntigravityClaudeGpt !== false;
   els.selectAlert.value = String(ui.alertThreshold || 0);
+  syncMascotSnapshot();
   els.checkUpdates.checked = ui.autoCheckUpdates !== false;
   document.getElementById('restore-advice-row').hidden = !ui.dismissedAdvice?.length;
   if (els.selectPoll) els.selectPoll.value = String(ui.pollSeconds || 45);
@@ -2369,6 +2406,7 @@ function showRefillTicket({provider, window: period, unlocked, account}) {
     // At the screen height limit, reserve space within the scrollable view.
     if (innerHeight < footer.base + footer.height - 2) footer.el.classList.add('limited');
     gift.classList.add('visible');
+    window.UsageWatchMascot?.onRefill({ provider, window: period, unlocked, account });
     footer.timer = setTimeout(() => {
       gift.classList.remove('visible');
       footer.timer = setTimeout(() => {
@@ -2553,6 +2591,7 @@ function tickCountdowns() {
       updateResetRing(ring, now);
       nextDelay = Math.min(nextDelay, 1000);
     }
+    if ((liveNodes.rings || []).length) syncMascotSnapshot();
     if (Number.isFinite(nextReset)) {
       nextDelay = Math.min(nextDelay, Math.max(250, nextReset - now + 50));
     }
@@ -3227,8 +3266,27 @@ function summarizeSectionLowest(sec, displayMode) {
   return formatPct(shown);
 }
 
+function isAccountExhausted(prov, now = Date.now()) {
+  if (!prov) return false;
+  if (prov.exhausted === true) return true;
+  if (pauseWindow(prov, now)) return true;
+  for (const sec of prov.sections || []) {
+    for (const b of sec.buckets || []) {
+      if (!b || b.unlimited || b.expiredWindow || b.estimatedReset) continue;
+      const resetMs = b.resetAt ? Date.parse(b.resetAt) : NaN;
+      if (Number.isFinite(resetMs) && resetMs <= now) continue;
+      const remZero = Number.isFinite(b.remainingPct) && (b.remainingPct <= 0 || Math.round(b.remainingPct) <= 0);
+      const usedFull = Number.isFinite(b.usedPct) && b.usedPct >= 100;
+      const blocked = typeof b.blockedBy === 'string' && b.blockedBy.trim().length > 0;
+      if (remZero || usedFull || blocked || b.weeklyPaused === true) return true;
+    }
+  }
+  return false;
+}
+
 function isAccountWorking(prov, provAct) {
   if (!provAct || !provAct.working) return false;
+  if (isAccountExhausted(prov)) return false;
   if ((prov.providerType || prov.id) === 'antigravity' &&
       (prov.status !== 'live' || !prov.accountKey || !Array.isArray(provAct.activeAccountKeys))) return false;
   if (Array.isArray(provAct.activeAccountKeys) && prov.accountKey) {
@@ -3320,12 +3378,14 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
       e.stopPropagation();
       activeDrag = { kind: 'account', providerType: pType, accountKey: prov.accountKey || prov.id };
       entity.classList.add('is-dragging');
+      window.UsageWatchMascot?.setDragging(true);
       try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', prov.accountKey || prov.id); } catch {}
     });
     entity.addEventListener('dragend', () => {
       entity.draggable = false;
       entity.classList.remove('is-dragging');
       activeDrag = null;
+      window.UsageWatchMascot?.setDragging(false);
       clearDropIndicators();
     });
     entity.addEventListener('dragover', (e) => {
@@ -3365,6 +3425,7 @@ function renderAccountEntity(prov, groupHasMultiple, groupAccountKeys, displayMo
       const nextOrder = reorderList(groupAccountKeys, activeDrag.accountKey, targetKey, pos);
       clearDropIndicators();
       activeDrag = null;
+      window.UsageWatchMascot?.setDragging(false);
       saveConfigAuto({
         ui: {
           accountOrder: { [pType]: nextOrder },
@@ -3975,7 +4036,10 @@ function renderProviders() {
   const hidden = new Set(state.config?.ui?.hiddenAccounts || []);
   const now = Date.now();
   nextReset = Infinity;
-  if (snap) renderReturnNotices(snap.providers || [], hidden, now);
+  if (snap) {
+    renderReturnNotices(snap.providers || [], hidden, now);
+    observeResetQuotaSnapshot(snap);
+  }
   const providers = (snap?.providers || []).filter(p =>
     !p.accountKey || !hidden.has((p.providerType || p.id) + ':' + p.accountKey));
 
@@ -4105,12 +4169,14 @@ function renderProviders() {
         if (!card.draggable) { e.preventDefault(); return; }
         activeDrag = { kind: 'provider', providerType: grp.providerType };
         card.classList.add('is-dragging');
+        window.UsageWatchMascot?.setDragging(true);
         try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', grp.providerType); } catch {}
       });
       card.addEventListener('dragend', () => {
         card.draggable = false;
         card.classList.remove('is-dragging');
         activeDrag = null;
+        window.UsageWatchMascot?.setDragging(false);
         clearDropIndicators();
       });
       card.addEventListener('dragover', (e) => {
@@ -4132,6 +4198,7 @@ function renderProviders() {
         const nextOrder = reorderList(order, activeDrag.providerType, grp.providerType, pos);
         clearDropIndicators();
         activeDrag = null;
+        window.UsageWatchMascot?.setDragging(false);
         saveConfigAuto({ ui: { providerOrder: nextOrder } });
       });
     }
@@ -4353,6 +4420,8 @@ function renderProviders() {
     scheduleAutoFit();
   }
   if (!document.hidden && !inTick && (changed || patchedAny)) tickCountdowns();
+  syncMascotSnapshot();
+  window.UsageWatchMascot?.refreshAnchors();
 }
 
 function formatBytesMb(bytes) {
@@ -4368,6 +4437,12 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.8', [
+    { kind:'feature', title:'Live Extra Resets', detail:'Extra resets now show live second-by-second countdown rings, progress bars, local reset times, a topbar countdown chip, manual refresh, and per-row dismiss.' },
+    { kind:'fix', title:'Reset alerts & timing', detail:'Unannounced landed resets and claimable resets now trigger desktop alerts, and background checks poll every 60–90 seconds instead of waiting 15 minutes.' },
+    { kind:'fix', title:'Working dot accuracy', detail:'Exhausted accounts no longer show the green working indicator, and resumed Codex threads attribute to the active account instead of the original thread creator.' },
+    { kind:'fix', title:'Send Request & 5h resets', detail:'Idle 100% Codex accounts no longer lock Send Request behind phantom 5h 00m timers, and pending sync locks match the 60-second cooldown.' }
+  ]],
   ['1.6.7', [
     { kind:'fix', title:'Desktop activity', detail:'The working dot and light sweep follow local ChatGPT Work sessions.' },
     { kind:'fix', title:'Signed-out resets', detail:'Saved Antigravity five-hour deadlines show an estimated refill after reset.' }
@@ -4745,6 +4820,7 @@ function openWhatsNew() {
     els.whatsNewBody.scrollTop = 0;
   }
   if (state.whatsNewOpen) renderWhatsNewPage();
+  syncMascotObscured();
   fitSettings();
   els.btnWhatsNewBack?.focus({ preventScroll: true });
 }
@@ -4763,6 +4839,7 @@ function closeWhatsNew({ restoreFocus = true } = {}) {
     fitSettings();
     if (restoreFocus) els.btnReleaseNotes?.focus({ preventScroll: true });
   }
+  syncMascotObscured();
 }
 
 function renderUpdaterUi() {
@@ -4949,9 +5026,18 @@ function applyActivityToDom() {
     const name = entity.dataset.providerName || pType;
     const isActiveAcc = entity.dataset.isActiveAccount !== 'false';
     const acctKey = entity.dataset.accountKey || '';
-    const act = activity[pType];
+    const act = activity[pType] || activity[entity.dataset.accountCardId];
+    const snapProv = (state.snapshot?.providers || []).find(p =>
+      p.id === entity.dataset.accountCardId ||
+      ((p.providerType || p.id) === pType && (p.accountKey || p.id) === acctKey)
+    );
     const isWorking = isAccountWorking({
-      providerType: pType, status: entity.dataset.readingStatus, accountKey: acctKey, isActiveAccount: isActiveAcc
+      providerType: pType,
+      status: entity.dataset.readingStatus,
+      accountKey: acctKey,
+      isActiveAccount: isActiveAcc,
+      sections: snapProv?.sections,
+      exhausted: entity.classList.contains('weekly-paused')
     }, act);
     entity.classList.toggle('is-working', isWorking);
 
@@ -4991,6 +5077,23 @@ function applyActivityToDom() {
       headRight.hidden = !Array.from(headRight.children).some((el) => !el.hidden);
     }
   });
+  const workingKeys = [];
+  let totalActiveRuns = 0;
+  els.providerList.querySelectorAll('.provider-card.is-working[data-provider-id]').forEach((card) => {
+    const pid = card.dataset.providerId;
+    const act = activity[pid];
+    const workingEntities = card.querySelectorAll('.account-entity.is-working');
+    if (workingEntities.length > 0) {
+      workingEntities.forEach((ent) => {
+        workingKeys.push(`${ent.dataset.providerType || pid}:${ent.dataset.accountKey || ent.dataset.accountCardId || ''}`);
+      });
+    } else if (!card.querySelector('.account-entity')) {
+      workingKeys.push(pid);
+    }
+    const cnt = Number(act?.activeCount);
+    totalActiveRuns += Number.isFinite(cnt) && cnt > 0 ? cnt : Math.max(1, workingEntities.length);
+  });
+  window.UsageWatchMascot?.onActivity(workingKeys, Math.max(workingKeys.length, totalActiveRuns));
 }
 
 function closeClaimOverlay() {
@@ -5341,6 +5444,7 @@ function setSettingsOpen(open, targetTab = null) {
   renderClaimOverlay();
   renderSubOverlay();
   renderUpdaterUi();
+  syncMascotObscured();
   updateSpaceAwareLayout();
   if (changingView) clearTimeout(settingsOpenRefit);
   if (changingView && open) {
@@ -5502,11 +5606,62 @@ function wireDialogFocus() {
     actions.inert = Boolean(dialog);
     if (dialog) dialog.querySelector('button')?.focus({ preventScroll: true });
     else if (opener?.isConnected) opener.focus({ preventScroll: true });
+    syncMascotObscured();
   };
   const observer = new MutationObserver(sync);
   for (const overlay of [els.subOverlay, els.claimOverlay, els.manageOverlay]) {
     observer.observe(overlay, { attributes: true, attributeFilter: ['hidden'] });
   }
+  const helpDialog = document.getElementById('help');
+  if (helpDialog) {
+    new MutationObserver(syncMascotObscured).observe(helpDialog, { attributes: true, attributeFilter: ['open'] });
+  }
+}
+
+function syncMascotObscured() {
+  const helpOpen = Boolean(document.getElementById('help')?.open);
+  const modalOpen = [els.subOverlay, els.claimOverlay, els.manageOverlay].some((el) => el && !el.hidden);
+  window.UsageWatchMascot?.setObscured(Boolean(state.settingsOpen || state.whatsNewOpen || modalOpen || helpOpen));
+}
+
+function syncMascotSnapshot() {
+  if (!window.UsageWatchMascot) return;
+  const threshold = Number(state.config?.ui?.alertThreshold) || 0;
+  let lowestPct = 100;
+  let hasFastPace = false;
+  const providers = state.snapshot?.providers || [];
+  for (const prov of providers) {
+    if (prov.enabled === false || prov.status !== 'live') continue;
+    for (const sec of prov.sections || []) {
+      for (const b of sec.buckets || []) {
+        if (b.unlimited || b.pendingSync || b.blockedBy) continue;
+        const pct = Number(b.remainingPct);
+        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+          if (pct < lowestPct) lowestPct = pct;
+        }
+        if (b.rate?.paceStatus === 'fast') hasFastPace = true;
+      }
+    }
+  }
+  const pausedNotices = els.providerList
+    ? Array.from(els.providerList.querySelectorAll('.account-entity.weekly-paused .weekly-notice'))
+    : [];
+  const stageRank = { green: 0, yellow: 1, orange: 2, red: 3 };
+  let minRingStage = null;
+  for (const n of pausedNotices) {
+    const s = n.dataset.stage;
+    if (s && (minRingStage === null || (stageRank[s] ?? 9) < (stageRank[minRingStage] ?? 9))) {
+      minRingStage = s;
+    }
+  }
+  window.UsageWatchMascot.onSnapshot({
+    lowestPct,
+    alertThreshold: threshold,
+    hasFastPace,
+    pausedCount: pausedNotices.length,
+    minRingStage,
+    empty: !els.emptyState.hidden,
+  });
 }
 
 let lastActivityJson = '';
@@ -5562,6 +5717,7 @@ function wireEvents() {
     if (!els.emptyState.hidden) renderEmptyState();
     els.btnRefresh.classList.toggle('is-loading', state.loading);
     els.btnRefresh.setAttribute('aria-busy', String(state.loading));
+    window.UsageWatchMascot?.setLoading(state.loading, state.refreshFailed);
   }
 
   function flushPendingWhenVisible() {
@@ -5631,6 +5787,7 @@ function wireEvents() {
     miniButton.classList.toggle('is-active', enabled);
     miniButton.setAttribute('aria-pressed', String(enabled));
     miniButton.dataset.tip = enabled ? 'Restore full view' : 'Mini view';
+    window.UsageWatchMascot?.setMini(enabled);
   }
   try {
     previousWidth = Number(localStorage.getItem('miniRestoreWidth'));
@@ -5856,6 +6013,32 @@ function wireEvents() {
     });
   }
 
+  if (els.checkMascot) {
+    els.checkMascot.addEventListener('change', () => {
+      const enabled = els.checkMascot.checked;
+      els.checkMascot.setAttribute('aria-checked', String(enabled));
+      if (els.mascotOptions) els.mascotOptions.hidden = !enabled;
+      window.UsageWatchMascot?.setEnabled(enabled);
+      saveConfigAuto({ ui: { mascot: enabled } });
+      if (state.settingsOpen) fitSettings();
+    });
+  }
+  if (els.selectMascotChar) {
+    els.selectMascotChar.addEventListener('change', () => {
+      const mascotCharacter = els.selectMascotChar.value;
+      window.UsageWatchMascot?.setCharacter?.(mascotCharacter);
+      saveConfigAuto({ ui: { mascotCharacter } });
+    });
+  }
+  if (els.selectMascotPalette) {
+    els.selectMascotPalette.addEventListener('change', () => {
+      const mascotPalette = els.selectMascotPalette.value;
+      if (els.mascotPaletteDot) els.mascotPaletteDot.dataset.palette = mascotPalette;
+      window.UsageWatchMascot?.setPalette?.(mascotPalette);
+      saveConfigAuto({ ui: { mascotPalette } });
+    });
+  }
+
   els.checkAgModels.addEventListener('change', () => {
     saveConfigAuto({ ui: { showAntigravityClaudeGpt: els.checkAgModels.checked } });
   });
@@ -5990,6 +6173,9 @@ function wireEvents() {
   });
 
   window.usageWatch.onRefill?.(celebrateRefill);
+  window.usageWatch.onQuotaAlert?.((payload) => {
+    window.UsageWatchMascot?.onQuotaAlert(payload);
+  });
   window.usageWatch.onAuthState?.((evt) => {
     if (!evt || typeof evt !== 'object') return;
     const providerType = evt.providerType || state.authFlow?.providerType || '';
@@ -6121,107 +6307,761 @@ function wireProjectLinks(supportUrl) {
 }
 
 const resetProviders = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
+const FRESH_RESET_MS = 6 * 3_600_000;
+const FRESH_MASCOT_MS = 2 * 3_600_000;
+const DISMISSED_RESETS_KEY = 'uw.dismissedResets';
+const LOCAL_LANDED_RESETS_KEY = 'uw.localLandedResets';
+const DEFAULT_ANNOUNCE_WINDOW_MS = 6 * 3_600_000;
+let observeResetQuotaSnapshot = () => {};
 
-function resetDisplay(entry, now) {
-  const { status, next, estimate, last } = entry;
+function loadResetStorageMap(storageKey) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(storageKey) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveResetStorageMap(storageKey, map) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(map));
+  } catch {}
+}
+
+function loadDismissedResets() {
+  return loadResetStorageMap(DISMISSED_RESETS_KEY);
+}
+
+function saveDismissedResets(map) {
+  saveResetStorageMap(DISMISSED_RESETS_KEY, map);
+}
+
+function extractProviderQuotaSummary(providers, providerKey) {
+  const out = [];
+  for (const p of providers || []) {
+    if (!p || p.status !== 'live') continue;
+    const pt = p.providerType || (p.id?.includes(':') ? p.id.split(':')[0] : p.id);
+    if (pt !== providerKey) continue;
+    let fiveH = null, weekly = null;
+    for (const sec of p.sections || []) {
+      for (const b of sec.buckets || []) {
+        if (!Number.isFinite(b?.remainingPct) || b.pendingSync) continue;
+        const id = String(b.id || '').toLowerCase();
+        const label = String(b.label || '').toLowerCase();
+        const ws = Number(b.windowSeconds || 0);
+        const isWeekly = id.includes('weekly') || id.includes('secondary') || label.includes('weekly') || ws >= 500_000;
+        const is5h = isFiveHourBucket(b);
+        const hasReset = Boolean(b.resetAt && Date.parse(b.resetAt) > Date.now());
+        if (isWeekly && weekly === null) weekly = { pct: b.remainingPct, ready: !hasReset };
+        else if (is5h && fiveH === null) fiveH = { pct: b.remainingPct, ready: !hasReset };
+      }
+    }
+    out.push({ key: p.accountKey || p.id || 'default', fiveH, weekly });
+  }
+  return out;
+}
+
+function resetEventId(entry, kind) {
+  if (!entry) return '';
+  if (kind === 'announced') return 'a|' + (entry.next_source || entry.next || entry.last?.day || 'pending');
+  if (kind === 'claim') return 'c|' + (entry.claim?.until || '') + '|' + (entry.claim?.source || entry.claim?.url || '');
+  if (kind === 'recent') return 'r|' + (entry.last?.day || '') + '|' + (entry.last?.source || entry.last?.at || '');
+  return '';
+}
+
+function formatResetLiveCountdown(targetMs, now) {
+  const diffSec = Math.max(0, Math.ceil((targetMs - now) / 1000));
+  if (diffSec <= 0) return 'Now';
+  const p2 = n => String(n).padStart(2, '0');
+  if (diffSec >= 86400) {
+    const days = Math.floor(diffSec / 86400);
+    const hours = Math.floor((diffSec % 86400) / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    return hours ? `${days}d ${hours}h ${p2(mins)}m` : `${days}d ${p2(mins)}m`;
+  }
+  if (diffSec >= 3600) {
+    const hours = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    return `${hours}h ${p2(mins)}m ${p2(secs)}s`;
+  }
+  if (diffSec >= 60) {
+    const mins = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    return `${mins}m ${p2(secs)}s`;
+  }
+  return `${diffSec}s`;
+}
+
+function formatResetCompactPill(targetMs, now) {
+  const diffSec = Math.max(0, Math.ceil((targetMs - now) / 1000));
+  if (diffSec <= 0) return 'Now';
+  const p2 = n => String(n).padStart(2, '0');
+  if (diffSec >= 86400) return `${Math.floor(diffSec / 86400)}d ${Math.floor((diffSec % 86400) / 3600)}h`;
+  if (diffSec >= 3600) {
+    const h = Math.floor(diffSec / 3600);
+    const m = Math.floor((diffSec % 3600) / 60);
+    return `${h}h ${p2(m)}m`;
+  }
+  const m = Math.floor(diffSec / 60);
+  const s = diffSec % 60;
+  return `${m}:${p2(s)}`;
+}
+
+function formatResetAgo(ms) {
+  if (ms < 60000) return 'just now';
+  const mins = Math.floor(ms / 60000);
+  if (mins < 60) return mins + 'm ago';
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem ? `${hours}h ${rem}m ago` : `${hours}h ago`;
+}
+
+function sourceHostLabel(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    if (host === 'x.com' || host === 'twitter.com') return ['Post', 'Open post on X'];
+    if (host.includes('claude') || host.includes('anthropic')) return ['Notice', 'Open Claude notice'];
+    return ['Source', 'Open source on ' + host];
+  } catch {
+    return ['Source', 'Open source'];
+  }
+}
+
+function resetDisplay(entry, now, skipRecent = false, firstSeenAt = null, forceLast = false) {
+  const { status, next, estimate, last, claim } = entry || {};
   const stamp = Date.parse(next);
   const clock = date => date.toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'});
   const shortDay = date => date.toLocaleDateString(undefined, {month: 'short', day: 'numeric'});
   const localTime = value => {
     const date = new Date(value);
-    return (date.toDateString() === new Date(now).toDateString() ? 'Today' : shortDay(date)) + ' ' + clock(date);
+    const nowDay = new Date(now);
+    const tmrw = new Date(now + 86_400_000);
+    const prefix = date.toDateString() === nowDay.toDateString()
+      ? 'Today'
+      : date.toDateString() === tmrw.toDateString() ? 'Tomorrow' : shortDay(date);
+    return prefix + ' ' + clock(date);
   };
-  if (status === 'overdue' || (status === 'announced' && stamp <= now)) {
-    return ['overdue', 'Awaiting confirmation', entry.next_source];
+  if (!forceLast) {
+    if (status === 'overdue' || (status === 'announced' && stamp <= now)) {
+      const meta = Number.isFinite(stamp) ? 'Expected ' + localTime(stamp) : 'Promised window passed';
+      return {
+        kind: 'overdue',
+        label: 'Awaiting confirmation',
+        source: entry.next_source,
+        badge: 'Overdue',
+        meta,
+        targetMs: null,
+        startMs: null,
+      };
+    }
+    if (status === 'announced') {
+      const hasTime = Number.isFinite(stamp);
+      const startMs = hasTime
+        ? (Number.isFinite(firstSeenAt) && firstSeenAt < stamp
+            ? firstSeenAt
+            : Math.min(now, stamp - Math.min(DEFAULT_ANNOUNCE_WINDOW_MS, Math.max(3_600_000, stamp - now))))
+        : null;
+      return {
+        kind: 'announced',
+        label: hasTime ? 'In ' + formatResetLiveCountdown(stamp, now) : 'Time pending',
+        source: entry.next_source,
+        badge: 'Announced',
+        meta: hasTime ? `${localTime(stamp)} · Extra refill` : 'Official post · ETA not given yet',
+        targetMs: hasTime ? stamp : null,
+        startMs,
+      };
+    }
+    if (claim && typeof claim === 'object') {
+      const claimUntil = Date.parse(claim.until);
+      if (!(claimUntil <= now)) {
+        const hasUntil = Number.isFinite(claimUntil);
+        const startMs = hasUntil
+          ? (Number.isFinite(firstSeenAt) && firstSeenAt < claimUntil
+              ? firstSeenAt
+              : claimUntil - 48 * 3_600_000)
+          : null;
+        return {
+          kind: 'claim',
+          label: hasUntil ? 'Claim · ' + formatResetLiveCountdown(claimUntil, now) : 'Claim now',
+          source: claim.source || claim.url || last?.source,
+          badge: 'Claim',
+          meta: hasUntil ? `Claim before ${localTime(claimUntil)}` : 'Manual claim required',
+          targetMs: hasUntil ? claimUntil : null,
+          startMs,
+        };
+      }
+    }
+    if (status === 'estimate' && Date.parse(estimate?.from) <= Date.parse(estimate?.to)) {
+      if (Date.parse(estimate.to) <= now) {
+        return { kind: 'overdue', label: 'Estimate passed', source: null, badge: '', meta: 'Unconfirmed forecast', targetMs: null, startMs: null };
+      }
+      const from = new Date(estimate.from), to = new Date(estimate.to);
+      const end = from.toDateString() === to.toDateString() ? clock(to) : localTime(to);
+      return {
+        kind: 'estimate',
+        label: 'Est. ' + localTime(from) + (+from === +to ? '' : ' – ' + end),
+        source: null,
+        badge: 'Guess',
+        meta: 'Unconfirmed forecast',
+        targetMs: null,
+        startMs: null,
+      };
+    }
   }
-  if (status === 'announced') {
-    return ['announced', Number.isFinite(stamp) ? 'In ' + formatCountdown(next, now) : 'Time pending', entry.next_source];
-  }
-  if (status === 'estimate' && Date.parse(estimate?.from) <= Date.parse(estimate?.to)) {
-    if (Date.parse(estimate.to) <= now) return ['overdue', 'Estimate passed'];
-    const from = new Date(estimate.from), to = new Date(estimate.to);
-    const end = from.toDateString() === to.toDateString() ? clock(to) : localTime(to);
-    return ['estimate', 'Est. ' + localTime(from) + (+from === +to ? '' : ' – ' + end)];
+  const lastAt = Date.parse(last?.at);
+  if (!skipRecent && !forceLast) {
+    if (Number.isFinite(lastAt) && lastAt <= now + 300_000 && now - lastAt < FRESH_RESET_MS) {
+      const age = Math.max(0, now - lastAt);
+      const isBanked = last.type === 'banked';
+      return {
+        kind: 'recent',
+        label: (isBanked ? 'Banked · ' : 'New · ') + formatResetAgo(age),
+        source: last.source,
+        badge: isBanked ? 'Banked' : 'Live',
+        meta: (isBanked ? 'Banked credit · ' : 'Automatic refill · ') + localTime(lastAt),
+        targetMs: null,
+        startMs: null,
+        lastAtMs: lastAt,
+        isBanked,
+      };
+    }
+    const utcToday = new Date(now).toISOString().slice(0, 10);
+    if (!Number.isFinite(lastAt) && last?.day === utcToday) {
+      const isBanked = last.type === 'banked';
+      return {
+        kind: 'recent',
+        label: isBanked ? 'Banked · Today' : 'New · Today',
+        source: last.source,
+        badge: isBanked ? 'Banked' : 'Live',
+        meta: isBanked ? 'Banked credit · waits until used' : 'Automatic refill · today',
+        targetMs: null,
+        startMs: null,
+      };
+    }
   }
   // Day-only values in the feed are UTC calendar dates, without a local time.
-  const day = new Date(last?.day + 'T12:00:00');
-  if (Number.isNaN(+day)) return ['none', 'No announcement'];
-  return ['none', (last.type === 'banked' ? 'Banked ' : 'Last ') + shortDay(day), last.source];
+  const day = Number.isFinite(lastAt) ? new Date(lastAt) : new Date(last?.day + 'T12:00:00');
+  if (Number.isNaN(+day)) {
+    return { kind: 'none', label: 'No announcement', source: null, badge: '', meta: '', targetMs: null, startMs: null };
+  }
+  return {
+    kind: 'none',
+    label: (last.type === 'banked' ? 'Banked ' : 'Last ') + shortDay(day),
+    source: last.source,
+    badge: '',
+    meta: '',
+    targetMs: null,
+    startMs: null,
+  };
 }
 
 function initResetChecker() {
   const toggle = document.getElementById('btn-resets');
+  const btnTimer = document.getElementById('reset-btn-timer');
   const panel = document.getElementById('reset-checker');
   const status = document.getElementById('reset-status');
+  const activeBadge = document.getElementById('reset-active-badge');
+  const refreshBtn = document.getElementById('reset-refresh');
   const rows = document.getElementById('reset-rows');
   const checked = document.getElementById('reset-checked');
   document.getElementById('reset-credit').onclick = () => window.usageWatch.openExternal('https://theresetcompany.ai');
-  let data = {}, timer;
+  let data = {}, tickTimer = null, refreshing = false;
+  let dismissed = loadDismissedResets();
+  let locallyLanded = loadResetStorageMap(LOCAL_LANDED_RESETS_KEY);
+  const lastQuotaReadings = new Map();
+  let liveTrackers = [];
+  let soonestTarget = null;
+  let lastAutoRefreshAt = 0;
+
+  function checkLocalResetLandings(snap) {
+    const providers = snap?.providers;
+    const feed = data?.feed;
+    if (!Array.isArray(providers) || !providers.length) return false;
+    const now = Date.now();
+    let changed = false;
+
+    for (const key of Object.keys(resetProviders)) {
+      const summaries = extractProviderQuotaSummary(providers, key);
+      const entry = feed?.[key];
+      const base = entry ? resetDisplay(entry, now) : null;
+      const watchKind = base && (base.kind === 'announced' || base.kind === 'overdue') ? base.kind : null;
+      const annId = watchKind ? resetEventId(entry, 'announced') : '';
+
+      let detected = false;
+      if (watchKind && annId && locallyLanded[key]?.id !== annId && summaries.length > 0) {
+        const withinEarlyWindow = watchKind === 'overdue'
+          || !base.targetMs
+          || (base.targetMs - now <= 6 * 3_600_000);
+        const withinReadyWindow = watchKind === 'overdue'
+          || !base.targetMs
+          || (base.targetMs - now <= 2 * 3_600_000);
+
+        let simultaneousFiveHJumps = 0;
+        for (const s of summaries) {
+          const prevKey = `${key}:${s.key}`;
+          const prev = lastQuotaReadings.get(prevKey);
+          if (withinEarlyWindow && prev) {
+            // A weekly quota jump >= 20% cannot come from a routine 5h rollover.
+            const weeklyJump = prev.weekly !== null && s.weekly !== null && (s.weekly.pct - prev.weekly) >= 20;
+            if (weeklyJump) {
+              detected = true;
+              break;
+            }
+            const fiveHJump = prev.fiveH !== null && s.fiveH !== null
+              && prev.fiveH <= 50 && s.fiveH.pct >= 99 && s.fiveH.ready;
+            if (fiveHJump) simultaneousFiveHJumps += 1;
+          }
+        }
+        if (!detected && simultaneousFiveHJumps >= 2) {
+          detected = true;
+        }
+        // Already refilled near the promised deadline: require ALL accounts with a weekly
+        // bucket to be >= 90% AND at least one account at 100% Ready on both 5h and Weekly,
+        // so one untouched spare account cannot kill the countdown while active ones are depleted.
+        if (!detected && withinReadyWindow) {
+          const withWeekly = summaries.filter(s => s.weekly !== null);
+          const allWeeklyHigh = withWeekly.length > 0 && withWeekly.every(s => s.weekly.pct >= 90);
+          const anyFullReady = summaries.some(s =>
+            s.fiveH && s.weekly && s.fiveH.pct >= 99 && s.fiveH.ready && s.weekly.pct >= 99 && s.weekly.ready
+          );
+          if (allWeeklyHigh && anyFullReady) {
+            detected = true;
+          }
+        }
+        if (detected) {
+          locallyLanded = { ...locallyLanded, [key]: { id: annId, at: now } };
+          saveResetStorageMap(LOCAL_LANDED_RESETS_KEY, locallyLanded);
+          changed = true;
+        }
+      }
+
+      for (const s of summaries) {
+        lastQuotaReadings.set(`${key}:${s.key}`, {
+          fiveH: s.fiveH ? s.fiveH.pct : null,
+          weekly: s.weekly ? s.weekly.pct : null,
+        });
+      }
+    }
+    return changed;
+  }
+
+  observeResetQuotaSnapshot = snap => {
+    if (checkLocalResetLandings(snap)) {
+      render();
+    }
+  };
+
+  async function triggerRefresh(force = false) {
+    if (refreshing || typeof window.usageWatch?.refreshResets !== 'function') return;
+    const now = Date.now();
+    if (!force && data.checkedAt && now - data.checkedAt < 25_000) return;
+    if (!force && now - lastAutoRefreshAt < 25_000) return;
+    lastAutoRefreshAt = now;
+    refreshing = true;
+    refreshBtn?.classList.add('is-loading');
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const updated = await window.usageWatch.refreshResets();
+      if (updated && typeof updated === 'object') accept(updated);
+    } catch {} finally {
+      refreshing = false;
+      refreshBtn?.classList.remove('is-loading');
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  if (refreshBtn) {
+    refreshBtn.onclick = e => {
+      e.stopPropagation();
+      triggerRefresh(true);
+    };
+  }
+
+  function dismissProvider(key, eventId) {
+    if (!eventId) return;
+    dismissed = { ...dismissed, [key]: eventId };
+    saveDismissedResets(dismissed);
+    render();
+  }
+
+  function updateCheckedFoot(now) {
+    if (!checked || panel.hidden) return;
+    const { checkedAt, nextCheck, failed } = data;
+    if (!checkedAt) {
+      checked.textContent = '';
+      checked.title = '';
+      return;
+    }
+    const atStr = new Date(checkedAt).toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'});
+    let nextStr = '';
+    if (!failed && nextCheck && nextCheck > now) {
+      const sec = Math.max(1, Math.ceil((nextCheck - now) / 1000));
+      nextStr = sec < 60 ? ` · Next ${sec}s` : ` · Next ${Math.ceil(sec / 60)}m`;
+    }
+    const text = `As of ${atStr}${nextStr}`;
+    if (checked.textContent !== text) checked.textContent = text;
+    checked.title = new Date(checkedAt).toLocaleString();
+  }
+
+  function applyRingProgress(ringEl, progressEl, rowEl, startMs, targetMs, now) {
+    const total = Math.max(1, targetMs - startMs);
+    const left = Math.max(0, Math.min(1, (targetMs - now) / total));
+    if (ringEl) ringEl.style.strokeDashoffset = String(100 * (1 - left));
+    if (progressEl) progressEl.style.transform = `scaleX(${left.toFixed(4)})`;
+    if (rowEl) {
+      rowEl.dataset.stage = left > 0.5 ? 'green' : left > 0.18 ? 'yellow' : 'orange';
+    }
+  }
+
+  function scheduleTick() {
+    clearTimeout(tickTimer);
+    if (document.hidden) return;
+    const hasLiveCountdown = Boolean(soonestTarget) || liveTrackers.some(t => t.targetMs);
+    const hasOpenPanel = !panel.hidden && Boolean(data.feed);
+    if (!hasLiveCountdown && !hasOpenPanel) return;
+    const delay = hasLiveCountdown ? (1000 - (Date.now() % 1000) + 15) : 15000;
+    tickTimer = setTimeout(tick, delay);
+  }
+
+  function tick() {
+    if (document.hidden) return;
+    const now = Date.now();
+    let needsFullRender = false;
+    if (soonestTarget) {
+      if (now >= soonestTarget.targetMs) {
+        needsFullRender = true;
+      } else {
+        if (btnTimer && !btnTimer.hidden) {
+          const pill = formatResetCompactPill(soonestTarget.targetMs, now);
+          if (btnTimer.textContent !== pill) btnTimer.textContent = pill;
+        }
+        toggle.dataset.tip = `${soonestTarget.name} reset · ${formatResetLiveCountdown(soonestTarget.targetMs, now)}`;
+      }
+    }
+    for (const item of liveTrackers) {
+      if (item.targetMs) {
+        if (now >= item.targetMs) {
+          needsFullRender = true;
+        } else {
+          const nextText = (item.kind === 'claim' ? 'Claim · ' : 'In ') + formatResetLiveCountdown(item.targetMs, now);
+          if (item.timeEl && item.timeEl.textContent !== nextText) item.timeEl.textContent = nextText;
+          applyRingProgress(item.ringEl, item.progressEl, item.rowEl, item.startMs, item.targetMs, now);
+        }
+      } else if (item.lastAtMs) {
+        const age = Math.max(0, now - item.lastAtMs);
+        if (age >= FRESH_RESET_MS) {
+          needsFullRender = true;
+        } else if (item.timeEl) {
+          const prefix = item.kind === 'landed' ? 'Landed · ' : (item.isBanked ? 'Banked · ' : 'New · ');
+          const nextText = prefix + formatResetAgo(age);
+          if (item.timeEl.textContent !== nextText) item.timeEl.textContent = nextText;
+        }
+      }
+    }
+    updateCheckedFoot(now);
+    if (needsFullRender) {
+      render();
+      triggerRefresh(false);
+    } else {
+      scheduleTick();
+    }
+  }
 
   function render() {
-    clearTimeout(timer);
+    clearTimeout(tickTimer);
+    liveTrackers = [];
+    soonestTarget = null;
     const now = Date.now();
-    const {feed, failed, checkedAt, nextCheck} = data;
-    const stale = failed || (nextCheck && now > nextCheck + 15000);
-    const active = feed && Object.keys(resetProviders).some(key =>
-      feed[key]?.status === 'announced' && !(Date.parse(feed[key].next) <= now));
-    toggle.classList.toggle('has-announcement', Boolean(active));
-    toggle.dataset.tip = active ? 'Reset announced' : 'Reset checker';
-    if (document.hidden) return;
-    if (active || (!panel.hidden && feed)) timer = setTimeout(render, 15000);
-    if (panel.hidden) return;
-    status.classList.toggle('stale', Boolean(stale));
-    status.textContent = stale ? (feed ? 'Cached · retrying' : 'Offline · retrying') : feed ? 'Alerts on' : 'Checking…';
-    checked.textContent = checkedAt ? 'As of ' + new Date(checkedAt).toLocaleTimeString(undefined,
-      {hour: 'numeric', minute: '2-digit'}) : '';
-    checked.title = checkedAt ? new Date(checkedAt).toLocaleString() : '';
-    if (!feed) return;
-    Object.entries(resetProviders).forEach(([key, name], index) => {
+    const { feed, failed, checkedAt, nextCheck, announcedFirstSeen, claimFirstSeen } = data;
+    const stale = failed || (nextCheck && now > nextCheck + 30_000);
+    const entries = Object.entries(resetProviders);
+    const computed = feed ? entries.map(([key, name]) => {
       const entry = feed[key];
-      const [kind, label, source] = resetDisplay(entry, now);
+      const annAt = announcedFirstSeen?.[key]?.at ?? null;
+      const clmAt = claimFirstSeen?.[key]?.at ?? null;
+      let base = resetDisplay(entry, now, false, entry?.status === 'announced' ? annAt : clmAt);
+      const annId = (base.kind === 'announced' || base.kind === 'overdue') ? resetEventId(entry, 'announced') : '';
+      const landedRec = annId && locallyLanded[key]?.id === annId ? locallyLanded[key] : null;
+      if (landedRec) {
+        const landedAt = Number(landedRec.at) || now;
+        const age = Math.max(0, now - landedAt);
+        if (age < FRESH_RESET_MS) {
+          base = {
+            kind: 'landed',
+            label: 'Landed · ' + formatResetAgo(age),
+            source: entry.next_source || entry.last?.source,
+            badge: 'Landed',
+            meta: 'Confirmed on your accounts · 100% refilled',
+            targetMs: null,
+            startMs: null,
+            lastAtMs: landedAt,
+            isBanked: false,
+          };
+        }
+      }
+      const eventId = landedRec ? ('l|' + annId) : resetEventId(entry, base.kind);
+      const isDismissed = Boolean(eventId && dismissed[key] === eventId);
+      const display = (isDismissed && base.kind === 'landed')
+        ? resetDisplay(entry, now, true, null, true)
+        : (isDismissed && base.kind === 'recent')
+          ? resetDisplay(entry, now, true)
+          : base;
+      return { key, name, entry, display, eventId, isDismissed };
+    }) : [];
+
+    const activeItems = computed.filter(c =>
+      !c.isDismissed && (c.display.kind === 'announced' || c.display.kind === 'claim' || c.display.kind === 'recent' || c.display.kind === 'landed')
+    );
+    const hasAnnounced = activeItems.some(c => c.display.kind === 'announced');
+    const hasClaim = activeItems.some(c => c.display.kind === 'claim');
+    const hasLanded = activeItems.some(c => c.display.kind === 'landed');
+    const hasRecent = activeItems.some(c => c.display.kind === 'recent');
+    const active = activeItems.length > 0;
+
+    for (const c of activeItems) {
+      if (c.display.targetMs && c.display.targetMs > now) {
+        if (!soonestTarget || c.display.targetMs < soonestTarget.targetMs) {
+          soonestTarget = { name: c.name, kind: c.display.kind, targetMs: c.display.targetMs };
+        }
+      }
+    }
+
+    const hasFreshMascot = Boolean(feed && computed.some(c => {
+      if (c.isDismissed) return false;
+      if (c.display.kind === 'landed') return true;
+      const at = Date.parse(c.entry?.last?.at);
+      return Number.isFinite(at) && at <= now + 300_000 && now - at < FRESH_MASCOT_MS;
+    }));
+
+    const showLandedPill = !soonestTarget && hasLanded;
+    toggle.classList.toggle('has-announcement', active);
+    toggle.classList.toggle('has-timer', Boolean(soonestTarget));
+    toggle.classList.toggle('has-landed', showLandedPill);
+    if (btnTimer) {
+      btnTimer.hidden = !soonestTarget && !showLandedPill;
+      if (soonestTarget) {
+        btnTimer.textContent = formatResetCompactPill(soonestTarget.targetMs, now);
+      } else if (showLandedPill) {
+        btnTimer.textContent = 'Reset!';
+      }
+    }
+    toggle.dataset.tip = soonestTarget
+      ? `${soonestTarget.name} reset · ${formatResetLiveCountdown(soonestTarget.targetMs, now)}`
+      : hasLanded ? 'Reset landed on your accounts'
+      : hasAnnounced ? 'Reset announced'
+      : hasClaim ? 'Reset ready to claim'
+      : hasRecent ? 'New reset'
+      : 'Reset checker';
+
+    window.UsageWatchMascot?.onResetIndex({
+      hasAnnouncement: hasAnnounced || hasClaim || hasFreshMascot,
+      kinds: computed.map(c => c.isDismissed ? 'none' : c.display.kind),
+      panelOpen: !panel.hidden,
+    });
+
+    if (document.hidden) return;
+    if (panel.hidden) {
+      scheduleTick();
+      return;
+    }
+
+    if (activeBadge) {
+      activeBadge.hidden = activeItems.length === 0;
+      if (activeItems.length > 0) {
+        activeBadge.textContent = hasLanded
+          ? 'Landed'
+          : hasAnnounced || hasClaim
+            ? `${activeItems.length} active`
+            : `${activeItems.length} live`;
+      }
+    }
+    status.classList.toggle('stale', Boolean(stale));
+    status.textContent = stale
+      ? (feed ? 'Cached · retrying' : 'Offline · retrying')
+      : feed ? 'Live' : 'Checking…';
+    updateCheckedFoot(now);
+
+    if (!feed) {
+      scheduleTick();
+      return;
+    }
+
+    computed.forEach(({ key, name, entry, display, eventId, isDismissed }, index) => {
+      const { kind, label, source, badge, meta, targetMs, startMs, lastAtMs, isBanked } = display;
+      const highlighted = !isDismissed && (kind === 'announced' || kind === 'claim' || kind === 'recent' || kind === 'landed');
+      const link = typeof source === 'string' && /^https:\/\//i.test(source);
+      const hasRing = highlighted && (Boolean(targetMs) || kind === 'recent' || kind === 'landed');
+      const hasProgress = highlighted && Boolean(targetMs && startMs);
+
       let row = rows.children[index];
       if (!row) {
         row = document.createElement('div');
         row.className = 'reset-row';
-        const title = document.createElement('strong');
-        title.textContent = name;
-        row.append(providerMark(key), title);
         rows.append(row);
       }
       row.dataset.kind = kind;
-      const link = typeof source === 'string' && /^https:\/\//i.test(source);
-      const tag = link ? 'button' : 'span';
-      let time = row.querySelector('.reset-time');
-      if (time?.localName !== tag) {
-        time?.remove();
-        time = document.createElement(tag);
-        time.className = 'reset-time';
-        row.append(time);
+      if (isDismissed && (kind === 'announced' || kind === 'claim')) {
+        row.dataset.dismissed = 'true';
+      } else {
+        delete row.dataset.dismissed;
       }
-      if (link) {
-        time.type = 'button';
-        time.onclick = () => window.usageWatch.openExternal(source);
+      delete row.dataset.stage;
+      row.replaceChildren();
+
+      const main = document.createElement('div');
+      main.className = 'reset-row-main';
+
+      const ident = document.createElement('div');
+      ident.className = 'reset-row-ident';
+      let ringEl = null;
+      if (hasRing) {
+        const wrap = document.createElement('span');
+        wrap.className = 'reset-ring-wrap';
+        wrap.innerHTML =
+          '<svg class="reset-ring-svg" viewBox="0 0 36 36" aria-hidden="true">' +
+          '<circle cx="18" cy="18" r="16" opacity=".2"/>' +
+          '<circle class="reset-row-ring" cx="18" cy="18" r="16" pathLength="100" stroke-dasharray="100" transform="rotate(-90 18 18)"/>' +
+          '</svg>';
+        ringEl = wrap.querySelector('.reset-row-ring');
+        if (kind === 'recent' || kind === 'landed') ringEl.style.strokeDashoffset = '0';
+        const mark = providerMark(key);
+        if (mark) wrap.append(mark);
+        ident.append(wrap);
+      } else {
+        const mark = providerMark(key);
+        if (mark) ident.append(mark);
       }
-      const text = label + (link ? ' ↗' : '');
-      if (time.textContent !== text) time.textContent = text;
+
+      const title = document.createElement('strong');
+      title.textContent = name;
+      ident.append(title);
+
+      if (badge && (highlighted || kind === 'overdue' || kind === 'estimate')) {
+        const pill = document.createElement('span');
+        pill.className = 'reset-badge';
+        pill.textContent = badge;
+        ident.append(pill);
+      }
+      main.append(ident);
+
+      const actions = document.createElement('div');
+      actions.className = 'reset-row-actions';
+      const time = document.createElement('span');
+      time.className = 'reset-time';
+      time.textContent = label;
       time.title = kind === 'announced' && Date.parse(entry.next)
-        ? new Date(entry.next).toLocaleString() : kind === 'estimate' ? 'Estimated reset · unconfirmed'
+        ? new Date(entry.next).toLocaleString()
+        : kind === 'claim' && Date.parse(entry.claim?.until)
+          ? 'Claim by ' + new Date(entry.claim.until).toLocaleString()
+        : kind === 'recent' && Date.parse(entry.last?.at)
+          ? 'Reset · ' + new Date(entry.last.at).toLocaleString()
+        : kind === 'recent' && entry.last?.day
+          ? 'Reset · ' + entry.last.day + ' UTC'
+        : kind === 'estimate' ? 'Estimated reset · unconfirmed'
+        : kind === 'none' && Date.parse(entry.last?.at)
+          ? 'Last reset · ' + new Date(entry.last.at).toLocaleString()
         : kind === 'none' && entry.last?.day ? 'Last reset · ' + entry.last.day + ' UTC' : '';
+      actions.append(time);
+
+      // For quiet/idle rows (without a meta strip), put a clean compact link icon right beside the date.
+      const showMeta = Boolean(meta) && (highlighted || kind === 'overdue' || kind === 'estimate');
+      if (!showMeta && link) {
+        const [ , srcTip ] = sourceHostLabel(source);
+        const srcIcon = document.createElement('button');
+        srcIcon.type = 'button';
+        srcIcon.className = 'reset-source-icon';
+        srcIcon.title = srcTip;
+        srcIcon.setAttribute('aria-label', `${srcTip} for ${name}`);
+        srcIcon.append(glyph('arrow-up-right', 12));
+        srcIcon.onclick = e => {
+          e.stopPropagation();
+          window.usageWatch.openExternal(source);
+        };
+        actions.append(srcIcon);
+      }
+
+      if (highlighted) {
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'reset-dismiss';
+        dismissBtn.textContent = '×';
+        dismissBtn.setAttribute('aria-label', 'Dismiss ' + name + ' reset highlight');
+        dismissBtn.title = 'Dismiss';
+        dismissBtn.onclick = e => {
+          e.stopPropagation();
+          dismissProvider(key, eventId);
+        };
+        actions.append(dismissBtn);
+      }
+
+      main.append(actions);
+      row.append(main);
+
+      if (showMeta) {
+        const metaBar = document.createElement('div');
+        metaBar.className = 'reset-row-meta';
+        const metaText = document.createElement('span');
+        metaText.className = 'reset-meta-text';
+        metaText.textContent = meta;
+        metaText.title = meta;
+        metaBar.append(metaText);
+        if (link) {
+          const [srcLabel, srcTip] = sourceHostLabel(source);
+          const srcBtn = document.createElement('button');
+          srcBtn.type = 'button';
+          srcBtn.className = 'reset-source-btn';
+          srcBtn.title = srcTip;
+          srcBtn.setAttribute('aria-label', `${srcTip} for ${name}`);
+          srcBtn.append(document.createTextNode(srcLabel), glyph('arrow-up-right', 11));
+          srcBtn.onclick = e => {
+            e.stopPropagation();
+            window.usageWatch.openExternal(source);
+          };
+          metaBar.append(srcBtn);
+        }
+        row.append(metaBar);
+      }
+
+      let progressEl = null;
+      if (hasProgress) {
+        const track = document.createElement('div');
+        track.className = 'reset-progress-track';
+        progressEl = document.createElement('div');
+        progressEl.className = 'reset-progress-fill';
+        track.append(progressEl);
+        row.append(track);
+        applyRingProgress(ringEl, progressEl, row, startMs, targetMs, now);
+      }
+
+      if (highlighted && (targetMs || lastAtMs)) {
+        liveTrackers.push({ kind, targetMs, startMs, lastAtMs, isBanked, timeEl: time, ringEl, progressEl, rowEl: row });
+      }
     });
+
     scheduleAutoFit();
+    scheduleTick();
   }
 
   toggle.onclick = () => {
     panel.hidden = !panel.hidden;
     toggle.setAttribute('aria-expanded', String(!panel.hidden));
-    if (!panel.hidden) els.mainView.scrollTop = 0;
+    if (!panel.hidden) {
+      els.mainView.scrollTop = 0;
+      triggerRefresh(false);
+    }
     render();
     scheduleAutoFit();
   };
-  document.addEventListener('visibilitychange', render);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) render();
+    else clearTimeout(tickTimer);
+  });
   function accept(update) {
     if (!update || (update.checkedAt || 0) < (data.checkedAt || 0)) return;
     data = update;
+    checkLocalResetLandings(state.snapshot);
     render();
   }
   window.usageWatch.onResetIndex(accept);
@@ -6271,8 +7111,13 @@ async function init() {
   wireProjectLinks(initial.supportUrl);
   wireAnalytics(initial.analytics);
   state.acpDiscovery = initial.acpDiscovery || null;
+  window.UsageWatchMascot?.init(els.shell, els.mainView, {
+    onPreferenceChange: (uiPatch) => saveConfigAuto({ ui: uiPatch }),
+  });
+  syncMascotObscured();
   applyConfigToDom(state.config);
   renderProviders();
+  applyActivityToDom();
   renderUpdaterUi();
   scheduleAutoFit();
   // WKWebView can defer animation frames while the native window first appears.

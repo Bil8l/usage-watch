@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://usagewatch.de; frame-src https://ko-fi.com;" />
   <title>Usage Watch</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="mascot.css" />
 </head>
 <body>
   <div class="shell" id="app-shell">
@@ -44,6 +45,7 @@
         </div>
         <button type="button" class="icon-btn" id="btn-resets" aria-label="Reset checker" data-tip="Reset checker" aria-expanded="false" aria-controls="reset-checker">
           <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span class="reset-pill-timer" id="reset-btn-timer" hidden></span>
         </button>
         <button type="button" class="icon-btn" id="btn-mini" aria-label="Mini view" data-tip="Mini view" aria-pressed="false">
           <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -109,8 +111,17 @@
     <main class="content" id="main-view">
       <section id="reset-checker" aria-label="Provider-wide resets" hidden>
         <div class="reset-head">
-          <strong>Extra resets</strong>
-          <span id="reset-status" role="status"></span>
+          <div class="reset-head-left">
+            <svg class="glyph reset-head-glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            <strong>Extra resets</strong>
+            <span class="reset-active-badge" id="reset-active-badge" hidden></span>
+          </div>
+          <div class="reset-head-right">
+            <span id="reset-status" role="status"></span>
+            <button type="button" class="reset-refresh-btn" id="reset-refresh" aria-label="Check resets now" data-tip="Check resets now">
+              <svg class="glyph" aria-hidden="true"><use href="media/icons.svg#refresh-cw"/></svg>
+            </button>
+          </div>
         </div>
         <div id="reset-rows"></div>
         <div class="reset-foot">
@@ -234,6 +245,55 @@
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="check-autofit"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#maximize"/></svg>Auto-fit window</label>
                   <input type="checkbox" id="check-autofit" class="toggle-switch" role="switch" />
+                </div>
+                <div class="pref-list-row">
+                  <label class="pref-list-label" for="check-mascot"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#sparkles"/></svg>Mascot</label>
+                  <input type="checkbox" id="check-mascot" class="toggle-switch" role="switch" />
+                </div>
+                <div class="mascot-subpanel" id="mascot-options" hidden>
+                  <div class="mascot-sub-grid">
+                    <div class="mascot-field">
+                      <label class="mascot-field-label" for="select-mascot-char">Character</label>
+                      <div class="modern-select-wrap">
+                        <select id="select-mascot-char" class="modern-select">
+                          <option value="pip">Pip</option>
+                          <option value="spark">Spark</option>
+                          <option value="bloop">Bloop</option>
+                          <option value="tick">Tick</option>
+                          <option value="swoop">Swoop</option>
+                        </select>
+                        <svg class="modern-select-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M4.5 6.2L8 9.8L11.5 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </div>
+                    </div>
+                    <div class="mascot-field">
+                      <label class="mascot-field-label" for="select-mascot-palette">
+                        <span>Colors</span>
+                        <span class="mascot-palette-dot" id="mascot-palette-dot" data-palette="chameleon" aria-hidden="true"></span>
+                      </label>
+                      <div class="modern-select-wrap" data-tip="Chameleon matches the active card color">
+                        <select id="select-mascot-palette" class="modern-select">
+                          <option value="chameleon">Chameleon</option>
+                          <option value="mint">Mint</option>
+                          <option value="sunset">Sunset</option>
+                          <option value="gold">Gold</option>
+                          <option value="retro">Retro</option>
+                        </select>
+                        <svg class="modern-select-chev" width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                          <path d="M4.5 6.2L8 9.8L11.5 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="mascot-energy-row">
+                    <span class="mascot-field-label">Vibe</span>
+                    <div class="pill-seg mascot-energy-seg" role="group" aria-label="Mascot energy">
+                      <button type="button" class="seg-btn" data-setting="mascotEnergy" data-value="chill">Chill</button>
+                      <button type="button" class="seg-btn" data-setting="mascotEnergy" data-value="lively">Lively</button>
+                      <button type="button" class="seg-btn" data-setting="mascotEnergy" data-value="chaos">Chaos</button>
+                    </div>
+                  </div>
                 </div>
                 <div class="pref-list-row">
                   <label class="pref-list-label" for="input-opacity"><svg class="glyph" aria-hidden="true"><use href="media/icons.svg#blend"/></svg>Opacity</label>
@@ -393,6 +453,7 @@
       </div>
     </section>
 
+    <div class="mascot-stage" id="mascot-stage" aria-hidden="true"></div>
     <div class="control-tip" id="control-tip" role="tooltip" hidden></div>
 
     <div class="overflow-bar" id="overflow-bar" hidden>
@@ -431,6 +492,7 @@
     </section>
   </dialog>
   <script src="billing_dates.js"></script>
+  <script src="mascot.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

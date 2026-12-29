@@ -35,6 +35,41 @@ pub const DEFAULT_PROVIDER_TINTS: &[(&str, &str)] = &[
     ("cursor", "#38BDF8"),
 ];
 
+pub const DEFAULT_MASCOT_CHARACTER: &str = "pip";
+pub const DEFAULT_MASCOT_PALETTE: &str = "chameleon";
+pub const DEFAULT_MASCOT_ENERGY: &str = "lively";
+
+fn sanitize_mascot_character(val: Option<&str>) -> &'static str {
+    match val {
+        Some("pip") => "pip",
+        Some("spark") => "spark",
+        Some("bloop") => "bloop",
+        Some("tick") => "tick",
+        Some("swoop") => "swoop",
+        _ => DEFAULT_MASCOT_CHARACTER,
+    }
+}
+
+fn sanitize_mascot_palette(val: Option<&str>) -> &'static str {
+    match val {
+        Some("chameleon") => "chameleon",
+        Some("mint") => "mint",
+        Some("sunset") => "sunset",
+        Some("gold") => "gold",
+        Some("retro") => "retro",
+        _ => DEFAULT_MASCOT_PALETTE,
+    }
+}
+
+fn sanitize_mascot_energy(val: Option<&str>) -> &'static str {
+    match val {
+        Some("chill") => "chill",
+        Some("lively") => "lively",
+        Some("chaos") => "chaos",
+        _ => DEFAULT_MASCOT_ENERGY,
+    }
+}
+
 pub fn app_config_dir() -> PathBuf {
     let folder = if cfg!(uw_sparkle_lab) { "UsageWatchSparkleLab" } else { "LiveUsageWatch" };
     home_dir().join(".config").join(folder)
@@ -68,6 +103,10 @@ pub fn default_config() -> Json {
             "displayMode" => "remaining",
             "compact" => true,
             "autoFit" => true,
+            "mascot" => true,
+            "mascotCharacter" => DEFAULT_MASCOT_CHARACTER,
+            "mascotPalette" => DEFAULT_MASCOT_PALETTE,
+            "mascotEnergy" => DEFAULT_MASCOT_ENERGY,
             "showSecondarySections" => false,
             "showAntigravityClaudeGpt" => true,
             "providerTints" => true,
@@ -204,6 +243,10 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
     };
     let compact = src_ui.get("compact") != Some(&Json::Bool(false));
     let auto_fit = src_ui.get("autoFit") != Some(&Json::Bool(false));
+    let mascot = src_ui.get("mascot") != Some(&Json::Bool(false));
+    let mascot_character = sanitize_mascot_character(src_ui.get_str("mascotCharacter"));
+    let mascot_palette = sanitize_mascot_palette(src_ui.get_str("mascotPalette"));
+    let mascot_energy = sanitize_mascot_energy(src_ui.get_str("mascotEnergy"));
     let show_secondary_sections = match src_ui.get("showSecondarySections") {
         Some(v) => json_truthy(v),
         None => false,
@@ -299,6 +342,10 @@ pub fn merge_config(raw: Option<&Json>) -> Json {
         "displayMode" => display_mode,
         "compact" => compact,
         "autoFit" => auto_fit,
+        "mascot" => mascot,
+        "mascotCharacter" => mascot_character,
+        "mascotPalette" => mascot_palette,
+        "mascotEnergy" => mascot_energy,
         "showSecondarySections" => show_secondary_sections,
         "showAntigravityClaudeGpt" => show_ag_claude_gpt,
         "providerTints" => provider_tints,
@@ -654,6 +701,24 @@ pub fn ui_auto_fit(cfg: &Json) -> bool {
         .unwrap_or(true)
 }
 
+pub fn ui_mascot(cfg: &Json) -> bool {
+    cfg.get("ui")
+        .and_then(|u| u.get_bool("mascot"))
+        .unwrap_or(true)
+}
+
+pub fn ui_mascot_character(cfg: &Json) -> &'static str {
+    sanitize_mascot_character(cfg.get("ui").and_then(|u| u.get_str("mascotCharacter")))
+}
+
+pub fn ui_mascot_palette(cfg: &Json) -> &'static str {
+    sanitize_mascot_palette(cfg.get("ui").and_then(|u| u.get_str("mascotPalette")))
+}
+
+pub fn ui_mascot_energy(cfg: &Json) -> &'static str {
+    sanitize_mascot_energy(cfg.get("ui").and_then(|u| u.get_str("mascotEnergy")))
+}
+
 pub fn ui_auto_check_updates(cfg: &Json) -> bool {
     cfg.get("ui")
         .and_then(|u| u.get_bool("autoCheckUpdates"))
@@ -720,11 +785,59 @@ mod tests {
         let defaults = merge_config(None);
         assert!(ui_launch_at_login(&defaults));
         assert!(ui_auto_check_updates(&defaults));
+        assert!(ui_mascot(&defaults));
+        assert_eq!(ui_mascot_character(&defaults), "pip");
+        assert_eq!(ui_mascot_palette(&defaults), "chameleon");
+        assert_eq!(ui_mascot_energy(&defaults), "lively");
         let off = merge_config(Some(&json_obj! { "ui" => json_obj! {
-            "launchAtLogin" => false, "autoCheckUpdates" => false
+            "launchAtLogin" => false, "autoCheckUpdates" => false, "mascot" => false
         }}));
         assert!(!ui_launch_at_login(&off));
         assert!(!ui_auto_check_updates(&off));
+        assert!(!ui_mascot(&off));
+    }
+
+    #[test]
+    fn mascot_customization_defaults_and_strict_whitelisting() {
+        let dir = temp_dir("mascot_prefs");
+        let path = dir.join("config.json");
+        for (ch, pal, en) in [
+            ("pip", "chameleon", "chill"),
+            ("spark", "mint", "lively"),
+            ("bloop", "sunset", "chaos"),
+            ("tick", "gold", "lively"),
+            ("swoop", "retro", "chaos"),
+        ] {
+            let cfg = merge_config(Some(&json_obj! { "ui" => json_obj! {
+                "mascotCharacter" => ch,
+                "mascotPalette" => pal,
+                "mascotEnergy" => en,
+            }}));
+            assert_eq!(ui_mascot_character(&cfg), ch);
+            assert_eq!(ui_mascot_palette(&cfg), pal);
+            assert_eq!(ui_mascot_energy(&cfg), en);
+        }
+        let bad = merge_config(Some(&json_obj! { "ui" => json_obj! {
+            "mascotCharacter" => "PIP",
+            "mascotPalette" => Json::Num(2.0),
+            "mascotEnergy" => Json::Bool(true),
+        }}));
+        assert_eq!(ui_mascot_character(&bad), "pip");
+        assert_eq!(ui_mascot_palette(&bad), "chameleon");
+        assert_eq!(ui_mascot_energy(&bad), "lively");
+
+        update_config(&json_obj! { "ui" => json_obj! {
+            "mascotCharacter" => "swoop",
+            "mascotPalette" => "sunset",
+            "mascotEnergy" => "chaos",
+        }}, Some(&path));
+        update_config(&json_obj! { "ui" => json_obj! { "mascot" => false }}, Some(&path));
+        let loaded = renderer_config(&load_config(Some(&path)));
+        assert!(!ui_mascot(&loaded));
+        assert_eq!(ui_mascot_character(&loaded), "swoop");
+        assert_eq!(ui_mascot_palette(&loaded), "sunset");
+        assert_eq!(ui_mascot_energy(&loaded), "chaos");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

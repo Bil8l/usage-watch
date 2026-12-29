@@ -463,12 +463,17 @@ pub(crate) fn assemble_t3_oauth_groups(
             gemini_entries
                 .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             // Select the most restrictive model within each window independently.
+            let has_short_reset = gemini_entries.iter().any(|(_, v)| {
+                v.get("resetTime")
+                    .and_then(to_timestamp_ms_json)
+                    .is_some_and(|t| t - now <= MAX_FIVE_HOUR_RESET_AHEAD_MS)
+            });
             let mut gemini_buckets = Vec::new();
             for weekly in [false, true] {
                 let entry = gemini_entries.iter().find(|(_, info)| {
                     let reset = info.get("resetTime").and_then(to_timestamp_ms_json);
                     let long = reset.is_some_and(|t| t - now > MAX_FIVE_HOUR_RESET_AHEAD_MS);
-                    long == weekly && (weekly || reset.is_some() || gemini_entries.iter().all(|(_, v)| v.get("resetTime").is_none()))
+                    long == weekly && (weekly || reset.is_some() || !has_short_reset)
                 });
                 let quota = if weekly { gemini_quota_weekly } else { None };
                 if let Some(info) = quota.or_else(|| entry.map(|(_, info)| *info)) {

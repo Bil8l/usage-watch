@@ -103,15 +103,34 @@
       } }
     });
     publishResets('announced');
-    check(checker.classList.contains('has-announcement'), 'announcement while closed');
+    check(checker.classList.contains('has-announcement') && checker.classList.contains('has-timer'), 'announcement and timer pill while closed');
+    check(!document.getElementById('reset-btn-timer').hidden && document.getElementById('reset-btn-timer').textContent.includes('1h'), 'topbar live countdown pill');
     checker.click();
     const resets = document.getElementById('reset-rows').textContent;
     check(resets.includes('In 1h') && resets.includes('Awaiting confirmation') && resets.includes('Banked'), 'reset statuses');
+    check(Boolean(document.querySelector('#reset-rows .reset-row-ring') && document.querySelector('#reset-rows .reset-progress-fill')), 'countdown ring and progress bar rendered');
     const panelHeight = document.getElementById('reset-checker').offsetHeight;
     check(panelHeight > 0 && Math.abs(measureDesiredWindowHeight() - start - panelHeight) <= 2, 'reset panel included in auto-fit');
     await waitForHeight(start + panelHeight);
+    window.__uwReceive({
+      type: 'event', channel: 'reset:index', data: { checkedAt: Date.now() + 1, feed: {
+        codex: { status: 'none', claim: { until: new Date(Date.now() + 7200000).toISOString() } },
+        claude: { status: 'none', last: { day: '2026-12-21', type: 'banked' } },
+        antigravity: { status: 'none', last: { at: new Date(Date.now() - 120000).toISOString(), day: '2026-12-28', type: 'automatic' } }
+      } }
+    });
+    const freshResets = document.getElementById('reset-rows').textContent;
+    check(checker.classList.contains('has-announcement') && freshResets.includes('Claim ·') && freshResets.includes('New · 2m ago'), 'recent and claimable resets highlight');
+    document.querySelectorAll('#reset-rows .reset-dismiss').forEach(btn => btn.click());
+    check(!checker.classList.contains('has-announcement') && !checker.classList.contains('has-timer') && !document.getElementById('reset-rows').textContent.includes('New ·'), 'dismissing resets clears highlight, timer pill, and dot');
     checker.click();
-    publishResets('none');
+    window.__uwReceive({
+      type: 'event', channel: 'reset:index', data: { checkedAt: Date.now() + 2, feed: {
+        codex: { status: 'none' },
+        claude: { status: 'overdue' },
+        antigravity: { status: 'none', last: { day: '2026-12-21', type: 'banked' } }
+      } }
+    });
     check(!checker.classList.contains('has-announcement'), 'announcement cleared');
     await waitForHeight(start);
     check(document.querySelector('.brand-fills').getBBox().width > 0, 'brand logo');
@@ -126,8 +145,19 @@
       if (icon.getAttribute('href').endsWith('#minus')) continue;
       check(icon.getBBox().width > 0, 'missing ' + icon.getAttribute('href'));
     }
+    const mascotStage = document.getElementById('mascot-stage');
+    const mascotCanvas = mascotStage?.querySelector('.mascot-canvas');
+    const mascotHit = mascotStage?.querySelector('.mascot-hit');
+    check(window.UsageWatchMascot && mascotStage && !mascotStage.hidden && mascotCanvas?.width === 40 && mascotCanvas?.height === 40, 'mascot rendered on main view');
+    mascotHit?.click();
+    check(!mascotStage.querySelector('.mascot-bubble')?.hidden, 'mascot responds to poke');
+    window.__uwReceive({ type: 'event', channel: 'quota:alert', data: { message: '8% left · 5h', threshold: 10 } });
+    check(mascotStage.querySelector('.mascot-bubble')?.textContent === 'low quota!', 'mascot reacts to quota alert');
+    check(Math.abs(measureDesiredWindowHeight() - start) <= 2, 'mascot does not alter auto-fit height');
     els.btnSettings.click();
     await waitForHeight();
+    check(mascotStage.hidden, 'mascot hides while settings open');
+    check(els.checkMascot?.checked === true, 'mascot enabled by default in preferences');
     check(!els.btnSettingsClose.hasAttribute('data-tip'), 'close button obscures tabs');
     const expanded = innerHeight;
     check(expanded >= 375 && els.settingsHeader.offsetHeight, 'settings height ' + expanded);
@@ -168,6 +198,12 @@
         state.availableAccounts = [];
         renderAvailableAccounts();
         showRescanStatus('');
+      }
+      if (tab.dataset.settingsTab === 'preferences') {
+        check(els.mascotOptions && !els.mascotOptions.hidden, 'mascot subpanel visible when enabled');
+        check(els.selectMascotChar?.value === 'pip', 'default mascot character pip');
+        check(els.selectMascotPalette?.value === 'chameleon', 'default mascot palette chameleon');
+        check(document.querySelector('.seg-btn[data-setting="mascotEnergy"][data-value="lively"]')?.classList.contains('is-selected'), 'default mascot energy lively');
       }
       if (tab.dataset.settingsTab === 'about') {
         check(els.checkUpdates.closest('#tab-pane-about'), 'update preferences in About');
@@ -337,6 +373,7 @@
     miniToggle.click();
     await sleep(450);
     await waitForHeight(measureDesiredWindowHeight());
+    check(!mascotStage.hidden && mascotStage.classList.contains('is-mini') && mascotCanvas.width === 20, 'mascot shrinks to ultra-tiny 1x in mini view');
     const miniRows = [...els.providerList.querySelectorAll('.account-entity')];
     check(miniRows.length === 6 && miniRows.every(row => row.querySelector('.mini-identity').offsetWidth), 'six mini identities');
     const previousActivity = state.activity;
@@ -355,9 +392,26 @@
     check(miniRows[0].querySelector('.meter-track').offsetWidth > 15, 'mini meter visible');
     check(innerHeight < 200, 'mini six-account height ' + innerHeight);
     if (window.usageWatch.platform === 'win32') check(innerWidth <= 289, 'mini width');
+    // Verify topbar countdown pill fits cleanly in Mini View without overlapping #btn-mini.
+    window.__uwReceive({
+      type: 'event', channel: 'reset:index', data: { checkedAt: Date.now() + 50, feed: {
+        codex: { status: 'announced', next: new Date(Date.now() + 18 * 60000).toISOString(), next_source: 'https://x.com/example/status/mini' },
+        claude: { status: 'none' },
+        antigravity: { status: 'none' }
+      } }
+    });
+    const rPill = document.getElementById('btn-resets').getBoundingClientRect();
+    const rMini = document.getElementById('btn-mini').getBoundingClientRect();
+    check(rPill.width > 36 && rPill.right <= rMini.left + 1, 'mini topbar reset pill does not overlap btn-mini');
+    window.__uwReceive({
+      type: 'event', channel: 'reset:index', data: { checkedAt: Date.now() + 51, feed: {
+        codex: { status: 'none' }, claude: { status: 'none' }, antigravity: { status: 'none' }
+      } }
+    });
     miniToggle.click();
     await sleep(450);
     check(Math.abs(innerWidth - normalWidth) <= 1, 'restore width');
+    check(!mascotStage.hidden && !mascotStage.classList.contains('is-mini') && mascotCanvas.width === 40, 'mascot restores 2x after mini view');
     state.snapshot.providers = samples;
     renderProviders();
     // Native resize events dismiss tooltips. Hover only after auto-fit settles.
@@ -508,6 +562,7 @@
     miniToggle.click();
     await sleep(450);
     await waitForHeight(measureDesiredWindowHeight());
+    check(!mascotStage.hidden && mascotStage.classList.contains('is-mini') && mascotCanvas.width === 20, 'mascot shrinks to ultra-tiny 1x in mini view');
     check(innerHeight < 200, 'mini six-account height with ping controls ' + innerHeight);
     check(getComputedStyle(els.providerList.querySelector('[data-account-card-id="codex"] .ping-feedback')).display === 'none', 'ping feedback hidden in mini mode');
     const miniPings = [...els.providerList.querySelectorAll('.mini-ping-btn')];
@@ -595,6 +650,7 @@
     miniToggle.click();
     await sleep(450);
     await waitForHeight(measureDesiredWindowHeight());
+    check(!mascotStage.hidden && mascotStage.classList.contains('is-mini') && mascotCanvas.width === 20, 'mascot shrinks to ultra-tiny 1x in mini view');
     const miniPausedEntity = els.providerList.querySelector('[data-account-card-id="antigravity:a1"]');
     const miniPausedIdentity = miniPausedEntity.querySelector('.mini-identity');
     const miniPausedLogo = miniPausedIdentity.querySelector('.provider-logo');
@@ -669,6 +725,19 @@
     const lo1Unlocked = els.providerList.querySelector('[data-account-card-id="antigravity:lo1"]');
     const lo1Btn = lo1Unlocked?.querySelector('.account-ping-btn:not(.mini-ping-btn)');
     check(!lo1Unlocked.classList.contains('weekly-paused'), 'logged-out account clears pause once resetAt passes');
+    // Exhausted/paused account must NEVER show the green working dot, even if activity lists its key.
+    state.snapshot.providers = logoutProviders;
+    renderProviders();
+    window.__uwReceive({
+      type: 'event', channel: 'activity:update', data: {
+        antigravity: { working: true, activeCount: 1, detail: 'Working', activeAccountKeys: ['lo1', 'lo2'] }
+      }
+    });
+    const pausedLo2 = els.providerList.querySelector('[data-account-card-id="antigravity:lo2"]');
+    check(pausedLo2?.classList.contains('weekly-paused') && !pausedLo2.classList.contains('is-working'), 'exhausted account suppresses working indicator');
+    window.__uwReceive({ type: 'event', channel: 'activity:update', data: {} });
+    state.snapshot.providers = expiredLogout;
+    renderProviders();
     check(
       lo1Btn && lo1Btn.disabled === false && lo1Btn.classList.contains('is-ready') &&
       lo1Btn.querySelector('use[href$="#zap-filled"]'),

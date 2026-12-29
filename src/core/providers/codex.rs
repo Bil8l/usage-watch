@@ -690,18 +690,32 @@ impl CodexProvider {
             None
         }?;
 
+        let limit_sec = win.get_f64("limit_window_seconds");
         let remaining_pct = clamp_pct(100.0 - used_pct)?;
-        let mut reset_at = win
-            .get("reset_at")
-            .and_then(to_iso_string_json)
-            .or_else(|| win.get("resets_at").and_then(to_iso_string_json));
-        if reset_at.is_none() {
+        // OpenAI /wham/usage reports `used_percent: 0` with `reset_after_seconds == limit_window_seconds`
+        // (and a rolling `reset_at = now + window`) when no 5h/monthly window has started yet.
+        // Leave `resetAt` null for unstarted idle windows so we don't show a phantom `5h 00m`
+        // timer or falsely lock out Send Request.
+        let unstarted_idle_window = used_pct <= 0.0
+            && limit_sec.is_some_and(|lim| {
+                lim > 0.0
+                    && win
+                        .get_f64("reset_after_seconds")
+                        .is_some_and(|rem| rem >= lim - 2.0)
+            });
+        let mut reset_at = if unstarted_idle_window {
+            None
+        } else {
+            win.get("reset_at")
+                .and_then(to_iso_string_json)
+                .or_else(|| win.get("resets_at").and_then(to_iso_string_json))
+        };
+        if !unstarted_idle_window && reset_at.is_none() {
             if let Some(sec) = win.get_f64("reset_after_seconds").filter(|&s| s > 0.0) {
                 reset_at = Some(format_iso_utc(now + (sec * 1000.0).round() as i64));
             }
         }
 
-        let limit_sec = win.get_f64("limit_window_seconds");
         let label = match label_override {
             Some(l) => l.to_string(),
             None => format_window_label(limit_sec.unwrap_or(0.0)),
@@ -2230,6 +2244,65 @@ impl CodexProvider {
     }
 }
 
+pub fn extract_account_hints(
+    cards: &[Json],
+    now: i64,
+) -> Vec<crate::core::activity_tracker::CodexAccountHint> {
+    let mut out = Vec::new();
+    for card in cards {
+        let Some(ak) = card
+            .get_str("accountKey")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut reset_at_sec: Option<i64> = None;
+        let mut exhausted = false;
+        if let Some(sections) = card.get("sections").and_then(Json::as_array) {
+            for sec in sections {
+                let Some(buckets) = sec.get("buckets").and_then(Json::as_array) else {
+                    continue;
+                };
+                for b in buckets {
+                    let id = b.get_str("id").unwrap_or("");
+                    let ws = b.get_f64("windowSeconds");
+                    let reset_ms = b.get("resetAt").and_then(to_timestamp_ms_json);
+                    let is_primary = id == "codex-primary"
+                        || ws.is_some_and(|s| (17400.0..=18600.0).contains(&s));
+                    if is_primary && reset_at_sec.is_none() {
+                        if let Some(ms) = reset_ms.filter(|&t| t > now) {
+                            reset_at_sec = Some(ms / 1000);
+                        }
+                    }
+                    let unexpired = reset_ms.map_or(true, |t| t > now);
+                    if unexpired {
+                        let rem_zero = b
+                            .get_f64("remainingPct")
+                            .is_some_and(|v| v.is_finite() && (v <= 0.0 || v.round() <= 0.0));
+                        let used_full = b
+                            .get_f64("usedPct")
+                            .is_some_and(|v| v.is_finite() && v >= 100.0);
+                        let blocked = b
+                            .get_str("blockedBy")
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let weekly_paused = b.get_bool("weeklyPaused") == Some(true);
+                        if rem_zero || used_full || blocked || weekly_paused {
+                            exhausted = true;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(crate::core::activity_tracker::CodexAccountHint {
+            account_key: ak.to_ascii_lowercase(),
+            reset_at_sec,
+            exhausted,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2676,5 +2749,34 @@ mod tests {
         assert_eq!(orca_cred.refresh_token.as_deref(), Some("rt-orca-1"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unstarted_idle_five_hour_window_clears_phantom_reset_at() {
+        let now = 1798500000000i64;
+        let idle = json_obj! {
+            "used_percent" => 0,
+            "limit_window_seconds" => 18000,
+            "reset_after_seconds" => 18000,
+            "reset_at" => (now / 1000) + 18000,
+        };
+        let b_idle = CodexProvider::build_window_bucket("codex-primary", &idle, Some("5h Window"), now)
+            .expect("idle bucket");
+        assert_eq!(b_idle.get_f64("remainingPct"), Some(100.0));
+        assert!(
+            b_idle.get("resetAt").is_none_or(Json::is_null),
+            "unstarted 100% 5h 00m window should not carry a phantom resetAt"
+        );
+
+        let started = json_obj! {
+            "used_percent" => 1,
+            "limit_window_seconds" => 18000,
+            "reset_after_seconds" => 17982,
+            "reset_at" => (now / 1000) + 17982,
+        };
+        let b_started = CodexProvider::build_window_bucket("codex-primary", &started, Some("5h Window"), now)
+            .expect("started bucket");
+        assert_eq!(b_started.get_f64("remainingPct"), Some(99.0));
+        assert!(b_started.get_str("resetAt").is_some(), "active window preserves resetAt");
     }
 }

@@ -354,6 +354,7 @@ fn main() {
 
     // Pack ui/* into a single compressed blob embedded inside the executable
     let ui_dir = manifest_dir.join("ui");
+    println!("cargo:rerun-if-changed={}", ui_dir.display());
     let mut files = Vec::new();
     collect_files(&ui_dir, &ui_dir, &mut files);
     for (_, p) in &files {

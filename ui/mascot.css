@@ -1,0 +1,392 @@
+/* Pixel-art mascot overlay — strictly out of document flow, zero auto-fit impact */
+.mascot-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+  contain: layout style;
+}
+
+.mascot-actor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: none;
+  display: block;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.mascot-actor:hover {
+  background: transparent;
+}
+
+.mascot-actor:active:enabled {
+  scale: 1;
+}
+
+.mascot-canvas {
+  display: block;
+  width: 40px;
+  height: 40px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+}
+
+/* Tight clickable & draggable hit-box covering only the mascot body */
+.mascot-hit {
+  position: absolute;
+  left: 7px;
+  top: 8px;
+  width: 26px;
+  height: 30px;
+  border-radius: 6px;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+
+.mascot-hit.is-grabbed {
+  cursor: grabbing;
+}
+
+/* Pooled pixel afterimage trail canvases (dash / flip / chaos) */
+.mascot-ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 40px;
+  height: 40px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+}
+
+/* Pooled Cyan -> Amber warp portals (no GPU blur/filters) */
+.mascot-portal {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid #7dd3fc;
+  background: color-mix(in srgb, #0284c7 40%, transparent);
+  pointer-events: none;
+  transform-origin: center center;
+}
+
+.mascot-portal.is-amber {
+  border-color: #f59e0b;
+  background: color-mix(in srgb, #fde047 38%, transparent);
+}
+
+/* World-space pixel prop canvas (dropped treat, bounce ball, parachute, disco ball) */
+.mascot-prop {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 24px;
+  height: 24px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+}
+
+.mascot-bubble {
+  position: absolute;
+  left: 50%;
+  bottom: 38px;
+  top: auto;
+  transform: translateX(-50%);
+  padding: 2px 6px;
+  border-radius: 5px;
+  font: 600 10px/1.25 Geist, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  background: var(--floating);
+  color: var(--mascot-accent, var(--accent));
+  border: 1px solid color-mix(in srgb, var(--mascot-accent, var(--accent)) 55%, var(--edge));
+  box-shadow: 0 3px 10px #00000055;
+}
+
+.mascot-bubble[data-tone="warn"] {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 60%, var(--edge));
+}
+
+.mascot-bubble[data-tone="crit"] {
+  color: var(--crit);
+  border-color: color-mix(in srgb, var(--crit) 65%, var(--edge));
+}
+
+.mascot-bubble[data-tone="cook"] {
+  color: #fb923c;
+  border-color: color-mix(in srgb, #fb923c 65%, var(--edge));
+}
+
+[data-theme="light"] .mascot-bubble[data-tone="cook"] {
+  color: #c2410c;
+  border-color: color-mix(in srgb, #ea580c 60%, var(--edge));
+}
+
+.mascot-bubble[data-tone="swarm"] {
+  color: #7dd3fc;
+  border-color: color-mix(in srgb, #38bdf8 65%, var(--edge));
+}
+
+[data-theme="light"] .mascot-bubble[data-tone="swarm"] {
+  color: #0369a1;
+  border-color: color-mix(in srgb, #0284c7 60%, var(--edge));
+}
+
+.mascot-bubble[data-tone="zerg"] {
+  color: #e879f9;
+  border-color: color-mix(in srgb, #d946ef 65%, var(--edge));
+}
+
+[data-theme="light"] .mascot-bubble[data-tone="zerg"] {
+  color: #a21caf;
+  border-color: color-mix(in srgb, #c026d3 60%, var(--edge));
+}
+
+.mascot-bubble[data-tone="mega"] {
+  color: #fde047;
+  font-weight: 700;
+  border-color: color-mix(in srgb, #f59e0b 75%, var(--edge));
+  box-shadow: 0 3px 12px #f59e0b40;
+}
+
+[data-theme="light"] .mascot-bubble[data-tone="mega"] {
+  color: #b45309;
+  border-color: color-mix(in srgb, #d97706 70%, var(--edge));
+  box-shadow: 0 3px 10px #d9770633;
+}
+
+/* Pooled mini-swarm / zergling / flamebit pixel critters */
+.mascot-critter {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 16px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.mascot-bubble[data-align="left"] {
+  left: 2px;
+  right: auto;
+  transform: none;
+}
+
+.mascot-bubble[data-align="right"] {
+  left: auto;
+  right: 2px;
+  transform: none;
+}
+
+.mascot-bubble[data-pos="below"] {
+  bottom: auto;
+  top: 38px;
+}
+
+.mascot-bubble[data-pos="side-right"] {
+  bottom: auto;
+  top: 50%;
+  left: calc(100% + 4px);
+  right: auto;
+  transform: translateY(-50%);
+}
+
+.mascot-bubble[data-pos="side-left"] {
+  bottom: auto;
+  top: 50%;
+  left: auto;
+  right: calc(100% + 4px);
+  transform: translateY(-50%);
+}
+
+.mascot-spark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 3px;
+  height: 3px;
+  pointer-events: none;
+}
+
+.mascot-spark.is-confetti {
+  width: 4px;
+  height: 3px;
+}
+
+/* Mini view: crisp 34x34px pixelated display (bigger & easier to see facial expressions!) */
+.mascot-stage.is-mini .mascot-actor,
+.mascot-stage.is-mini .mascot-canvas,
+.mascot-stage.is-mini .mascot-ghost {
+  width: 34px;
+  height: 34px;
+}
+
+.mascot-stage.is-mini .mascot-hit {
+  left: 4px;
+  top: 4px;
+  width: 26px;
+  height: 28px;
+}
+
+.mascot-stage.is-mini .mascot-portal {
+  width: 14px;
+  height: 20px;
+}
+
+.mascot-stage.is-mini .mascot-prop {
+  width: 22px;
+  height: 22px;
+}
+
+.mascot-stage.is-mini .mascot-critter {
+  width: 15px;
+  height: 15px;
+}
+
+.mascot-stage.is-mini .mascot-bubble {
+  bottom: 34px;
+  font-size: 9.5px;
+  padding: 2px 5px;
+}
+
+.mascot-stage.is-mini .mascot-bubble[data-pos="below"] {
+  bottom: auto;
+  top: 34px;
+}
+
+.mascot-stage.is-mini .mascot-bubble[data-pos="side-right"],
+.mascot-stage.is-mini .mascot-bubble[data-pos="side-left"] {
+  bottom: auto;
+  top: 50%;
+}
+
+/* Mascot collapsible customization sub-panel in Settings -> Preferences -> Display */
+.pref-list-row + .mascot-subpanel,
+.mascot-subpanel + .pref-list-row {
+  border-top: 1px solid var(--line);
+}
+
+.mascot-subpanel {
+  display: grid;
+  gap: 7px;
+  padding: 7px 10px 8px;
+  background: color-mix(in srgb, var(--hover) 45%, transparent);
+  min-width: 0;
+}
+
+.mascot-sub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.mascot-field {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mascot-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 530;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mascot-subpanel .modern-select-wrap {
+  width: 100%;
+  min-width: 0;
+}
+
+.mascot-subpanel .modern-select {
+  width: 100%;
+  padding: 4px 20px 4px 7px;
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+
+.mascot-palette-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  border: 1px solid var(--edge);
+  background: var(--accent);
+}
+
+.mascot-palette-dot[data-palette="chameleon"] {
+  background: conic-gradient(#60A5FA, #E08B67, #4ADE80, #A78BFA, #60A5FA);
+}
+
+.mascot-palette-dot[data-palette="mint"] { background: #70ebc0; }
+.mascot-palette-dot[data-palette="sunset"] { background: #ff6b8b; }
+.mascot-palette-dot[data-palette="gold"] { background: #f4c44e; }
+.mascot-palette-dot[data-palette="retro"] { background: #8bac0f; }
+
+.mascot-energy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mascot-energy-seg {
+  --count: 3;
+  flex: 1;
+  max-width: 196px;
+  min-width: 0;
+}
+
+.mascot-energy-seg .seg-btn {
+  font-size: 11px;
+  padding: 0 4px;
+  min-height: 21px;
+}
+
+@media (max-width: 315px) {
+  .mascot-subpanel {
+    padding: 6px 7px 7px;
+  }
+  .mascot-energy-seg .seg-btn {
+    font-size: 10.5px;
+    padding: 0 2px;
+  }
+}
+
+:root.is-hidden .mascot-stage {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mascot-spark,
+  .mascot-ghost,
+  .mascot-portal,
+  .mascot-critter {
+    display: none !important;
+  }
+}

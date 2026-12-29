@@ -47,7 +47,7 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 1. Sign in to your AI tools on this computer, then open Usage Watch.
 2. In **Settings → Accounts**, select a provider to show or hide it. Select its dot to change the color. Use **Rescan** to find a missing account.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
-4. Open **Reset checker** with the clock button to see extra provider-wide resets for Codex, Claude and Antigravity. Usage Watch checks [The Reset Index](https://theresetcompany.ai) in the background, including in the tray. New announcements trigger a desktop notification. Estimates stay silent. Personal account timers stay separate.
+4. Open **Reset checker** with the clock button to see extra provider-wide resets for Codex, Claude and Antigravity. Usage Watch checks [The Reset Index](https://theresetcompany.ai) in the background, including in the tray. Announced, landed, and claimable resets trigger a desktop notification and live countdown, while estimates stay silent. When an announced reset lands early on your accounts, Usage Watch stops the countdown and marks it landed.
 
 ### [New in v1.6.6](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.6)
 

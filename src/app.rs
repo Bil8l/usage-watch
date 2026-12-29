@@ -403,12 +403,14 @@ struct SharedState {
     last_poll_at: AtomicI64,
     is_quitting: AtomicBool,
     reset_index: Mutex<Json>,
+    reset_poll_lock: Mutex<()>,
     poll_in_flight: AtomicBool,
     quit_reason: Mutex<&'static str>,
     last_renderer_recovery: AtomicI64,
     poll_wake: (Mutex<u64>, Condvar),
     update_wake: (Mutex<u64>, Condvar),
     activity_wake: (Mutex<u64>, Condvar),
+    reset_wake: (Mutex<u64>, Condvar),
     post_work_gen: AtomicU64,
     account_watcher: Mutex<AccountWatcher>,
     sign_in_cancel: Arc<AtomicBool>,
@@ -450,6 +452,33 @@ impl SharedState {
         };
         win.borrow().post_web_json(&msg);
     }
+}
+
+#[cfg(not(uw_sparkle_lab))]
+fn poll_reset_index_now(
+    st: &Arc<SharedState>,
+    wh: &Arc<UiWindowHandle>,
+    min_gap_ms: i64,
+) -> Json {
+    let _guard = st.reset_poll_lock.lock().unwrap();
+    let mut cache = st.reset_index.lock().unwrap().clone();
+    let now = now_ms();
+    let checked_at = cache.get_i64("checkedAt").unwrap_or(0);
+    if min_gap_ms > 0 && checked_at > 0 && now.saturating_sub(checked_at) < min_gap_ms {
+        return cache;
+    }
+    let alerts = crate::core::reset_index::poll(&mut cache);
+    *st.reset_index.lock().unwrap() = cache.clone();
+    push_event_async(st, wh, "reset:index", cache.clone());
+    if let Some((title, body)) = crate::core::reset_index::format_notification(&alerts) {
+        let handle = wh.clone();
+        st.post_ui(move || handle.with_window(|w| {
+            w.borrow().show_balloon(title, &body);
+            #[cfg(windows)]
+            play_refill_chime();
+        }));
+    }
+    cache
 }
 
 fn push_event_async(state: &Arc<SharedState>, win_holder: &Arc<UiWindowHandle>, channel: &'static str, data: Json) {
@@ -675,6 +704,15 @@ fn run_poll(
             .unwrap_or(&[]);
         let alert_msg = state.alerts.lock().unwrap().collect(provs, threshold);
         if let Some(content) = alert_msg {
+            push_event_async(
+                state,
+                win_handle,
+                "quota:alert",
+                json_obj! {
+                    "message" => content.clone(),
+                    "threshold" => threshold,
+                },
+            );
             let wh = win_handle.clone();
             state.post_ui(move || {
                 wh.with_window(|w| {
@@ -1117,6 +1155,22 @@ fn handle_invoke(
             state.send_reply(win, id, true, res, None);
         }
 
+        #[cfg(uw_sparkle_lab)]
+        "reset:refresh" => {
+            let cur = state.reset_index.lock().unwrap().clone();
+            state.send_reply(win, id, true, cur, None);
+        }
+
+        #[cfg(not(uw_sparkle_lab))]
+        "reset:refresh" => {
+            let st = state.clone();
+            let wh = win_handle.clone();
+            std::thread::spawn(move || {
+                let res = poll_reset_index_now(&st, &wh, 10_000);
+                push_reply_async(&st, &wh, id, true, res, None);
+            });
+        }
+
         #[cfg(not(uw_sparkle_lab))]
         "quota:refresh" => {
             let force = args
@@ -1126,6 +1180,13 @@ fn handle_invoke(
             let allow_cli_fallbacks = force && args.get_bool("manual") == Some(true);
             let st = state.clone();
             let wh = win_handle.clone();
+            if allow_cli_fallbacks {
+                let st_r = state.clone();
+                let wh_r = win_handle.clone();
+                std::thread::spawn(move || {
+                    let _ = poll_reset_index_now(&st_r, &wh_r, 15_000);
+                });
+            }
             std::thread::spawn(move || {
                 let res = run_poll(
                     &st,
@@ -2020,12 +2081,14 @@ pub fn entry() {
         last_poll_at: AtomicI64::new(0),
         is_quitting: AtomicBool::new(false),
         reset_index: Mutex::new(crate::core::reset_index::load()),
+        reset_poll_lock: Mutex::new(()),
         poll_in_flight: AtomicBool::new(false),
         quit_reason: Mutex::new("system"),
         last_renderer_recovery: AtomicI64::new(0),
         poll_wake: (Mutex::new(0), Condvar::new()),
         update_wake: (Mutex::new(0), Condvar::new()),
         activity_wake: (Mutex::new(0), Condvar::new()),
+        reset_wake: (Mutex::new(0), Condvar::new()),
         post_work_gen: AtomicU64::new(0),
         account_watcher: Mutex::new(AccountWatcher::new(None)),
         sign_in_cancel: Arc::new(AtomicBool::new(false)),
@@ -2164,6 +2227,11 @@ pub fn entry() {
         TrayCommand::RefreshNow => {
             let st = cb_state_tray.clone();
             let wh = cb_wh_tray.clone();
+            let st_r = cb_state_tray.clone();
+            let wh_r = cb_wh_tray.clone();
+            std::thread::spawn(move || {
+                let _ = poll_reset_index_now(&st_r, &wh_r, 15_000);
+            });
             std::thread::spawn(move || {
                 let _ = run_poll(
                     &st,
@@ -2377,6 +2445,7 @@ pub fn entry() {
             &cb_state_quit.poll_wake,
             &cb_state_quit.update_wake,
             &cb_state_quit.activity_wake,
+            &cb_state_quit.reset_wake,
         ] {
             let mut g = pair.0.lock().unwrap();
             *g = g.wrapping_add(1);
@@ -2433,23 +2502,21 @@ pub fn entry() {
         let st = state.clone();
         let wh = win_handle.clone();
         std::thread::spawn(move || {
-            let mut cache = st.reset_index.lock().unwrap().clone();
             while !st.is_quitting.load(Ordering::Acquire) {
-                let wait = cache.get_i64("nextCheck").unwrap_or(0).saturating_sub(now_ms());
+                let now = now_ms();
+                let next_check = {
+                    let guard = st.reset_index.lock().unwrap();
+                    crate::core::reset_index::effective_next_check(&guard, now)
+                };
+                let wait = next_check.saturating_sub(now);
                 if wait > 0 {
-                    // Recheck the wall clock after sleep or hibernation.
-                    std::thread::sleep(Duration::from_millis(wait.min(30_000) as u64));
+                    // Recheck the wall clock after sleep/hibernation, waking immediately on quit.
+                    let (lock, cvar) = &st.reset_wake;
+                    let g = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout(g, Duration::from_millis(wait.min(30_000) as u64));
                     continue;
                 }
-                let alerts = crate::core::reset_index::poll(&mut cache);
-                *st.reset_index.lock().unwrap() = cache.clone();
-                push_event_async(&st, &wh, "reset:index", cache.clone());
-                if !alerts.is_empty() {
-                    let handle = wh.clone();
-                    st.post_ui(move || handle.with_window(|w| {
-                        w.borrow().show_balloon("Provider reset announced", &alerts.join("\n"));
-                    }));
-                }
+                let _ = poll_reset_index_now(&st, &wh, 0);
             }
         });
     }

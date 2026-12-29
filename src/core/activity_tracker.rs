@@ -33,6 +33,9 @@ use crate::platform::watcher::{watch_dir, DirWatcher};
 pub const DEFAULT_STALE_MS: i64 = 300_000;
 const CLAUDE_LIVE_PID_STALE_MS: i64 = 10 * 60 * 1000;
 const AG_DB_STALE_MS: i64 = 10 * 60 * 1000;
+const T3_DB_MAX_IDLE_MS: i64 = 24 * 60 * 60 * 1000;
+const T3_TURN_MAX_AGE_MS: i64 = 2 * 60 * 60 * 1000;
+const CODEX_STATE_REFRESH_MS: i64 = 4_000;
 const TAIL_READ_BYTES: usize = 16 * 1024;
 const TAIL_FALLBACK_BYTES: usize = 64 * 1024;
 const DIR_RESCAN_WATCHED_MS: i64 = 20_000;
@@ -492,7 +495,9 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
         return json_obj! { "working" => false, "decisive" => false };
     }
 
+    let mut rate_limit_reset_sec: Option<i64> = None;
     let age_ms = now - mtime_ms;
+    let mut found: Option<Json> = None;
     for line in lines.iter().rev() {
         let Ok(entry) = Json::parse(line) else {
             continue;
@@ -503,12 +508,23 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
 
         let typ = entry.get_str("type").unwrap_or("");
         if typ == "event_msg" {
-            let p_type = entry
-                .get("payload")
-                .and_then(|p| p.get_str("type"))
-                .unwrap_or("");
+            let payload = entry.get("payload");
+            let p_type = payload.and_then(|p| p.get_str("type")).unwrap_or("");
+            if rate_limit_reset_sec.is_none() && p_type == "token_count" {
+                rate_limit_reset_sec = payload
+                    .and_then(|p| p.get("rate_limits"))
+                    .and_then(|r| r.get("primary"))
+                    .and_then(|p| p.get_i64("resets_at"));
+            }
+            if found.is_some() {
+                if rate_limit_reset_sec.is_some() {
+                    break;
+                }
+                continue;
+            }
             if CODEX_TERMINAL_EVENTS.contains(&p_type) {
-                return json_obj! { "working" => false, "decisive" => true };
+                found = Some(json_obj! { "working" => false, "decisive" => true });
+                continue;
             }
             if CODEX_ACTIVE_EVENTS.contains(&p_type) {
                 let detail = if p_type.contains("exec")
@@ -521,8 +537,13 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
                 } else {
                     "Working"
                 };
-                return json_obj! { "working" => true, "detail" => detail, "decisive" => true };
+                found = Some(json_obj! { "working" => true, "detail" => detail, "decisive" => true });
+                continue;
             }
+            continue;
+        }
+
+        if found.is_some() {
             continue;
         }
 
@@ -531,11 +552,12 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
             let p_type = payload.and_then(|p| p.get_str("type")).unwrap_or("");
             let role = payload.and_then(|p| p.get_str("role")).unwrap_or("");
             if p_type == "message" && role == "assistant" {
-                return if age_ms <= 20_000 {
-                    json_obj! { "working" => true, "detail" => "Generating", "decisive" => true }
-                } else {
-                    json_obj! { "working" => false, "decisive" => true }
-                };
+                if age_ms <= 20_000 {
+                    found = Some(json_obj! { "working" => true, "detail" => "Generating", "decisive" => true });
+                }
+                // If > 20s old, keep scanning backward to distinguish an in-progress turn
+                // (open task_started) from a completed one (task_complete).
+                continue;
             }
             if matches!(
                 p_type,
@@ -544,12 +566,15 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
                     | "custom_tool_call"
                     | "custom_tool_call_output"
             ) {
-                return json_obj! { "working" => true, "detail" => "Running tool", "decisive" => true };
+                found = Some(json_obj! { "working" => true, "detail" => "Running tool", "decisive" => true });
+                continue;
             }
             if p_type == "reasoning" {
-                return json_obj! { "working" => true, "detail" => "Reasoning", "decisive" => true };
+                found = Some(json_obj! { "working" => true, "detail" => "Reasoning", "decisive" => true });
+                continue;
             }
-            return json_obj! { "working" => true, "detail" => "Working", "decisive" => true };
+            found = Some(json_obj! { "working" => true, "detail" => "Working", "decisive" => true });
+            continue;
         }
 
         if matches!(
@@ -559,15 +584,19 @@ pub fn classify_codex_tail(lines: &[String], mtime_ms: i64, now: i64, stale_ms: 
                 | "world_state"
                 | "inter_agent_communication_metadata"
         ) {
-            return if age_ms <= 45_000 {
-                json_obj! { "working" => true, "detail" => "Working", "decisive" => true }
-            } else {
-                json_obj! { "working" => false, "decisive" => true }
-            };
+            if age_ms <= 45_000 {
+                found = Some(json_obj! { "working" => true, "detail" => "Working", "decisive" => true });
+            }
+            // If > 45s old, continue scanning for an earlier active vs terminal event.
+            continue;
         }
     }
 
-    json_obj! { "working" => false, "decisive" => false }
+    let mut out = found.unwrap_or_else(|| json_obj! { "working" => false, "decisive" => false });
+    if let Some(rsec) = rate_limit_reset_sec {
+        out.set("rateLimitResetSec", Json::from(rsec));
+    }
+    out
 }
 
 pub fn classify_opencode_message(
@@ -725,10 +754,122 @@ struct DbCheckCacheEntry {
     result: Json,
 }
 
-struct T3CacheEntry {
-    mtime_ms: i64,
-    size_fp: u64,
-    keys: Vec<String>,
+#[derive(Clone, Debug)]
+struct T3ActiveRun {
+    provider_kind: &'static str,
+    instance_id: String,
+    native_thread_id: Option<String>,
+}
+
+fn classify_t3_provider_kind(driver: &str, provider: &str, instance_id: &str) -> Option<&'static str> {
+    let d = driver.trim();
+    let p = provider.trim();
+    let inst = instance_id.trim();
+    if d.eq_ignore_ascii_case("antigravity")
+        || p.eq_ignore_ascii_case("antigravity")
+        || p.starts_with("antigravity_")
+        || inst == "antigravity"
+        || inst.starts_with("antigravity_")
+    {
+        return Some("antigravity");
+    }
+    if d.eq_ignore_ascii_case("codex")
+        || p.eq_ignore_ascii_case("codex")
+        || p.starts_with("codex_")
+        || inst == "codex"
+        || inst.starts_with("codex_")
+    {
+        return Some("codex");
+    }
+    if d.eq_ignore_ascii_case("claudeAgent")
+        || d.eq_ignore_ascii_case("claude")
+        || p.eq_ignore_ascii_case("claudeAgent")
+        || p.eq_ignore_ascii_case("claude")
+        || p.starts_with("claude_")
+        || inst.eq_ignore_ascii_case("claudeAgent")
+        || inst.starts_with("claude_")
+    {
+        return Some("claude");
+    }
+    if d.eq_ignore_ascii_case("opencode")
+        || p.eq_ignore_ascii_case("opencode")
+        || inst.eq_ignore_ascii_case("opencode")
+    {
+        return Some("acp:opencode");
+    }
+    let inst_lower = inst.to_ascii_lowercase();
+    let p_lower = p.to_ascii_lowercase();
+    if inst_lower.contains("copilot") || p_lower.contains("copilot") {
+        return Some("copilot");
+    }
+    None
+}
+
+fn extract_t3_native_thread_id(payload_json: &str) -> Option<String> {
+    if payload_json.is_empty() || !payload_json.contains("nativeThreadRef") {
+        return None;
+    }
+    let parsed = Json::parse(payload_json).ok()?;
+    parsed
+        .get("nativeThreadRef")
+        .and_then(|r| r.get_str("nativeId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_path_key(p: &Path) -> String {
+    let lossy = p.to_string_lossy();
+    let raw = strip_win_extended_prefix(&lossy);
+    #[cfg(windows)]
+    {
+        raw.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.to_string()
+    }
+}
+
+fn read_codex_auth_account_id(auth_path: &Path) -> Option<String> {
+    let parsed = read_json_safe(auth_path)?;
+    if let Some(id) = parsed
+        .get("tokens")
+        .and_then(|t| t.get_str("account_id"))
+        .or_else(|| parsed.get_str("accountId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_ascii_lowercase());
+    }
+    for tok in [
+        parsed.get("tokens").and_then(|t| t.get_str("id_token")),
+        parsed.get("tokens").and_then(|t| t.get_str("access_token")),
+        parsed.get_str("access_token"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(claims) = crate::utils::decode_jwt_payload(tok) {
+            if let Some(id) = claims
+                .get("https://api.openai.com/auth")
+                .and_then(|a| a.get_str("chatgpt_account_id"))
+                .or_else(|| claims.get_str("chatgpt_account_id"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(id.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexAccountHint {
+    pub account_key: String,
+    pub reset_at_sec: Option<i64>,
+    pub exhausted: bool,
 }
 
 struct WatchedFileList {
@@ -787,12 +928,18 @@ pub struct ActivityTracker {
     codex_dir_files: Vec<PathBuf>,
     last_codex_dir_scan: i64,
     codex_thread_paths: Vec<PathBuf>,
+    codex_path_accounts: HashMap<String, String>,
+    codex_id_accounts: HashMap<String, String>,
+    codex_account_hints: Vec<CodexAccountHint>,
     last_codex_state_fp: (i64, u64),
-    codex_auth_cache: (i64, Option<String>),
+    last_codex_state_read_ms: i64,
+    codex_auth_cache: (i64, u64, Option<String>),
     copilot_event_files: Vec<PathBuf>,
     last_copilot_dir_scan: i64,
     db_check_cache: HashMap<String, DbCheckCacheEntry>,
-    t3_cache: Option<T3CacheEntry>,
+    t3_poll_cache: Option<(i64, Vec<T3ActiveRun>)>,
+    t3_disk_ag_profiles: HashMap<String, (i64, Option<String>)>,
+    t3_codex_instance_accounts: HashMap<String, (i64, Option<String>)>,
 
     // Real-time watcher hint tracking (zero thread-per-event spawning)
     watched_claude_files: Arc<Mutex<WatchedFileList>>,
@@ -832,12 +979,18 @@ impl ActivityTracker {
             codex_dir_files: Vec::new(),
             last_codex_dir_scan: 0,
             codex_thread_paths: Vec::new(),
+            codex_path_accounts: HashMap::new(),
+            codex_id_accounts: HashMap::new(),
+            codex_account_hints: Vec::new(),
             last_codex_state_fp: (0, 0),
-            codex_auth_cache: (0, None),
+            last_codex_state_read_ms: 0,
+            codex_auth_cache: (0, 0, None),
             copilot_event_files: Vec::new(),
             last_copilot_dir_scan: 0,
             db_check_cache: HashMap::new(),
-            t3_cache: None,
+            t3_poll_cache: None,
+            t3_disk_ag_profiles: HashMap::new(),
+            t3_codex_instance_accounts: HashMap::new(),
             watched_claude_files: Arc::new(Mutex::new(WatchedFileList::new())),
             watched_codex_files: Arc::new(Mutex::new(WatchedFileList::new())),
             watched_cursor_files: Arc::new(Mutex::new(WatchedFileList::new())),
@@ -956,7 +1109,7 @@ impl ActivityTracker {
             }
         }
 
-        // Watch SQLite WAL directories for instant Codex, Antigravity, Copilot, OpenCode updates
+        // Watch SQLite WAL directories for instant Codex, Antigravity, Copilot, OpenCode, and T3 Code updates
         {
             let dir = self.home_dir.join(".codex").join("sqlite");
             let hinted = Arc::clone(&self.hinted_providers);
@@ -965,6 +1118,36 @@ impl ActivityTracker {
             self.add_watcher(&dir, false, move |name| {
                 if name.starts_with("codex.db") {
                     Self::record_hint(&hinted, &disposed, "codex", &cb);
+                }
+            });
+        }
+        {
+            let dir = self.home_dir.join(".codex");
+            let hinted = Arc::clone(&self.hinted_providers);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("state_5.sqlite") {
+                    Self::record_hint(&hinted, &disposed, "codex", &cb);
+                }
+            });
+        }
+        {
+            let dir = self.home_dir.join(".t3").join("userdata");
+            let hinted = Arc::clone(&self.hinted_providers);
+            let disposed = Arc::clone(&self.disposed);
+            let cb = Arc::clone(&on_hint);
+            self.add_watcher(&dir, false, move |name| {
+                if name.starts_with("statev2.sqlite") {
+                    if disposed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(mut set) = hinted.lock() {
+                        for prov in ["antigravity", "codex", "claude", "copilot", "acp:opencode"] {
+                            set.insert(prov);
+                        }
+                    }
+                    cb();
                 }
             });
         }
@@ -1032,13 +1215,48 @@ impl ActivityTracker {
 
     pub fn set_t3_profiles(&mut self, profiles: HashMap<String, String>) {
         self.t3_profiles = profiles;
-        self.t3_cache = None;
+        self.t3_poll_cache = None;
     }
 
     pub fn set_ag_cli_account(&mut self, email: Option<String>) {
         self.ag_cli_account = email
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| e.contains('@'));
+    }
+
+    pub fn set_codex_accounts(&mut self, hints: Vec<CodexAccountHint>) {
+        self.codex_account_hints = hints
+            .into_iter()
+            .filter(|h| !h.account_key.trim().is_empty())
+            .map(|mut h| {
+                h.account_key = h.account_key.trim().to_ascii_lowercase();
+                h
+            })
+            .collect();
+    }
+
+    fn is_codex_account_exhausted(&self, key: &str) -> bool {
+        self.codex_account_hints
+            .iter()
+            .any(|h| h.account_key.eq_ignore_ascii_case(key) && h.exhausted)
+    }
+
+    fn match_codex_account_by_reset(&self, reset_sec: i64) -> Option<String> {
+        let mut matched: Option<&str> = None;
+        for h in &self.codex_account_hints {
+            if h.exhausted {
+                continue;
+            }
+            if let Some(rs) = h.reset_at_sec {
+                if (rs - reset_sec).abs() <= 15 {
+                    if matched.is_some() {
+                        return None; // ambiguous
+                    }
+                    matched = Some(h.account_key.as_str());
+                }
+            }
+        }
+        matched.map(str::to_string)
     }
 
     fn get_cached_tail<F>(&mut self, file_path: &Path, st: FileStat, classifier: F) -> Json
@@ -1566,64 +1784,353 @@ impl ActivityTracker {
         out
     }
 
-    fn active_t3_accounts(&mut self, now: i64) -> Vec<String> {
-        if self.t3_profiles.is_empty() {
-            return Vec::new();
+    fn get_t3_active_runs(&mut self, now: i64) -> Vec<T3ActiveRun> {
+        if let Some((cached_at, ref runs)) = self.t3_poll_cache {
+            if cached_at == now {
+                return runs.clone();
+            }
         }
+
         let file = self
             .home_dir
             .join(".t3")
             .join("userdata")
             .join("statev2.sqlite");
         let wal = PathBuf::from(format!("{}-wal", file.display()));
-        let (mtime, size_fp) = newest_mtime_and_size_fp(&[file.clone(), wal]);
-        if mtime == 0 || (now - mtime) > AG_DB_STALE_MS {
+        let (mtime, _) = newest_mtime_and_size_fp(&[file.clone(), wal]);
+        if mtime == 0 || (now - mtime) > T3_DB_MAX_IDLE_MS {
+            self.t3_poll_cache = Some((now, Vec::new()));
             return Vec::new();
         }
-        if let Some(ref cached) = self.t3_cache {
-            if cached.mtime_ms == mtime && cached.size_fp == size_fp {
-                return cached.keys.clone();
+        let db_recent = (now - mtime) <= AG_DB_STALE_MS;
+
+        let Some(db) = SqliteDb::open_readonly(&file) else {
+            return self
+                .t3_poll_cache
+                .as_ref()
+                .map(|(_, runs)| runs.clone())
+                .unwrap_or_default();
+        };
+
+        let turns_sql = "SELECT COALESCE(p.driver, '') AS driver, \
+                                COALESCE(p.provider, '') AS provider, \
+                                COALESCE(p.provider_instance_id, '') AS instance, \
+                                p.provider_thread_id AS thread_id, \
+                                COALESCE(p.payload_json, '') AS thread_payload, \
+                                t.status AS status, \
+                                COALESCE(t.started_at, '') AS started_at, \
+                                COALESCE(p.updated_at, '') AS updated_at \
+                         FROM orchestration_v2_projection_provider_turns t \
+                         JOIN orchestration_v2_projection_provider_threads p \
+                           ON p.provider_thread_id = t.provider_thread_id \
+                         WHERE t.status IN ('starting', 'running', 'waiting') \
+                           AND t.completed_at IS NULL";
+        let turns_fallback_sql = "SELECT COALESCE(p.driver, '') AS driver, \
+                                         '' AS provider, \
+                                         COALESCE(p.provider_instance_id, '') AS instance, \
+                                         p.provider_thread_id AS thread_id, \
+                                         '' AS thread_payload, \
+                                         t.status AS status, \
+                                         '' AS started_at, \
+                                         '' AS updated_at \
+                                  FROM orchestration_v2_projection_provider_turns t \
+                                  JOIN orchestration_v2_projection_provider_threads p \
+                                    ON p.provider_thread_id = t.provider_thread_id \
+                                  WHERE t.status IN ('starting', 'running', 'waiting') \
+                                    AND t.completed_at IS NULL";
+
+        let mut runs: Vec<T3ActiveRun> = Vec::new();
+        let mut seen_keys: HashSet<(&'static str, String, String)> = HashSet::new();
+        let mut waiting_threads: HashSet<String> = HashSet::new();
+
+        let is_row_fresh = |row: &[(String, SqlValue)]| -> bool {
+            let started_ms = SqliteDb::row_get(row, "started_at")
+                .map(sql_value_to_json)
+                .and_then(|v| parse_sql_timestamp_ms(&v))
+                .unwrap_or(0);
+            let updated_ms = SqliteDb::row_get(row, "updated_at")
+                .map(sql_value_to_json)
+                .and_then(|v| parse_sql_timestamp_ms(&v))
+                .unwrap_or(0);
+            let latest_ts = started_ms.max(updated_ms);
+            if latest_ts > 0 {
+                if (now - latest_ts) > T3_TURN_MAX_AGE_MS {
+                    return false;
+                }
+                db_recent || (now - latest_ts) <= AG_DB_STALE_MS
+            } else {
+                db_recent
+            }
+        };
+
+        let turn_rows = db
+            .query_rows(turns_sql, &[])
+            .or_else(|_| db.query_rows(turns_fallback_sql, &[]));
+        if let Ok(rows) = turn_rows {
+            for row in &rows {
+                let status = SqliteDb::row_get(row, "status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let thread_id = SqliteDb::row_get(row, "thread_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if status == "waiting" {
+                    if !thread_id.is_empty() {
+                        waiting_threads.insert(thread_id);
+                    }
+                    continue;
+                }
+                if !matches!(status, "starting" | "running") || !is_row_fresh(row) {
+                    continue;
+                }
+                let driver = SqliteDb::row_get(row, "driver")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let provider = SqliteDb::row_get(row, "provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let instance_raw = SqliteDb::row_get(row, "instance")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let Some(kind) = classify_t3_provider_kind(driver, provider, instance_raw) else {
+                    continue;
+                };
+                let instance_id = if !instance_raw.is_empty() {
+                    instance_raw.to_string()
+                } else if !provider.is_empty() {
+                    provider.to_string()
+                } else {
+                    driver.to_string()
+                };
+                if !seen_keys.insert((kind, instance_id.clone(), thread_id.clone())) {
+                    continue;
+                }
+                let payload = SqliteDb::row_get(row, "thread_payload")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                runs.push(T3ActiveRun {
+                    provider_kind: kind,
+                    instance_id,
+                    native_thread_id: extract_t3_native_thread_id(payload),
+                });
             }
         }
 
-        let query_res = SqliteDb::open_readonly(&file).and_then(|db| {
-            let sql = "SELECT DISTINCT p.provider_instance_id AS instance \
-                       FROM orchestration_v2_projection_provider_threads p \
-                       WHERE p.driver = 'antigravity' AND p.status = 'active' \
-                         AND EXISTS ( \
-                           SELECT 1 FROM orchestration_v2_projection_provider_turns t \
-                           WHERE t.provider_thread_id = p.provider_thread_id \
-                             AND t.status = 'running' AND t.completed_at IS NULL \
-                         )";
-            db.query_rows(sql, &[]).ok()
-        });
+        // Also check active runs to cover the startup window before a provider turn is created.
+        let runs_sql = "SELECT COALESCE(p.driver, '') AS driver, \
+                               COALESCE(r.provider, '') AS provider, \
+                               COALESCE(r.provider_instance_id, p.provider_instance_id, r.provider, '') AS instance, \
+                               COALESCE(r.provider_thread_id, r.thread_id, '') AS thread_id, \
+                               COALESCE(p.payload_json, '') AS thread_payload, \
+                               r.status AS status, \
+                               COALESCE(r.requested_at, '') AS started_at, \
+                               COALESCE(p.updated_at, r.requested_at, '') AS updated_at \
+                        FROM orchestration_v2_projection_runs r \
+                        LEFT JOIN orchestration_v2_projection_provider_threads p \
+                          ON p.provider_thread_id = r.provider_thread_id \
+                        WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') \
+                          AND r.completed_at IS NULL";
+        if let Ok(rows) = db.query_rows(runs_sql, &[]) {
+            for row in &rows {
+                let status = SqliteDb::row_get(row, "status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !matches!(status, "preparing" | "starting" | "running") || !is_row_fresh(row) {
+                    continue;
+                }
+                let thread_id = SqliteDb::row_get(row, "thread_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !thread_id.is_empty() && waiting_threads.contains(&thread_id) {
+                    continue;
+                }
+                let driver = SqliteDb::row_get(row, "driver")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let provider = SqliteDb::row_get(row, "provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let instance_raw = SqliteDb::row_get(row, "instance")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let Some(kind) = classify_t3_provider_kind(driver, provider, instance_raw) else {
+                    continue;
+                };
+                let instance_id = if !instance_raw.is_empty() {
+                    instance_raw.to_string()
+                } else if !provider.is_empty() {
+                    provider.to_string()
+                } else {
+                    driver.to_string()
+                };
+                if !seen_keys.insert((kind, instance_id.clone(), thread_id.clone())) {
+                    continue;
+                }
+                let payload = SqliteDb::row_get(row, "thread_payload")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                runs.push(T3ActiveRun {
+                    provider_kind: kind,
+                    instance_id,
+                    native_thread_id: extract_t3_native_thread_id(payload),
+                });
+            }
+        }
 
-        match query_res {
-            Some(rows) => {
-                let mut keys = Vec::new();
-                for row in &rows {
-                    if let Some(instance) =
-                        SqliteDb::row_get(row, "instance").and_then(|v| v.as_str())
+        self.t3_poll_cache = Some((now, runs.clone()));
+        runs
+    }
+
+    fn resolve_t3_antigravity_account(&mut self, instance_id: &str) -> Option<String> {
+        if instance_id.is_empty() {
+            return None;
+        }
+        let h = short_hash(instance_id, 64);
+        if let Some(acct_key) = self.t3_profiles.get(&h) {
+            return Some(acct_key.clone());
+        }
+        let sub_dir = self
+            .home_dir
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join(&h);
+        let candidates = [
+            sub_dir.join("antigravity-acp").join("antigravity-oauth-token"),
+            sub_dir
+                .join("usage-home")
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+        ];
+        for tok_path in candidates {
+            let Some(st) = stat_safe(&tok_path) else {
+                continue;
+            };
+            if let Some((cached_mtime, cached_email)) = self.t3_disk_ag_profiles.get(&h) {
+                if *cached_mtime == st.mtime_ms {
+                    if cached_email.is_some() {
+                        return cached_email.clone();
+                    }
+                    continue;
+                }
+            }
+            let email = read_json_safe(&tok_path).and_then(|parsed| {
+                parsed
+                    .get_str("id_token_email")
+                    .or_else(|| parsed.get_str("email"))
+                    .map(str::trim)
+                    .filter(|s| s.contains('@'))
+                    .map(str::to_ascii_lowercase)
+            });
+            self.t3_disk_ag_profiles.insert(h.clone(), (st.mtime_ms, email.clone()));
+            if email.is_some() {
+                return email;
+            }
+        }
+        None
+    }
+
+    fn resolve_t3_codex_account(
+        &mut self,
+        instance_id: &str,
+        native_thread_id: Option<&str>,
+    ) -> Option<String> {
+        // 1. Dedicated non-default T3 instance has its own CODEX_HOME / auth.json.
+        if !instance_id.is_empty() && instance_id != "codex" {
+            let t3_userdata = self.home_dir.join(".t3").join("userdata");
+            let mut auth_candidates = Vec::new();
+            let prov_root = t3_userdata.join("providers").join("codex");
+            for dir_name in [instance_id.to_string(), short_hash(instance_id, 64)] {
+                let sub = prov_root.join(dir_name);
+                auth_candidates.push(sub.join("auth.json"));
+                auth_candidates.push(sub.join(".codex").join("auth.json"));
+                auth_candidates.push(sub.join("shadow").join("auth.json"));
+            }
+            if let Some(settings) = read_json_safe(&t3_userdata.join("settings.json")) {
+                if let Some(inst) = settings
+                    .get("providerInstances")
+                    .and_then(|p| p.get(instance_id))
+                {
+                    if let Some(val) = inst
+                        .get("config")
+                        .and_then(|c| c.get_str("codexHome"))
+                        .filter(|s| !s.is_empty())
                     {
-                        let h = short_hash(instance, 64);
-                        if let Some(acct_key) = self.t3_profiles.get(&h) {
-                            keys.push(acct_key.clone());
+                        auth_candidates.push(PathBuf::from(val).join("auth.json"));
+                    }
+                    if let Some(envs) = inst.get("environment").and_then(|e| e.as_array()) {
+                        for env_var in envs {
+                            if env_var.get_str("name") == Some("CODEX_HOME") {
+                                if let Some(val) =
+                                    env_var.get_str("value").filter(|s| !s.is_empty())
+                                {
+                                    auth_candidates.push(PathBuf::from(val).join("auth.json"));
+                                }
+                            }
                         }
                     }
                 }
-                self.t3_cache = Some(T3CacheEntry {
-                    mtime_ms: mtime,
-                    size_fp,
-                    keys: keys.clone(),
-                });
-                keys
             }
-            None => self
-                .t3_cache
-                .as_ref()
-                .map(|c| c.keys.clone())
-                .unwrap_or_default(),
+            for cand in auth_candidates {
+                let Some(st) = stat_safe(&cand) else {
+                    continue;
+                };
+                if let Some((cached_mtime, cached_acct)) =
+                    self.t3_codex_instance_accounts.get(instance_id)
+                {
+                    if *cached_mtime == st.mtime_ms {
+                        if cached_acct.is_some() {
+                            return cached_acct.clone();
+                        }
+                        continue;
+                    }
+                }
+                let acct = read_codex_auth_account_id(&cand);
+                self.t3_codex_instance_accounts
+                    .insert(instance_id.to_string(), (st.mtime_ms, acct.clone()));
+                if acct.is_some() {
+                    return acct;
+                }
+            }
         }
+        // 2. Thread creator_account_id from state_5.sqlite — UNLESS that account is
+        //    exhausted (0% limit reached), which happens when a thread is resumed after
+        //    switching ~/.codex/auth.json to a healthy account.
+        let active_key = self.get_codex_active_account_key();
+        if let Some(tid) = native_thread_id {
+            if let Some(acct) = self.codex_id_accounts.get(tid) {
+                if !self.is_codex_account_exhausted(acct) {
+                    return Some(acct.clone());
+                }
+                if let Some(ak) = active_key.as_ref().filter(|k| !self.is_codex_account_exhausted(k)) {
+                    return Some(ak.clone());
+                }
+            }
+        }
+        active_key.filter(|k| !self.is_codex_account_exhausted(k))
+    }
+
+    fn active_t3_accounts(&mut self, now: i64) -> (Vec<String>, i64) {
+        let runs = self.get_t3_active_runs(now);
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        let mut count = 0i64;
+        for run in runs {
+            if run.provider_kind != "antigravity" {
+                continue;
+            }
+            count += 1;
+            if let Some(acct_key) = self.resolve_t3_antigravity_account(&run.instance_id) {
+                if seen.insert(acct_key.clone()) {
+                    keys.push(acct_key);
+                }
+            }
+        }
+        (keys, count)
     }
 
     fn check_antigravity_ide(&mut self, now: i64) -> Json {
@@ -1722,8 +2229,8 @@ impl ActivityTracker {
 
     pub fn check_antigravity(&mut self, now: i64) -> Json {
         let ide = self.check_antigravity_ide(now);
-        let t3 = self.active_t3_accounts(now);
-        if t3.is_empty() {
+        let (t3_keys, t3_count) = self.active_t3_accounts(now);
+        if t3_count == 0 {
             return ide;
         }
         let mut keys: Vec<String> = Vec::new();
@@ -1737,7 +2244,7 @@ impl ActivityTracker {
                 }
             }
         }
-        for k in &t3 {
+        for k in &t3_keys {
             if seen.insert(k.clone()) {
                 keys.push(k.clone());
             }
@@ -1747,7 +2254,7 @@ impl ActivityTracker {
         } else {
             0
         };
-        let active_count = ide_count + t3.len() as i64;
+        let active_count = ide_count + t3_count;
         let detail = if active_count == 1 {
             "Agent running".to_string()
         } else {
@@ -2046,6 +2553,13 @@ impl ActivityTracker {
             }
         }
 
+        let t3_claude_count = self
+            .get_t3_active_runs(now)
+            .into_iter()
+            .filter(|r| r.provider_kind == "claude")
+            .count() as i64;
+        active_count = active_count.max(t3_claude_count);
+
         if active_count > 0 {
             let final_detail = if active_count > 1 {
                 format!("{} active sessions", active_count)
@@ -2076,18 +2590,32 @@ impl ActivityTracker {
         let mut result = json_obj! { "working" => false };
         if let Some(db) = SqliteDb::open_readonly(&db_path) {
             let cutoff_ms = now - DEFAULT_STALE_MS;
-            let active_turns = db
+            let turn_rows = db
                 .query_rows(
-                    "SELECT COUNT(*) as cnt FROM active_chat_turns WHERE observed_at_ms >= ?",
+                    "SELECT account_id FROM active_chat_turns WHERE observed_at_ms >= ?",
                     &[SqlParam::Int(cutoff_ms)],
                 )
-                .ok()
-                .and_then(|rows| {
-                    rows.first()
-                        .and_then(|r| SqliteDb::row_get(r, "cnt"))
-                        .and_then(|v| v.as_i64())
+                .or_else(|_| {
+                    db.query_rows(
+                        "SELECT '' as account_id FROM active_chat_turns WHERE observed_at_ms >= ?",
+                        &[SqlParam::Int(cutoff_ms)],
+                    )
                 })
-                .unwrap_or(0);
+                .unwrap_or_default();
+            let active_turns = turn_rows.len() as i64;
+            let mut db_turn_accounts: Vec<String> = Vec::new();
+            for row in &turn_rows {
+                if let Some(aid) = SqliteDb::row_get(row, "account_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let lower = aid.to_ascii_lowercase();
+                    if !db_turn_accounts.contains(&lower) {
+                        db_turn_accounts.push(lower);
+                    }
+                }
+            }
 
             let active_autos = db
                 .query_rows(
@@ -2129,71 +2657,104 @@ impl ActivityTracker {
                     "activeCount" => total,
                     "detail" => detail,
                 };
+                if !db_turn_accounts.is_empty() {
+                    result.set("turnAccounts", Json::from(db_turn_accounts));
+                }
             }
         }
 
         result
     }
 
-    fn get_codex_recent_thread_paths(&mut self) -> Vec<PathBuf> {
+    fn get_codex_recent_thread_paths(&mut self, now: i64) -> Vec<PathBuf> {
         let state_db_path = self.home_dir.join(".codex").join("state_5.sqlite");
         let wal_path = PathBuf::from(format!("{}-wal", state_db_path.display()));
         let fp = newest_mtime_and_size_fp(&[state_db_path.clone(), wal_path]);
         if fp.0 == 0 {
             return Vec::new();
         }
-        if fp == self.last_codex_state_fp {
+        if fp == self.last_codex_state_fp
+            && self.last_codex_state_read_ms > 0
+            && (now - self.last_codex_state_read_ms) < CODEX_STATE_REFRESH_MS
+        {
             return self.codex_thread_paths.clone();
         }
         self.last_codex_state_fp = fp;
+        self.last_codex_state_read_ms = now;
 
         let mut paths = Vec::new();
+        let mut path_accounts = HashMap::new();
+        let mut id_accounts = HashMap::new();
         if let Some(db) = SqliteDb::open_readonly(&state_db_path) {
             // Prefer indexed `updated_at DESC` over `COALESCE(...)` which defeats SQLite indexes.
             let rows_res = db
                 .query_rows(
-                    "SELECT rollout_path FROM threads ORDER BY updated_at DESC LIMIT 16",
+                    "SELECT id, rollout_path, creator_account_id FROM threads ORDER BY updated_at DESC LIMIT 24",
                     &[],
                 )
                 .or_else(|_| {
                     db.query_rows(
-                        "SELECT rollout_path FROM threads ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 16",
+                        "SELECT id, rollout_path FROM threads ORDER BY updated_at DESC LIMIT 24",
+                        &[],
+                    )
+                })
+                .or_else(|_| {
+                    db.query_rows(
+                        "SELECT rollout_path FROM threads ORDER BY updated_at DESC LIMIT 24",
+                        &[],
+                    )
+                })
+                .or_else(|_| {
+                    db.query_rows(
+                        "SELECT rollout_path FROM threads ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 24",
                         &[],
                     )
                 });
             if let Ok(rows) = rows_res {
                 for row in &rows {
+                    let acct = SqliteDb::row_get(row, "creator_account_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase);
+                    if let (Some(id), Some(ref a)) = (
+                        SqliteDb::row_get(row, "id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        &acct,
+                    ) {
+                        id_accounts.insert(id.to_string(), a.clone());
+                    }
                     if let Some(raw) =
                         SqliteDb::row_get(row, "rollout_path").and_then(|v| v.as_str())
                     {
                         let clean = strip_win_extended_prefix(raw);
                         if !clean.is_empty() {
-                            paths.push(PathBuf::from(clean));
+                            let pb = PathBuf::from(clean);
+                            if let Some(ref a) = acct {
+                                path_accounts.insert(normalize_path_key(&pb), a.clone());
+                            }
+                            paths.push(pb);
                         }
                     }
                 }
             }
         }
         self.codex_thread_paths = paths.clone();
+        self.codex_path_accounts = path_accounts;
+        self.codex_id_accounts = id_accounts;
         paths
     }
 
     fn get_codex_active_account_key(&mut self) -> Option<String> {
         let auth_path = self.home_dir.join(".codex").join("auth.json");
         let st = stat_safe(&auth_path)?;
-        if self.codex_auth_cache.0 == st.mtime_ms {
-            return self.codex_auth_cache.1.clone();
+        if self.codex_auth_cache.0 == st.mtime_ms && self.codex_auth_cache.1 == st.size {
+            return self.codex_auth_cache.2.clone();
         }
-        let account_key = read_json_safe(&auth_path).and_then(|parsed| {
-            parsed
-                .get("tokens")
-                .and_then(|t| t.get_str("account_id"))
-                .or_else(|| parsed.get_str("accountId"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase())
-        });
-        self.codex_auth_cache = (st.mtime_ms, account_key.clone());
+        let account_key = read_codex_auth_account_id(&auth_path);
+        self.codex_auth_cache = (st.mtime_ms, st.size, account_key.clone());
         account_key
     }
 
@@ -2212,19 +2773,14 @@ impl ActivityTracker {
             && desktop_work_active(now, self.codex_auth_cache.0) {
             db_active = json_obj! { "working" => true, "activeCount" => 1, "detail" => "ChatGPT Work" };
         }
-        if db_active.get_bool("working") == Some(true) {
-            if let Some(ref k) = active_key {
-                db_active.set("activeAccountKeys", Json::from(vec![k.clone()]));
-            }
-            return db_active;
-        }
+        let db_working = db_active.get_bool("working") == Some(true);
 
-        let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
+        let mut candidate_paths: HashMap<String, PathBuf> = HashMap::new();
         for p in watched_paths {
-            candidate_paths.insert(p);
+            candidate_paths.entry(normalize_path_key(&p)).or_insert(p);
         }
-        for p in self.get_codex_recent_thread_paths() {
-            candidate_paths.insert(p);
+        for p in self.get_codex_recent_thread_paths(now) {
+            candidate_paths.entry(normalize_path_key(&p)).or_insert(p);
         }
 
         let rescan_ms = self.dir_rescan_ms();
@@ -2258,12 +2814,30 @@ impl ActivityTracker {
             }
         }
         for p in &self.codex_dir_files {
-            candidate_paths.insert(p.clone());
+            candidate_paths
+                .entry(normalize_path_key(p))
+                .or_insert_with(|| p.clone());
+        }
+
+        let mut active_accounts: Vec<String> = Vec::new();
+        let mut seen_accounts: HashSet<String> = HashSet::new();
+        fn push_account(
+            active_accounts: &mut Vec<String>,
+            seen_accounts: &mut HashSet<String>,
+            acct: Option<String>,
+        ) {
+            if let Some(k) = acct {
+                if !k.is_empty() && seen_accounts.insert(k.clone()) {
+                    active_accounts.push(k);
+                }
+            }
         }
 
         let mut active_count: i64 = 0;
         let mut detail = String::new();
-        for fp in candidate_paths {
+        let mut active_rollout_names: Vec<String> = Vec::new();
+
+        for (norm_fp, fp) in candidate_paths {
             let Some(st) = stat_safe(&fp) else { continue };
             if (now - st.mtime_ms) > DEFAULT_STALE_MS {
                 continue;
@@ -2276,6 +2850,86 @@ impl ActivityTracker {
                 if detail.is_empty() {
                     detail = res.get_str("detail").unwrap_or("Working").to_string();
                 }
+                if let Some(name) = fp.file_name().and_then(|n| n.to_str()) {
+                    active_rollout_names.push(name.to_string());
+                }
+                // 1. Prefer live rate_limits.primary.resets_at match (proves which account
+                //    is actively being billed even if the thread was resumed after switching accounts).
+                let by_rate = res
+                    .get_i64("rateLimitResetSec")
+                    .and_then(|rsec| self.match_codex_account_by_reset(rsec));
+                let creator = self.codex_path_accounts.get(&norm_fp).cloned();
+                let healthy_active = active_key
+                    .as_ref()
+                    .filter(|k| !self.is_codex_account_exhausted(k))
+                    .cloned();
+                let thread_acct = by_rate
+                    .or_else(|| {
+                        creator
+                            .as_ref()
+                            .filter(|k| !self.is_codex_account_exhausted(k))
+                            .cloned()
+                    })
+                    .or(healthy_active);
+                push_account(&mut active_accounts, &mut seen_accounts, thread_acct);
+            }
+        }
+
+        // Merge live T3 Code Codex turns/runs (covers startup window, subagents writing only to
+        // SQLite, mid-turn pauses, and isolated T3 CODEX_HOME instances).
+        let t3_runs = self.get_t3_active_runs(now);
+        for run in t3_runs {
+            if run.provider_kind != "codex" {
+                continue;
+            }
+            let already_counted = run
+                .native_thread_id
+                .as_deref()
+                .is_some_and(|tid| active_rollout_names.iter().any(|name| name.contains(tid)));
+            if !already_counted {
+                active_count += 1;
+                if detail.is_empty() {
+                    detail = "Working".to_string();
+                }
+            }
+            if !already_counted || active_accounts.is_empty() {
+                let t3_acct = self.resolve_t3_codex_account(
+                    &run.instance_id,
+                    run.native_thread_id.as_deref(),
+                );
+                push_account(&mut active_accounts, &mut seen_accounts, t3_acct);
+            }
+        }
+
+        if db_working {
+            let db_count = db_active.get_i64("activeCount").unwrap_or(1);
+            active_count = active_count.max(db_count);
+            if detail.is_empty() {
+                detail = db_active
+                    .get_str("detail")
+                    .unwrap_or("Working")
+                    .to_string();
+            }
+            let mut had_turn_accts = false;
+            if let Some(arr) = db_active.get("turnAccounts").and_then(Json::as_array) {
+                for v in arr {
+                    if let Some(aid) = v.as_str().filter(|s| !s.is_empty()) {
+                        had_turn_accts = true;
+                        if !self.is_codex_account_exhausted(aid) {
+                            push_account(&mut active_accounts, &mut seen_accounts, Some(aid.to_string()));
+                        }
+                    }
+                }
+            }
+            if !had_turn_accts {
+                push_account(
+                    &mut active_accounts,
+                    &mut seen_accounts,
+                    active_key
+                        .as_ref()
+                        .filter(|k| !self.is_codex_account_exhausted(k))
+                        .cloned(),
+                );
             }
         }
 
@@ -2291,8 +2945,8 @@ impl ActivityTracker {
                     detail
                 },
             };
-            if let Some(k) = active_key {
-                out.set("activeAccountKeys", Json::from(vec![k]));
+            if !active_accounts.is_empty() {
+                out.set("activeAccountKeys", Json::from(active_accounts));
             }
             return out;
         }
@@ -2301,86 +2955,98 @@ impl ActivityTracker {
 
     pub fn check_copilot(&mut self, now: i64) -> Json {
         let cop_dir = self.home_dir.join(".copilot");
-        if !cop_dir.exists() {
-            return json_obj! { "working" => false };
-        }
+        let mut result = json_obj! { "working" => false };
 
-        // 1. Check recent session-state/*/events.jsonl (throttled directory walk)
-        let rescan_ms = self.dir_rescan_ms();
-        if self.last_copilot_dir_scan == 0 || (now - self.last_copilot_dir_scan) >= rescan_ms {
-            self.last_copilot_dir_scan = now;
-            self.copilot_event_files.clear();
-            let ss_dir = cop_dir.join("session-state");
-            if let Ok(entries) = fs::read_dir(&ss_dir) {
-                for d in entries.flatten() {
-                    if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let ev_path = d.path().join("events.jsonl");
-                    if let Some(st) = stat_safe(&ev_path) {
-                        if (now - st.mtime_ms) <= DEFAULT_STALE_MS * 2 {
-                            self.copilot_event_files.push(ev_path);
+        if cop_dir.exists() {
+            // 1. Check recent session-state/*/events.jsonl (throttled directory walk)
+            let rescan_ms = self.dir_rescan_ms();
+            if self.last_copilot_dir_scan == 0 || (now - self.last_copilot_dir_scan) >= rescan_ms {
+                self.last_copilot_dir_scan = now;
+                self.copilot_event_files.clear();
+                let ss_dir = cop_dir.join("session-state");
+                if let Ok(entries) = fs::read_dir(&ss_dir) {
+                    for d in entries.flatten() {
+                        if !d.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                            continue;
+                        }
+                        let ev_path = d.path().join("events.jsonl");
+                        if let Some(st) = stat_safe(&ev_path) {
+                            if (now - st.mtime_ms) <= DEFAULT_STALE_MS * 2 {
+                                self.copilot_event_files.push(ev_path);
+                            }
                         }
                     }
                 }
             }
+            let cop_paths = self.copilot_event_files.clone();
+            for ev_path in cop_paths {
+                let Some(st) = stat_safe(&ev_path) else {
+                    continue;
+                };
+                if (now - st.mtime_ms) > DEFAULT_STALE_MS {
+                    continue;
+                }
+                let res = self.get_cached_tail(&ev_path, st, |lines| {
+                    classify_copilot_events_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
+                });
+                if res.get_bool("working") == Some(true) {
+                    return res;
+                }
+            }
+
+            // 2. Check session-store.db only if recently modified (mtime-gated)
+            let db_path = cop_dir.join("session-store.db");
+            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+            let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
+            if latest_mtime > 0 && (now - latest_mtime) <= DEFAULT_STALE_MS {
+                let cached_hit = self.db_check_cache.get("copilot").and_then(|cached| {
+                    if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
+                        Some(cached.result.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(hit) = cached_hit {
+                    result = hit;
+                } else {
+                    if let Some(db) = SqliteDb::open_readonly(&db_path) {
+                        if let Ok(rows) = db.query_rows(
+                            "SELECT user_message, assistant_response, timestamp FROM turns ORDER BY id DESC LIMIT 1",
+                            &[],
+                        ) {
+                            if let Some(row) = rows.first() {
+                                let row_json = sql_row_to_json(row);
+                                result = classify_copilot_turn(&row_json, now, DEFAULT_STALE_MS);
+                            }
+                        }
+                    }
+                    self.db_check_cache.insert(
+                        "copilot".to_string(),
+                        DbCheckCacheEntry {
+                            mtime_ms: latest_mtime,
+                            size_fp,
+                            result: result.clone(),
+                        },
+                    );
+                }
+            }
         }
-        let cop_paths = self.copilot_event_files.clone();
-        for ev_path in cop_paths {
-            let Some(st) = stat_safe(&ev_path) else {
-                continue;
+
+        if result.get_bool("working") == Some(true) {
+            return result;
+        }
+        let t3_count = self
+            .get_t3_active_runs(now)
+            .into_iter()
+            .filter(|r| r.provider_kind == "copilot")
+            .count() as i64;
+        if t3_count > 0 {
+            return json_obj! {
+                "working" => true,
+                "activeCount" => t3_count,
+                "detail" => if t3_count > 1 { format!("{} active runs", t3_count) } else { "Working".to_string() },
             };
-            if (now - st.mtime_ms) > DEFAULT_STALE_MS {
-                continue;
-            }
-            let res = self.get_cached_tail(&ev_path, st, |lines| {
-                classify_copilot_events_tail(lines, st.mtime_ms, now, DEFAULT_STALE_MS)
-            });
-            if res.get_bool("working") == Some(true) {
-                return res;
-            }
         }
-
-        // 2. Check session-store.db only if recently modified (mtime-gated)
-        let db_path = cop_dir.join("session-store.db");
-        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
-        if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
-            return json_obj! { "working" => false };
-        }
-
-        if let Some(cached) = self.db_check_cache.get("copilot") {
-            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
-                if cached.result.get_bool("working") == Some(true)
-                    && (now - latest_mtime) > DEFAULT_STALE_MS
-                {
-                    return json_obj! { "working" => false };
-                }
-                return cached.result.clone();
-            }
-        }
-
-        let mut result = json_obj! { "working" => false };
-        if let Some(db) = SqliteDb::open_readonly(&db_path) {
-            if let Ok(rows) = db.query_rows(
-                "SELECT user_message, assistant_response, timestamp FROM turns ORDER BY id DESC LIMIT 1",
-                &[],
-            ) {
-                if let Some(row) = rows.first() {
-                    let row_json = sql_row_to_json(row);
-                    result = classify_copilot_turn(&row_json, now, DEFAULT_STALE_MS);
-                }
-            }
-        }
-
-        self.db_check_cache.insert(
-            "copilot".to_string(),
-            DbCheckCacheEntry {
-                mtime_ms: latest_mtime,
-                size_fp,
-                result: result.clone(),
-            },
-        );
         result
     }
 
@@ -2471,72 +3137,87 @@ impl ActivityTracker {
             .join("opencode.db");
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
         let (latest_mtime, size_fp) = newest_mtime_and_size_fp(&[db_path.clone(), wal_path]);
-        if latest_mtime == 0 || (now - latest_mtime) > DEFAULT_STALE_MS {
-            return json_obj! { "working" => false };
-        }
-
-        if let Some(cached) = self.db_check_cache.get("acp:opencode") {
-            if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
-                if cached.result.get_bool("working") == Some(true)
-                    && (now - latest_mtime) > DEFAULT_STALE_MS
-                {
-                    return json_obj! { "working" => false };
-                }
-                return cached.result.clone();
-            }
-        }
-
         let mut result = json_obj! { "working" => false };
-        if let Some(db) = SqliteDb::open_readonly(&db_path) {
-            let running_job = db
-                .query_rows(
-                    "SELECT status, time_updated FROM job WHERE status IN ('running', 'in_progress') ORDER BY time_updated DESC LIMIT 1",
-                    &[],
-                )
-                .ok()
-                .and_then(|rows| rows.into_iter().next());
 
-            let job_active = running_job
-                .as_ref()
-                .and_then(|r| SqliteDb::row_get(r, "time_updated"))
-                .and_then(|v| v.as_i64())
-                .map(|tu| tu > 0 && (now - tu) <= DEFAULT_STALE_MS)
-                .unwrap_or(false);
+        if latest_mtime > 0 && (now - latest_mtime) <= DEFAULT_STALE_MS {
+            let cached_hit = self.db_check_cache.get("acp:opencode").and_then(|cached| {
+                if cached.mtime_ms == latest_mtime && cached.size_fp == size_fp {
+                    Some(cached.result.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(hit) = cached_hit {
+                result = hit;
+            } else {
+                if let Some(db) = SqliteDb::open_readonly(&db_path) {
+                    let running_job = db
+                        .query_rows(
+                            "SELECT status, time_updated FROM job WHERE status IN ('running', 'in_progress') ORDER BY time_updated DESC LIMIT 1",
+                            &[],
+                        )
+                        .ok()
+                        .and_then(|rows| rows.into_iter().next());
 
-            if job_active {
-                result = json_obj! { "working" => true, "detail" => "Job running" };
-            } else if let Ok(rows) = db.query_rows(
-                "SELECT time_updated, data FROM message ORDER BY time_updated DESC LIMIT 1",
-                &[],
-            ) {
-                if let Some(row) = rows.first() {
-                    let time_updated = SqliteDb::row_get(row, "time_updated")
+                    let job_active = running_job
+                        .as_ref()
+                        .and_then(|r| SqliteDb::row_get(r, "time_updated"))
                         .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    if let Some(data_str) =
-                        SqliteDb::row_get(row, "data").and_then(|v| v.as_str())
-                    {
-                        if let Ok(parsed) = Json::parse(data_str) {
-                            result = classify_opencode_message(
-                                &parsed,
-                                time_updated,
-                                now,
-                                DEFAULT_STALE_MS,
-                            );
+                        .map(|tu| tu > 0 && (now - tu) <= DEFAULT_STALE_MS)
+                        .unwrap_or(false);
+
+                    if job_active {
+                        result = json_obj! { "working" => true, "detail" => "Job running" };
+                    } else if let Ok(rows) = db.query_rows(
+                        "SELECT time_updated, data FROM message ORDER BY time_updated DESC LIMIT 1",
+                        &[],
+                    ) {
+                        if let Some(row) = rows.first() {
+                            let time_updated = SqliteDb::row_get(row, "time_updated")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            if let Some(data_str) =
+                                SqliteDb::row_get(row, "data").and_then(|v| v.as_str())
+                            {
+                                if let Ok(parsed) = Json::parse(data_str) {
+                                    result = classify_opencode_message(
+                                        &parsed,
+                                        time_updated,
+                                        now,
+                                        DEFAULT_STALE_MS,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
+
+                self.db_check_cache.insert(
+                    "acp:opencode".to_string(),
+                    DbCheckCacheEntry {
+                        mtime_ms: latest_mtime,
+                        size_fp,
+                        result: result.clone(),
+                    },
+                );
             }
         }
 
-        self.db_check_cache.insert(
-            "acp:opencode".to_string(),
-            DbCheckCacheEntry {
-                mtime_ms: latest_mtime,
-                size_fp,
-                result: result.clone(),
-            },
-        );
+        if result.get_bool("working") == Some(true) {
+            return result;
+        }
+        let t3_count = self
+            .get_t3_active_runs(now)
+            .into_iter()
+            .filter(|r| r.provider_kind == "acp:opencode")
+            .count() as i64;
+        if t3_count > 0 {
+            return json_obj! {
+                "working" => true,
+                "activeCount" => t3_count,
+                "detail" => if t3_count > 1 { format!("{} active runs", t3_count) } else { "Working".to_string() },
+            };
+        }
         result
     }
 
@@ -3035,6 +3716,338 @@ mod tests {
         );
         let idle = tracker.check_antigravity(now_ms() + 3_000);
         assert_eq!(idle.get_bool("working"), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_t3_code_codex_antigravity_claude_copilot_opencode_and_clears_on_idle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_t3_all_act_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let t3_userdata = tmp.join(".t3").join("userdata");
+        let codex_dir = tmp.join(".codex");
+        let ag_hash = short_hash("antigravity_2", 64);
+        let ag_profile_dir = t3_userdata
+            .join("providers")
+            .join("antigravity")
+            .join(&ag_hash)
+            .join("antigravity-acp");
+        fs::create_dir_all(&t3_userdata).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&ag_profile_dir).unwrap();
+
+        // Write default Codex auth.json & T3 Antigravity profile token (without calling set_t3_profiles)
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"tokens":{"account_id":"acct-codex-default"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ag_profile_dir.join("antigravity-oauth-token"),
+            r#"{"id_token_email":"T3User@Example.com"}"#,
+        )
+        .unwrap();
+
+        let state_db = t3_userdata.join("statev2.sqlite");
+        let schema_threads = "CREATE TABLE orchestration_v2_projection_provider_threads (\
+            provider_thread_id TEXT PRIMARY KEY,\
+            thread_id TEXT NOT NULL,\
+            provider TEXT NOT NULL,\
+            status TEXT NOT NULL,\
+            updated_at TEXT NOT NULL,\
+            payload_json TEXT NOT NULL DEFAULT '{}',\
+            driver TEXT,\
+            provider_instance_id TEXT\
+        );";
+        let schema_turns = "CREATE TABLE orchestration_v2_projection_provider_turns (\
+            provider_turn_id TEXT PRIMARY KEY,\
+            thread_id TEXT NOT NULL,\
+            provider_thread_id TEXT NOT NULL,\
+            status TEXT NOT NULL,\
+            started_at TEXT,\
+            completed_at TEXT\
+        );";
+        let schema_runs = "CREATE TABLE orchestration_v2_projection_runs (\
+            run_id TEXT PRIMARY KEY,\
+            thread_id TEXT NOT NULL,\
+            provider TEXT NOT NULL,\
+            provider_thread_id TEXT,\
+            status TEXT NOT NULL,\
+            requested_at TEXT NOT NULL,\
+            completed_at TEXT,\
+            provider_instance_id TEXT\
+        );";
+
+        let now = now_ms();
+        let ts = crate::time::format_iso_utc(now - 2_000);
+        SqliteDb::exec_test_sql(
+            &state_db,
+            &[
+                schema_threads,
+                schema_turns,
+                schema_runs,
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES \
+                     ('pt-codex', 'th-1', 'codex', 'active', '{ts}', '{{\"nativeThreadRef\":{{\"nativeId\":\"nat-codex-1\"}}}}', 'codex', 'codex'),\
+                     ('pt-ag', 'th-2', 'antigravity_2', 'active', '{ts}', '{{}}', 'antigravity', 'antigravity_2'),\
+                     ('pt-claude', 'th-3', 'claudeAgent', 'active', '{ts}', '{{}}', 'claudeAgent', 'claudeAgent'),\
+                     ('pt-cop', 'th-4', 'acpRegistry_github_copilot', 'active', '{ts}', '{{}}', 'acpRegistry', 'acpRegistry_github_copilot'),\
+                     ('pt-oc', 'th-5', 'opencode', 'active', '{ts}', '{{}}', 'opencode', 'opencode');",
+                ),
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_provider_turns VALUES \
+                     ('turn-codex', 'th-1', 'pt-codex', 'running', '{ts}', NULL),\
+                     ('turn-ag', 'th-2', 'pt-ag', 'starting', '{ts}', NULL),\
+                     ('turn-claude', 'th-3', 'pt-claude', 'running', '{ts}', NULL),\
+                     ('turn-cop', 'th-4', 'pt-cop', 'running', '{ts}', NULL),\
+                     ('turn-oc', 'th-5', 'pt-oc', 'running', '{ts}', NULL);",
+                ),
+            ],
+        );
+
+        let mut tracker = ActivityTracker::new(Some(tmp.clone()));
+        let ids = vec![
+            "antigravity".to_string(),
+            "codex".to_string(),
+            "claude".to_string(),
+            "copilot".to_string(),
+            "acp:opencode".to_string(),
+        ];
+
+        // 1. All 5 T3 Code providers detected even with zero local JSONL/DB activity
+        let busy = tracker.poll(&ids, now);
+        assert_eq!(busy.get("codex").and_then(|v| v.get_bool("working")), Some(true));
+        assert_eq!(
+            busy.get("codex")
+                .and_then(|v| v.get("activeAccountKeys"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["acct-codex-default"])
+        );
+        assert_eq!(busy.get("antigravity").and_then(|v| v.get_bool("working")), Some(true));
+        assert_eq!(
+            busy.get("antigravity")
+                .and_then(|v| v.get("activeAccountKeys"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["t3user@example.com"])
+        );
+        assert_eq!(busy.get("claude").and_then(|v| v.get_bool("working")), Some(true));
+        assert_eq!(busy.get("copilot").and_then(|v| v.get_bool("working")), Some(true));
+        assert_eq!(busy.get("acp:opencode").and_then(|v| v.get_bool("working")), Some(true));
+
+        // 2. Waiting turn (awaiting user approval) suppresses a still-running parent run
+        SqliteDb::exec_test_sql(
+            &state_db,
+            &[
+                "UPDATE orchestration_v2_projection_provider_turns SET status = 'waiting' WHERE provider_turn_id = 'turn-codex';",
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES \
+                     ('run-codex-wait', 'th-1', 'codex', 'pt-codex', 'running', '{ts}', NULL, 'codex'),\
+                     ('run-codex-boot', 'th-boot', 'codex', NULL, 'starting', '{ts}', NULL, 'codex');",
+                ),
+            ],
+        );
+        // Only the starting run (th-boot) counts, not the waiting turn (pt-codex)
+        let boot = tracker.check_codex(now + 1_000);
+        assert_eq!(boot.get_bool("working"), Some(true));
+        assert_eq!(boot.get_i64("activeCount"), Some(1));
+
+        // 3. Completing all turns & runs transitions cleanly back to idle (even if DB size stays same)
+        SqliteDb::exec_test_sql(
+            &state_db,
+            &[
+                &format!(
+                    "UPDATE orchestration_v2_projection_provider_turns SET status = 'completed', completed_at = '{ts}';"
+                ),
+                &format!(
+                    "UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '{ts}';"
+                ),
+            ],
+        );
+        let idle = tracker.poll(&ids, now + 2_000);
+        for id in &ids {
+            assert_eq!(
+                idle.get(id).and_then(|v| v.get_bool("working")),
+                Some(false),
+                "{id} should return to idle"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_multi_account_attributes_rollouts_and_t3_via_creator_account_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_codex_multi_act_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let now = now_ms();
+        let (y, m, d) = civil_from_days(now.div_euclid(86_400_000));
+        let codex_dir = tmp.join(".codex");
+        let sessions_dir = codex_dir
+            .join("sessions")
+            .join(format!("{:04}", y))
+            .join(format!("{:02}", m))
+            .join(format!("{:02}", d));
+        let t3_userdata = tmp.join(".t3").join("userdata");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::create_dir_all(&t3_userdata).unwrap();
+
+        // auth.json belongs to Account A, while the active Desktop rollout belongs to Account B
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"tokens":{"account_id":"acct-a"}}"#,
+        )
+        .unwrap();
+        let rollout_b = sessions_dir.join("rollout-2026-12-28-thread-b.jsonl");
+        fs::write(
+            &rollout_b,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+        )
+        .unwrap();
+
+        let state5 = codex_dir.join("state_5.sqlite");
+        let rollout_str = rollout_b.to_string_lossy().replace('\'', "''");
+        SqliteDb::exec_test_sql(
+            &state5,
+            &[
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL, creator_account_id TEXT);",
+                &format!(
+                    "INSERT INTO threads VALUES \
+                     ('thread-b', '{rollout_str}', {}, 'acct-b'),\
+                     ('thread-t3', '', {}, 'acct-c');",
+                    now / 1000,
+                    now / 1000
+                ),
+            ],
+        );
+
+        let mut tracker = ActivityTracker::new(Some(tmp.clone()));
+        let only_b = tracker.check_codex(now);
+        assert_eq!(only_b.get_bool("working"), Some(true));
+        assert_eq!(only_b.get_i64("activeCount"), Some(1));
+        assert_eq!(
+            only_b
+                .get("activeAccountKeys")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["acct-b"]),
+            "rollout owned by acct-b must not be attributed to auth.json acct-a"
+        );
+
+        // Now add a simultaneous T3 Code Codex turn for thread-t3 (owned by acct-c)
+        let ts = crate::time::format_iso_utc(now - 1_000);
+        let statev2 = t3_userdata.join("statev2.sqlite");
+        SqliteDb::exec_test_sql(
+            &statev2,
+            &[
+                "CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT, status TEXT, updated_at TEXT, payload_json TEXT, driver TEXT, provider_instance_id TEXT);",
+                "CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, status TEXT, started_at TEXT, completed_at TEXT);",
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES \
+                     ('pt-t3', 'th-t3', 'codex', 'active', '{ts}', '{{\"nativeThreadRef\":{{\"nativeId\":\"thread-t3\"}}}}', 'codex', 'codex');"
+                ),
+                &format!(
+                    "INSERT INTO orchestration_v2_projection_provider_turns VALUES \
+                     ('turn-t3', 'th-t3', 'pt-t3', 'running', '{ts}', NULL);"
+                ),
+            ],
+        );
+
+        let both = tracker.check_codex(now + 1_000);
+        assert_eq!(both.get_bool("working"), Some(true));
+        assert_eq!(both.get_i64("activeCount"), Some(2));
+        let mut keys: Vec<&str> = both
+            .get("activeAccountKeys")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        keys.sort();
+        assert_eq!(keys, vec!["acct-b", "acct-c"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resumed_codex_thread_reattributes_from_exhausted_creator_to_live_account() {
+        let tmp = std::env::temp_dir().join(format!(
+            "luw_codex_resume_act_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let now = now_ms();
+        let (y, m, d) = civil_from_days(now.div_euclid(86_400_000));
+        let codex_dir = tmp.join(".codex");
+        let sessions_dir = codex_dir
+            .join("sessions")
+            .join(format!("{:04}", y))
+            .join(format!("{:02}", m))
+            .join(format!("{:02}", d));
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        // Active auth switched to acct-healthy after acct-exhausted hit 0% limit.
+        fs::write(
+            codex_dir.join("auth.json"),
+            r#"{"tokens":{"account_id":"acct-healthy"}}"#,
+        )
+        .unwrap();
+        let healthy_reset_sec = (now / 1000) + 17_500;
+        let exhausted_reset_sec = (now / 1000) + 14_000;
+        let rollout = sessions_dir.join("rollout-2026-12-28-resumed.jsonl");
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":43,\"resets_at\":{healthy_reset_sec}}}}}}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let state5 = codex_dir.join("state_5.sqlite");
+        let rollout_str = rollout.to_string_lossy().replace('\'', "''");
+        SqliteDb::exec_test_sql(
+            &state5,
+            &[
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL, creator_account_id TEXT);",
+                &format!(
+                    "INSERT INTO threads VALUES ('thread-resumed', '{rollout_str}', {}, 'acct-exhausted');",
+                    now / 1000
+                ),
+            ],
+        );
+
+        let mut tracker = ActivityTracker::new(Some(tmp.clone()));
+        tracker.set_codex_accounts(vec![
+            CodexAccountHint {
+                account_key: "acct-exhausted".into(),
+                reset_at_sec: Some(exhausted_reset_sec),
+                exhausted: true,
+            },
+            CodexAccountHint {
+                account_key: "acct-healthy".into(),
+                reset_at_sec: Some(healthy_reset_sec),
+                exhausted: false,
+            },
+        ]);
+
+        let res = tracker.check_codex(now);
+        assert_eq!(res.get_bool("working"), Some(true));
+        let keys: Vec<&str> = res
+            .get("activeAccountKeys")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            keys,
+            vec!["acct-healthy"],
+            "exhausted creator_account_id must not receive the working dot"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

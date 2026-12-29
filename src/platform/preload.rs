@@ -91,6 +91,7 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
       setAnalytics: enabled => invoke('analytics:consent', enabled),
       recordDisplay: day => invoke('analytics:display', day),
       refresh: (force = true, manual = false) => invoke('quota:refresh', { force, manual }),
+      refreshResets: () => invoke('reset:refresh'),
       discoverAcp: (force = true) => invoke('acp:discover', { force }),
       probeAcpAgent: (agentId) => invoke('acp:probe-agent', agentId),
       claimReset: (providerId, creditId, accountKey = null) =>
@@ -119,6 +120,7 @@ const PRELOAD_SCRIPT_TEMPLATE: &str = r#"(function () {
       onConfigUpdate: (cb) => subscribe('config:updated', cb),
       onAcpUpdate: (cb) => subscribe('acp:updated', cb),
       onRefill: (cb) => subscribe('quota:refill', cb),
+      onQuotaAlert: (cb) => subscribe('quota:alert', cb),
       onResetIndex: (cb) => subscribe('reset:index', cb),
       onLoadingState: (cb) => subscribe('quota:loading', cb),
       onActivityUpdate: (cb) => subscribe('activity:update', cb),

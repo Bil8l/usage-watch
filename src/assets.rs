@@ -68,3 +68,19 @@ pub fn support_url() -> Option<String> {
     let raw = option_env!("UW_SUPPORT_URL").unwrap_or("");
     crate::utils::sanitize_https_url(Some(raw))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundles_mascot_assets_with_expected_mime_types() {
+        let (js_mime, js_bytes) = get_asset("mascot.js").expect("mascot.js bundled");
+        assert!(js_mime.contains("javascript"), "got mime: {}", js_mime);
+        assert!(!js_bytes.is_empty());
+
+        let (css_mime, css_bytes) = get_asset("mascot.css").expect("mascot.css bundled");
+        assert!(css_mime.contains("css"), "got mime: {}", css_mime);
+        assert!(!css_bytes.is_empty());
+    }
+}

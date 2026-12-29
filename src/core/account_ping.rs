@@ -280,6 +280,7 @@ fn run_hidden_cli_in_job(
     timeout_ms: u64,
 ) -> CliRunResult {
     let mut cmd = build_hidden_cli_cmd(bin, args, env_pair);
+    cmd.current_dir(env_pair.1);
     let (mut child, mut job) = match spawn_in_job(&mut cmd) {
         Ok(pair) => pair,
         Err(e) => {
@@ -493,6 +494,87 @@ fn write_ephemeral_codex_auth(dir: &Path, record: &SessionRecord, now: i64) -> R
     Ok(auth_path)
 }
 
+fn push_unique_model(models: &mut Vec<String>, s: &str) {
+    let trimmed = s.trim();
+    if !trimmed.is_empty() && !models.iter().any(|m| m.eq_ignore_ascii_case(trimmed)) {
+        models.push(trimmed.to_string());
+    }
+}
+
+fn discover_codex_ping_models() -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    let codex_dir = crate::utils::home_dir().join(".codex");
+    if let Ok(cfg) = fs::read_to_string(codex_dir.join("config.toml")) {
+        for line in cfg.lines() {
+            let l = line.trim();
+            if l.starts_with('[') {
+                break;
+            }
+            if let Some(rest) = l.strip_prefix("model") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let val = val.trim().trim_matches('"').trim_matches('\'');
+                    push_unique_model(&mut models, val);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(cache) = read_json_safe(&codex_dir.join("models_cache.json")) {
+        if let Some(arr) = cache.get("models").and_then(Json::as_array) {
+            for item in arr {
+                if let Some(slug) = item.get_str("slug") {
+                    if !slug.to_ascii_lowercase().contains("reserve") {
+                        push_unique_model(&mut models, slug);
+                    }
+                    if models.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for fallback in ["gpt-6.3-astra", "gpt-5.1-codex-mini", "gpt-5-codex"] {
+        push_unique_model(&mut models, fallback);
+    }
+    models
+}
+
+fn extract_codex_cli_error(stderr: &str, stdout: &str) -> String {
+    let is_noise = |line: &str| -> bool {
+        let lower = line.to_ascii_lowercase();
+        line.is_empty()
+            || lower.starts_with("reading additional input from stdin")
+            || lower.starts_with("openai codex")
+            || lower.starts_with("--------")
+            || lower.starts_with("workdir:")
+            || lower.starts_with("model:")
+            || lower.starts_with("provider:")
+            || lower.starts_with("approval:")
+            || lower.starts_with("sandbox:")
+            || lower.starts_with("reasoning ")
+            || lower.starts_with("session id:")
+    };
+    for src in [stderr, stdout] {
+        if let Some(line) = src
+            .lines()
+            .map(str::trim)
+            .rev()
+            .find(|l| !is_noise(l) && (l.starts_with("Error:") || l.starts_with("ERROR") || l.to_ascii_lowercase().contains("error:")))
+        {
+            let clean = line.strip_prefix("Error:").or_else(|| line.strip_prefix("ERROR:")).unwrap_or(line).trim();
+            return format!("Codex CLI error: {}", clean);
+        }
+    }
+    stderr
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| !is_noise(l))
+        .map(|l| format!("Codex CLI error: {}", l))
+        .unwrap_or_else(|| "Codex CLI request failed".to_string())
+}
+
 fn send_codex_cli_ping(
     vault: &SessionVault,
     account_key: &str,
@@ -534,12 +616,35 @@ fn send_codex_cli_ping(
             }
         };
 
-        let run = run_hidden_cli_in_job(
+        let mut run = run_hidden_cli_in_job(
             codex_bin,
-            &["exec", "--skip-git-repo-check", "Reply with ok"],
+            &[
+                "exec",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--no-read-memories",
+                "--no-subagents",
+                "--effort",
+                "low",
+                "--skip-git-repo-check",
+                "Reply with ok",
+            ],
             ("CODEX_HOME", tmp.path()),
             CLI_PING_TIMEOUT_MS,
         );
+        // Older codex-cli versions may not support --ephemeral/--ignore-user-config/--effort.
+        if !run.ok && run.spawn_error.is_none() && !run.timed_out {
+            let err_l = run.stderr.to_ascii_lowercase();
+            if err_l.contains("unexpected argument") || err_l.contains("unrecognized") {
+                run = run_hidden_cli_in_job(
+                    codex_bin,
+                    &["exec", "--skip-git-repo-check", "Reply with ok"],
+                    ("CODEX_HOME", tmp.path()),
+                    CLI_PING_TIMEOUT_MS,
+                );
+            }
+        }
 
         // Always read back ephemeral auth.json to capture any rotated single-use refresh token.
         if let Some(after_json) = read_json_safe(&auth_path) {
@@ -584,11 +689,7 @@ fn send_codex_cli_ping(
         } else if is_auth {
             "Session expired · sign in again".to_string()
         } else {
-            run.stderr
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| format!("Codex CLI error: {}", l.trim()))
-                .unwrap_or_else(|| "Codex CLI request failed".to_string())
+            extract_codex_cli_error(&run.stderr, &run.stdout)
         };
         PingSendOutcome {
             method: "codex_cli",
@@ -605,13 +706,18 @@ fn send_codex_ping(
     account_key: &str,
     mut record: SessionRecord,
 ) -> PingSendOutcome {
-    let mut res = codex_http_once(&record, "gpt-5.1-codex-mini");
+    let models = discover_codex_ping_models();
+    let primary_model = models
+        .first()
+        .map(String::as_str)
+        .unwrap_or("gpt-6.3-astra");
+    let mut res = codex_http_once(&record, primary_model);
 
     if res.status == 401 {
         match ensure_fresh_token(vault, "codex", account_key, true, now_ms()) {
             Ok(fresh) => {
                 record = fresh;
-                res = codex_http_once(&record, "gpt-5.1-codex-mini");
+                res = codex_http_once(&record, primary_model);
             }
             Err(e) => {
                 return PingSendOutcome {
@@ -625,10 +731,15 @@ fn send_codex_ping(
         }
     }
 
-    if res.status == 400 {
+    if res.status == 400 || res.status == 404 {
         let lower = res.text().to_ascii_lowercase();
         if lower.contains("model") || lower.contains("unsupported") || lower.contains("not found") {
-            res = codex_http_once(&record, "gpt-5-codex");
+            for alt in models.iter().skip(1) {
+                res = codex_http_once(&record, alt);
+                if is_valid_codex_sse_response(&res) || (res.status != 400 && res.status != 404) {
+                    break;
+                }
+            }
         }
     }
 
@@ -987,23 +1098,41 @@ fn send_claude_ping(
     account_key: &str,
     record: SessionRecord,
 ) -> PingSendOutcome {
-    if let Some(claude_bin) = find_cli_binary("claude") {
-        let (first, spawn_failed) = claude_cli_attempt(vault, account_key, &claude_bin);
-        if first.request_succeeded {
+    // On macOS, `claude` CLI reads Keychain instead of CLAUDE_CONFIG_DIR/.credentials.json,
+    // so prefer direct HTTP with the targeted account's vaulted OAuth token.
+    #[cfg(target_os = "macos")]
+    {
+        return send_claude_http_ping(vault, account_key, record);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(claude_bin) = find_cli_binary("claude") {
+            let (first, spawn_failed) = claude_cli_attempt(vault, account_key, &claude_bin);
+            if first.request_succeeded {
+                return first;
+            }
+            if spawn_failed {
+                return send_claude_http_ping(vault, account_key, record);
+            }
+            if first.needs_auth {
+                if ensure_fresh_token(vault, "claude", account_key, true, now_ms()).is_ok() {
+                    let (retry, _) = claude_cli_attempt(vault, account_key, &claude_bin);
+                    if retry.request_succeeded || retry.needs_auth {
+                        return retry;
+                    }
+                }
+            }
+            // Fall back to direct HTTP on non-auth CLI failure / timeout.
+            if !first.needs_auth {
+                let http_res = send_claude_http_ping(vault, account_key, record);
+                if http_res.request_succeeded {
+                    return http_res;
+                }
+            }
             return first;
         }
-        if spawn_failed {
-            return send_claude_http_ping(vault, account_key, record);
-        }
-        if first.needs_auth {
-            if ensure_fresh_token(vault, "claude", account_key, true, now_ms()).is_ok() {
-                let (retry, _) = claude_cli_attempt(vault, account_key, &claude_bin);
-                return retry;
-            }
-        }
-        return first;
+        send_claude_http_ping(vault, account_key, record)
     }
-    send_claude_http_ping(vault, account_key, record)
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,7 +1330,7 @@ fn send_antigravity_ping(
         }
     }
 
-    if res.status == 400 || res.status == 404 {
+    if matches!(res.status, 400 | 403 | 404) {
         if let Some(alt_model) = pick_fallback_gemini_model(&record.secret.access_token, &project_id)
         {
             if alt_model != "gemini-2.5-flash" {
@@ -1445,8 +1574,17 @@ where
         map.insert(cooldown_key.clone(), now);
     }
 
-    // On-demand local harvest if this account isn't in the vault yet
-    if vault.get(provider_type, account_key).is_none() {
+    // On-demand local harvest if this account isn't in the vault yet or its vaulted
+    // record has an auth error / expired token without refresh capability.
+    let needs_harvest = match vault.get(provider_type, account_key) {
+        None => true,
+        Some(rec) => {
+            rec.meta.auth_error.is_some()
+                || (!rec.meta.has_refresh_token
+                    && rec.meta.expires_at.is_some_and(|exp| exp <= now + 60_000))
+        }
+    };
+    if needs_harvest {
         harvest_local();
     }
 
