@@ -186,6 +186,24 @@
   will-change: transform;
 }
 
+/* Pooled flying Zzz particles while mascot is laying down sleeping */
+.mascot-zzz {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font: 800 11px/1 "Consolas", "Courier New", monospace;
+  color: var(--mascot-accent, #7dd3fc);
+  text-shadow: 0 1px 0 #0a0d12, 1px 0 0 #0a0d12, -1px 0 0 #0a0d12, 0 -1px 0 #0a0d12;
+  pointer-events: none;
+  user-select: none;
+  transform-origin: center center;
+  will-change: transform, opacity;
+}
+
+[data-theme="light"] .mascot-zzz {
+  text-shadow: 0 1px 0 #ffffff, 1px 0 0 #ffffff;
+}
+
 .mascot-bubble[data-align="left"] {
   left: 2px;
   right: auto;
@@ -233,45 +251,49 @@
   height: 3px;
 }
 
-/* Mini view: crisp 34x34px pixelated display (bigger & easier to see facial expressions!) */
+/* Mini view: crisp 32x32px pixelated display (Goldilocks sweet spot!) */
 .mascot-stage.is-mini .mascot-actor,
 .mascot-stage.is-mini .mascot-canvas,
 .mascot-stage.is-mini .mascot-ghost {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
 }
 
 .mascot-stage.is-mini .mascot-hit {
-  left: 4px;
-  top: 4px;
+  left: 3px;
+  top: 3px;
   width: 26px;
-  height: 28px;
+  height: 27px;
 }
 
 .mascot-stage.is-mini .mascot-portal {
-  width: 14px;
-  height: 20px;
+  width: 13px;
+  height: 19px;
 }
 
 .mascot-stage.is-mini .mascot-prop {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
 }
 
 .mascot-stage.is-mini .mascot-critter {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
+}
+
+.mascot-stage.is-mini .mascot-zzz {
+  font-size: 9.5px;
 }
 
 .mascot-stage.is-mini .mascot-bubble {
-  bottom: 34px;
+  bottom: 32px;
   font-size: 9.5px;
   padding: 2px 5px;
 }
 
 .mascot-stage.is-mini .mascot-bubble[data-pos="below"] {
   bottom: auto;
-  top: 34px;
+  top: 32px;
 }
 
 .mascot-stage.is-mini .mascot-bubble[data-pos="side-right"],
@@ -386,7 +408,8 @@
   .mascot-spark,
   .mascot-ghost,
   .mascot-portal,
-  .mascot-critter {
+  .mascot-critter,
+  .mascot-zzz {
     display: none !important;
   }
 }

@@ -25,6 +25,7 @@
   const SPARK_POOL_SIZE = 20;
   const GHOST_POOL_SIZE = 3;
   const CRITTER_POOL_SIZE = 6;
+  const ZZZ_POOL_SIZE = 4;
   const LAYOUT_CACHE_MS = 240;
 
   const CHARACTER_ORDER = ['pip', 'spark', 'bloop', 'tick', 'swoop'];
@@ -437,8 +438,9 @@
       ['.........Y..........','.......C..A..G......','.......C..A..G......','.....KKKKKKKKKK.....','...KKMMMMMMMMMMKK...','....KMHHMMMMMMMK....','....KMWKMMMMKWMK....','....KMMKMMMMKMMK....','....KMMMMKKMMMMK....','....KmmMKMMKMmmK....','....KmmmmmmmmmmK....','.....KKKKKKKKKK.....','.....KK......KK.....','....................','....................','....................','....................','....................','....................','....................'],
     ],
     sleep: [
-      ['....................','....................','..............DD....','...............D....','..............DD....','...........D........','....................','.......C..A..G......','....KKKKKKKKKKKK....','...KMMMMMMMMMMMMK...','...KMHHMMMMMMMMMK...','...KMMKKMMMMKKMMK...','...KmmmmmmmmmmmmK...','....KKKKKKKKKKKK....','....................','....................','....................','....................','....................','....................'],
-      ['....................','...............DD...','................D...','...............DD...','....................','............D.......','....................','....................','.......C..A..G......','....KKKKKKKKKKKK....','...KMMMMMMMMMMMMK...','...KMMKKMMMMKKMMK...','...KmmmmmmmmmmmmK...','....KKKKKKKKKKKK....','....................','....................','....................','....................','....................','....................'],
+      // Pip laying down flat on its belly/side (antennas tucked left, clear sleepy face!)
+      ['....................','....................','....................','....................','....................','....................','....................','....................','....................','....KKKKKKKKKKKK....','..CCKHHMMMMMMMMMK...','...KKMMMMMMMMMMMMK..','.AAKMKKMMMMKKMMMMK..','...KQMMMPPMMMQmmmK..','.GGKmmMMMMMMMMmmmK..','...KmmmmmmmmmmmmmK..','....KKKKKKKKKKKKKK..','....................','....................','....................'],
+      ['....................','....................','....................','....................','....................','....................','....................','....................','.....KKKKKKKKKKK....','....KHHMMMMMMMMMK...','..CCKMMMMMMMMMMMMK..','...KKMMMMMMMMMMMMK..','.AAKMKKMMMMKKMMMMK..','...KQMMMPPMMMQmmmK..','.GGKmmMMMMMMMMmmmK..','...KmmmmmmmmmmmmmK..','....KKKKKKKKKKKKKK..','....................','....................','....................'],
     ],
   };
 
@@ -485,8 +487,9 @@
       ['....................','....................','...YKK....K.....K...','..K44K...KMK...KMK..','..K33K...KMEKKKEMK..','..K22K..KMMMMMMMMMK.','..K11K..KMMEMMMEMMK.','..K11KKKMMMPMMMMMMK.','....KKmmmmmmmmmmK...','......KPK...KPK.....','....................','....................','....................','....................','....................','....................','....................','....................','....................','....................'],
     ],
     sleep: [
-      ['....................','....................','..............DD....','...............D....','..............DD....','....................','....................','....................','....................','....................','.....K....K.........','....KMKKKKMK........','...KMMMMMMMMKK......','..KMHHMMMMMMMMK.....','..KMKKMMMMKKMMK.....','..Kmm11223344mK.....','...KKKKKKKKKKK......','....................','....................','....................'],
-      ['....................','...............DD...','................D...','...............DD...','....................','....................','....................','....................','....................','....................','....................','.....K....K.........','....KMKKKKMK........','...KMMMMMMMMKK......','..KMKKMMMMKKMMK.....','..Kmm11223344mK.....','...KKKKKKKKKKK......','....................','....................','....................'],
+      // Spark curled/laying flat on its belly with chin on paw, clear sleepy face & horizontal battery tail!
+      ['....................','....................','....................','....................','....................','....................','....................','..K.....K...........','.KMK...KMK..........','.KMEKKKEMK..........','KMMMMMMMMMK.KKKK....','KMHHMMMMMMKKHHMMKK..','KMKKMMMKKMKMMMMMMMK.','KQMMMPMMMQKMMMMMMMK.','KPKMMMMMMMKmm112234K','.KKmmmmmmmKmm112234K','..KKKKKKKKKKKKKKKKK.','....................','....................','....................'],
+      ['....................','....................','....................','....................','....................','....................','....................','..K.....K...........','.KMK...KMK..........','.KMEKKKEMK..KKKKK...','KMMMMMMMMMKKHHMMMK..','KMHHMMMMMMKMMMMMMMK.','KMKKMMMKKMKMMMMMMMK.','KQMMMPMMMQKMMMMMMMK.','KPKMMMMMMMKmm112234K','.KKmmmmmmmKmm112234K','..KKKKKKKKKKKKKKKKK.','....................','....................','....................'],
     ],
   };
 
@@ -536,8 +539,9 @@
       ['....................','....................','....................','....................','....................','......KKKK.....W....','....KKHHMMKK........','...KHWMMMMmK..KK....','..KMMKWMMKWmKKHHK...','..KMMMPPPPMmKKMmK...','..KmmmmmmmmmK.KK....','...KKKKKKKKK........','....................','....................','....................','....................','....................','....................','....................','....................'],
     ],
     sleep: [
-      ['....................','....................','....................','....................','..............DD....','...............D....','..............DD....','....................','....................','....................','....................','.........H..........','....KKKKKKKKKKKK....','..KKHHMMMMMMMMmmKK..','.KmmKKMMMMMMKKmmmmK.','.KmmmmmmmmmmmmmmmmK.','..KKKKKKKKKKKKKKKK..','....................','....................','....................'],
-      ['....................','....................','....................','...............DD...','................D...','...............DD...','....................','....................','....................','....................','....................','....................','....KKKKKKKKKKKK....','..KKHHMMMMMMMMmmKK..','.KmmKKMMMMMMKKmmmmK.','.KmmmmmmmmmmmmmmmmK.','..KKKKKKKKKKKKKKKK..','....................','....................','....................'],
+      // Bloop melted into a wide cozy sleeping puddle with clear sleepy face & slow breathing!
+      ['....................','....................','....................','....................','....................','....................','....................','....................','....................','....................','.....KKKKKKKKKK.....','...KKHHMMMMMMmmKK...','..KHWMMMMMMMMMMmmK..','.KMMKKMMMMMMKKMmmK..','.KQMMMMMPPMMMMQmmK..','.KmmmmmmmmmmmmmmmK..','..KKKKKKKKKKKKKKK...','....................','....................','....................'],
+      ['....................','....................','....................','....................','....................','....................','....................','....................','....................','......KKKKKKKK......','....KKHHMMMMmmKK....','...KHWMMMMMMMMmmK...','..KHHMMMMMMMMMMmmK..','.KMMKKMMMMMMKKMmmK..','.KQMMMMMPPMMMMQmmK..','.KmmmmmmmmmmmmmmmK..','..KKKKKKKKKKKKKKK...','....................','....................','....................'],
     ],
   };
 
@@ -581,8 +585,9 @@
       ['...Y....KKKK....Y...','..Y....KYYYYK....Y..','.......KYKKYK.......','........KYYK........','......KKKKKKKK......','.....KHHMMMMMMK.....','...KKMHKSSSSKMMKK...','...KMKSSSSSSSSKMK...','...KMKSEKSSEKSKMK...','...KMKESKESKESKMK...','...KMKSSSEESSSKMK...','...KmmKSSSSSSKmmK...','....KmmKKKKKKmmK....','.....KmmmmmmmmK.....','......KKKKKKKK......','.....KK......KK.....','....................','....................','....................','....................'],
     ],
     sleep: [
-      ['....................','..............DD....','...............D....','..............DD....','........KKKK........','.......KYYYYK.......','........KYYK........','......KKKKKKKK......','.....KHHMMMMMMK.....','...KKMHKSSSSKMMKK...','...KMKSSSSSSSSKMK...','...KMKSMMSSMMSKMK...','...KMKSSSSSSSSKMK...','...KmmKSSSSSSKmmK...','....KmmmmmmmmmmK....','......KKKKKKKK......','....................','....................','....................','....................'],
-      ['....................','...............DD...','................D...','...............DD...','....................','........KKKK........','.......KYYYYK.......','........KYYK........','......KKKKKKKK......','.....KHHMMMMMMK.....','...KKMHKSSSSKMMKK...','...KMKSSSSSSSSKMK...','...KMKSMMSSMMSKMK...','...KmmKSSSSSSKmmK...','....KmmmmmmmmmmK....','......KKKKKKKK......','....................','....................','....................','....................'],
+      // Tick laying flat on its side with crown to the left & glowing sleepy CRT face!
+      ['....................','....................','....................','....................','....................','....................','....................','....................','....................','.....KKKKKKKKKKK....','..KKKHHMMMMMMMMMK...','.KYYKMKSSSSSSSSKMK..','.KYKKMKSEESSEESKMK..','.KYYKMKSQSSPPSSQMK..','..KKKmmKSSSSSSKmmK..','....KmmmmmmmmmmmmK..','.....KKKKKKKKKKKK...','....................','....................','....................'],
+      ['....................','....................','....................','....................','....................','....................','....................','....................','......KKKKKKKKKK....','.....KHHMMMMMMMMK...','..KKKMKSSSSSSSSKMK..','.KYYKMKSSSSSSSSKMK..','.KYKKMKSEESSEESKMK..','.KYYKMKSQSSPPSSQMK..','..KKKmmKSSSSSSKmmK..','....KmmmmmmmmmmmmK..','.....KKKKKKKKKKKK...','....................','....................','....................'],
     ],
   };
 
@@ -638,8 +643,9 @@
       ['..............YY....','.............Y......','............YY..EE..','.....KK......KK.E...','.....KMKKKKKKMK.....','....KHHMMMMMMMMK....','....KMWWWMMWWWmK....','....KMKKKMMKKKmK....','....KMWWWAAWWWmK....','...KmKMPPPPPPMKmK...','...KmKMPmPPmPMKmK...','....KKmmPPPPmmKK....','.....KmmmmmmmmK.....','......KKKKKKKK......','......AA....AA......','....................','....................','....................','....................','....................'],
     ],
     sleep: [
-      ['....................','....................','..............DD....','...............D....','..............DD....','....................','....................','.....KK......KK.....','....KKMKKKKKKMKK....','...KHHMMMMMMMMmmK...','...KMKKKMMMMKKKmK...','...KMMMMMAAAMMMmK...','...KmmPPPPPPPPmmK...','...KmmPmPPmPPmmmK...','....KmmmmmmmmmmK....','.....KKKKKKKKKK.....','....................','....................','....................','....................'],
-      ['....................','...............DD...','................D...','...............DD...','....................','....................','....................','....................','.....KK......KK.....','....KKMKKKKKKMKK....','...KHHMMMMMMMMmmK...','...KMKKKMMMMKKKmK...','...KMMMMMAAAMMMmK...','...KmmPPPPPPPPmmK...','....KmmmmmmmmmmK....','.....KKKKKKKKKK.....','....................','....................','....................','....................'],
+      // Swoop loafing flat on its belly with wings tucked wide & clear sleeping owl face!
+      ['....................','....................','....................','....................','....................','....................','....................','....................','....KK......KK......','...KMKKKKKKKKMK.....','..KHHMMMMMMMMMMKK...','.KMWWWMMWWWmMMMMMK..','.KMKKKMMKKKmMMMMMK..','.KQMMMAAMMMQmmmmmK..','.KKmmPPPPPPmmmmmKK..','..KmmmmmmmmmmmmmmK..','...KKKKKKKKKKKKKK...','....................','....................','....................'],
+      ['....................','....................','....................','....................','....................','....................','....................','....KK......KK......','...KMKKKKKKKKMK.....','..KHHMMMMMMMMMMKK...','.KHHMMMMMMMMMMMMMK..','.KMWWWMMWWWmMMMMMK..','.KMKKKMMKKKmMMMMMK..','.KQMMMAAMMMQmmmmmK..','.KKmmPPPPPPmmmmmKK..','..KmmmmmmmmmmmmmmK..','...KKKKKKKKKKKKKK...','....................','....................','....................'],
     ],
   };
 
@@ -966,6 +972,7 @@
   let sparkNodes = [];
   let ghostNodes = [];
   let critterNodes = [];
+  let zzzNodes = [];
   let onPrefChange = null;
 
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -1050,6 +1057,9 @@
     hoverDodgeTimer: null,
     sparks: [],
     ghosts: [],
+    zzz: [],
+    zzzCd: 0,
+    zzzCount: 0,
     bubbleText: '',
     bubbleTone: 'accent',
     bubbleUntil: 0,
@@ -1068,7 +1078,7 @@
   };
 
   function backingScale() { return st.mini ? 1 : 2; }
-  function displayPx() { return st.mini ? 34 : 40; }
+  function displayPx() { return st.mini ? 32 : 40; }
   function footOffsetPx() { return Math.round((17 / GRID) * displayPx()); }
   function energyCfg() { return ENERGY_CFG[st.energy] || ENERGY_CFG.lively; }
   function charTrait() { return CHAR_TRAITS[st.character] || CHAR_TRAITS.pip; }
@@ -1137,9 +1147,11 @@
     st.sparks.length = 0;
     st.ghosts.length = 0;
     st.critters.length = 0;
+    st.zzz.length = 0;
     for (const n of sparkNodes) n.hidden = true;
     for (const g of ghostNodes) g.el.hidden = true;
     for (const c of critterNodes) c.el.hidden = true;
+    for (const z of zzzNodes) z.hidden = true;
     if (portalInEl) portalInEl.hidden = true;
     if (portalOutEl) portalOutEl.hidden = true;
     if (propCanvas) propCanvas.hidden = true;
@@ -1753,7 +1765,7 @@
         propCtx.fillRect(c * pScale, r * pScale, pScale, pScale);
       }
     }
-    const disp = st.mini ? 22 : 24;
+    const disp = st.mini ? 20 : 24;
     propCanvas.style.transform = `translate(${Math.round(wx - disp / 2)}px, ${Math.round(wy - disp)}px)`;
     propCanvas.hidden = false;
   }
@@ -1822,7 +1834,7 @@
     if (!critterNodes.length) return;
     const sw = st.shellRect.width || 344;
     const sh = st.shellRect.height || 380;
-    const disp = st.mini ? 15 : 16;
+    const disp = st.mini ? 14 : 16;
     const pal = resolvePalette(st.palette, st.theme, st.activeTintHex, st.discoTint);
     const frameIdx = Math.floor(nowPerf / 110) % 2;
 
@@ -2488,28 +2500,41 @@
     }
 
     if (mode === 'sleep') {
-      // Cozy nap in a quiet safe corner (prefer open topbar edge or bottom corner, never over timers!)
-      const target = layout.topbar[0] || layout.floor[0];
-      if (target) {
-        const tx = Math.max(target.left, Math.min(target.right, target.left + 8));
-        if (st.pose !== 'sleep') {
-          showBubble('zzz...', 'accent', 2200);
-        }
-        if (Math.hypot(tx - st.x, target.y - st.y) > 16) {
-          jumpTo(tx, target.y, target, () => {
-            st.pose = 'sleep';
-            st.vx = 0;
-            renderActor();
-          });
-        } else {
-          st.pose = 'sleep';
-          st.vx = 0;
-          renderActor();
-        }
-      } else {
-        st.pose = 'sleep';
+      if (st.pose === 'sleep') {
         st.vx = 0;
+        return;
+      }
+      clearMotionModes();
+      clearHype();
+      st.vx = 0;
+      const sleepX = layout.bounds.left + 2;
+      const sleepY = layout.bounds.bottom;
+      const sleepAnchor = {
+        left: layout.bounds.left,
+        right: Math.min(layout.bounds.right, layout.bounds.left + 12),
+        y: sleepY,
+        kind: 'floor',
+        stance: 'stand',
+        tintHex: '',
+      };
+      const enterSleep = () => {
+        st.x = sleepX;
+        st.y = sleepY;
+        st.anchor = sleepAnchor;
+        st.stance = 'stand';
+        st.facing = 1;
+        st.pose = 'sleep';
+        st.frame = 0;
+        st.vx = 0;
+        st.zzzCd = 0.05;
         renderActor();
+        ensureLoop();
+      };
+      // Settle cozily into the lower-left corner!
+      if (Math.hypot(sleepX - st.x, sleepY - st.y) > 14 && !reduceMotion.matches) {
+        jumpTo(sleepX, sleepY, sleepAnchor, enterSleep);
+      } else {
+        enterSleep();
       }
       return;
     }
@@ -2811,12 +2836,50 @@
     }
   }
 
+  function spawnZzz() {
+    if (reduceMotion.matches || !isActive() || !zzzNodes.length) return;
+    if (st.zzz.length >= ZZZ_POOL_SIZE) st.zzz.shift();
+    st.zzzCount++;
+    const px = displayPx();
+    const big = st.zzzCount % 2 === 0;
+    st.zzz.push({
+      baseX: st.x + Math.round(px * 0.14),
+      y: st.y - Math.round(px * 0.56),
+      age: 0,
+      maxLife: 2.35,
+      phase: Math.random() * Math.PI * 2,
+      glyph: big ? 'Z' : 'z',
+      drift: 4 + Math.random() * 2.5,
+      vy: st.mini ? 14 : 17,
+    });
+  }
+
+  function renderZzz() {
+    if (!zzzNodes.length) return;
+    const sw = st.shellRect.width || 344;
+    const sh = st.shellRect.height || 380;
+    for (let i = 0; i < ZZZ_POOL_SIZE; i++) {
+      const node = zzzNodes[i];
+      const z = st.zzz[i];
+      if (!z) { node.hidden = true; continue; }
+      const p = z.age / z.maxLife;
+      const x = Math.max(4, Math.min(sw - 14, Math.round(z.baseX + Math.sin(z.age * 2.6 + z.phase) * z.drift + p * 8)));
+      const y = Math.max(4, Math.min(sh - 12, Math.round(z.y)));
+      const alpha = p < 0.18 ? (p / 0.18) : Math.max(0, 1 - (p - 0.18) / 0.82);
+      const scale = 0.72 + p * 0.45;
+      node.hidden = false;
+      if (node.textContent !== z.glyph) node.textContent = z.glyph;
+      node.style.opacity = alpha.toFixed(2);
+      node.style.transform = `translate(${x}px, ${y}px) scale(${scale.toFixed(2)})`;
+    }
+  }
+
   function needsContinuousRaf() {
     if (!isActive() || reduceMotion.matches) return false;
     return Boolean(
       st.jump || st.fall || st.toss || st.wallSlide || st.shimmy ||
       st.portal || st.dash || st.swoop || st.parachute || st.keepy ||
-      st.hype || st.critters.length > 0 ||
+      st.hype || st.critters.length > 0 || st.pose === 'sleep' || st.zzz.length > 0 ||
       (st.grab && st.grab.active) || st.pose === 'walk' ||
       st.sparks.length > 0 || st.ghosts.length > 0
     );
@@ -2838,7 +2901,7 @@
       : st.pose === 'happy' || st.pose === 'alert' || st.pose === 'gift' || st.pose === 'trophy' ? 210
       : st.pose === 'quirk' || st.pose === 'wave' ? 190
       : st.pose === 'campfire' || st.pose === 'coffee' ? 360
-      : st.pose === 'sleep' ? 1050
+      : st.pose === 'sleep' ? 920
       : 540;
 
     st.stepTimer = setTimeout(() => {
@@ -2860,7 +2923,6 @@
       else if (st.pose === 'extinguish' && Math.random() < 0.75) spawnSparks(st.x + st.facing * 6, st.y, 3, ['#7dd3fc', '#c9ffed', '#ffffff'], 'spray');
       else if (st.pose === 'campfire' && Math.random() < 0.55) spawnSparks(st.x + 8, st.y, 2, ['#fb923c', '#fde047', '#94a3b8'], 'rise');
       else if (st.pose === 'coffee' && Math.random() < 0.45) spawnSparks(st.x + 8, st.y, 1, ['#ffffff', '#94a3b8'], 'rise');
-      else if (st.pose === 'sleep' && Math.random() < 0.35) spawnSparks(st.x + 6, st.y - 4, 1, ['#94a3b8', '#7dd3fc'], 'rise');
 
       const frames = getSpriteFrames(st.character, st.pose);
       st.frame = (st.frame + 1) % frames.length;
@@ -2898,8 +2960,8 @@
       st.discoTint = '';
     }
 
-    // Sprite frame cadence
-    const frameInterval = st.swoop ? 85 : (st.jump && st.jump.isFlip) || st.toss ? 95 : 135;
+    // Sprite frame cadence (keep sleeping slow & peaceful even while zzz sparks float!)
+    const frameInterval = st.pose === 'sleep' ? 1100 : st.swoop ? 85 : (st.jump && st.jump.isFlip) || st.toss ? 95 : 135;
     if (nowPerf - st.lastFrameStepMs >= frameInterval) {
       st.lastFrameStepMs = nowPerf;
       const frames = getSpriteFrames(st.character, st.pose);
@@ -3296,9 +3358,28 @@
       }
     }
 
+    // Flying Zzz animation while laying down sleeping
+    if (st.pose === 'sleep') {
+      st.zzzCd -= dt;
+      if (st.zzzCd <= 0) {
+        st.zzzCd = 0.85;
+        spawnZzz();
+      }
+    }
+    for (let i = st.zzz.length - 1; i >= 0; i--) {
+      const z = st.zzz[i];
+      z.age += dt;
+      z.y -= z.vy * dt;
+      if (z.age >= z.maxLife || st.pose !== 'sleep') {
+        if (st.pose !== 'sleep') z.age += dt * 3;
+        if (z.age >= z.maxLife) st.zzz.splice(i, 1);
+      }
+    }
+
     renderActor();
     renderSparks();
     renderCritters(nowPerf);
+    renderZzz();
 
     if (needsContinuousRaf()) st.rafId = requestAnimationFrame(rafStep);
     else scheduleIdleStep();
@@ -3340,6 +3421,14 @@
 
   function ensureSafePosition(hopIfUnsafe) {
     const layout = getLayout(false);
+    // Keep a sleeping mascot tucked peacefully in its lower-left corner!
+    if (st.pose === 'sleep') {
+      st.x = layout.bounds.left + 2;
+      st.y = layout.bounds.bottom;
+      st.stance = 'stand';
+      st.facing = 1;
+      return;
+    }
     if (isPositionSafe(st.x, st.y, st.stance, layout)) return;
     const safe = findNearestSafeLanding(st.x, st.y, layout, true);
     if (hopIfUnsafe && !reduceMotion.matches) {
@@ -3687,7 +3776,18 @@
       critterNodes.push({ el: cc, ctx: cctx });
     }
 
-    // 6. Pooled sparks
+    // 6. Pooled flying Zzz letters
+    zzzNodes = [];
+    for (let i = 0; i < ZZZ_POOL_SIZE; i++) {
+      const zn = document.createElement('span');
+      zn.className = 'mascot-zzz';
+      zn.setAttribute('aria-hidden', 'true');
+      zn.hidden = true;
+      stageEl.appendChild(zn);
+      zzzNodes.push(zn);
+    }
+
+    // 7. Pooled sparks
     sparkNodes = [];
     for (let i = 0; i < SPARK_POOL_SIZE; i++) {
       const sp = document.createElement('i');
@@ -3885,7 +3985,7 @@
     }
 
     if (isActive() && !needsContinuousRaf()) {
-      ensureSafePosition(true);
+      ensureSafePosition(st.pose !== 'sleep');
       renderActor();
     }
   }
@@ -3989,7 +4089,7 @@
   function refreshAnchors() {
     invalidateLayout();
     if (!isActive()) return;
-    if (!needsContinuousRaf()) ensureSafePosition(true);
+    if (!needsContinuousRaf()) ensureSafePosition(st.pose !== 'sleep');
     renderActor();
   }
 
