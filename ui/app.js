@@ -4438,10 +4438,12 @@ const WHATS_NEW_KINDS = {
 
 const RELEASE_HISTORY = [
   ['1.6.8', [
-    { kind:'feature', title:'Live Extra Resets', detail:'Extra resets now show live second-by-second countdown rings, progress bars, local reset times, a topbar countdown chip, manual refresh, and per-row dismiss.' },
-    { kind:'fix', title:'Reset alerts & timing', detail:'Unannounced landed resets and claimable resets now trigger desktop alerts, and background checks poll every 60–90 seconds instead of waiting 15 minutes.' },
-    { kind:'fix', title:'Working dot accuracy', detail:'Exhausted accounts no longer show the green working indicator, and resumed Codex threads attribute to the active account instead of the original thread creator.' },
-    { kind:'fix', title:'Send Request & 5h resets', detail:'Idle 100% Codex accounts no longer lock Send Request behind phantom 5h 00m timers, and pending sync locks match the 60-second cooldown.' }
+    { kind:'feature', title:'Multi-account sign-in & Send Request', detail:'Sign in to multiple Antigravity, Codex, and Claude accounts in an OS-encrypted vault, and trigger a 1-token Send Request warm-up to start an idle 5-hour window early.' },
+    { kind:'feature', title:'Mini View', detail:'Switch to a compact single-row view with inline 5h and weekly meters, Send Request bolts, working dots, and limit countdowns.' },
+    { kind:'feature', title:'Live Extra Resets', detail:'Extra resets now show live second-by-second countdown rings, progress bars, local reset times, a topbar countdown chip, manual refresh, per-row dismiss, and early landed detection.' },
+    { kind:'feature', title:'Pixel Mascot', detail:'Optional reactive pixel companion with five characters, five palettes, and three vibes in Preferences.' },
+    { kind:'fix', title:'Reset alerts & polling', detail:'Announced, unannounced landed, and claimable resets trigger desktop alerts with 60 to 90 second conditional background checks.' },
+    { kind:'fix', title:'Working dot & 5h reliability', detail:'Exhausted accounts never show the working dot, resumed Codex and T3 Code threads attribute to the active account, and Antigravity OAuth auto-discovers local IDE credentials.' }
   ]],
   ['1.6.7', [
     { kind:'fix', title:'Desktop activity', detail:'The working dot and light sweep follow local ChatGPT Work sessions.' },

@@ -74,6 +74,5 @@
 
 - **Instant Webhook Relay on `usagewatch.de`**: Registering a single webhook on `https://theresetcompany.ai/api/v1/webhooks` via a Cloudflare Worker so Extra Resets push to all clients in <1s with zero direct polling load on The Reset Index.
 - **Grok in Reset Checker**: Intentionally skipped for now (`resets.json` already exposes `grok` if ever needed).
-- **Remote GitHub Push & Release Publishing**: Commits from `v1.6.7` (`7b4fd57`, `3122aec`, `c1ddeab`) and `v1.6.8` are kept local on `codex/sparkle-lab` per instructions until ready to push/tag.
-- **Antigravity OAuth Client Secret Packaging**: Hardcoded `GOCSPX-...` secret stays out of source for secret-scanning hygiene; refresh/sign-in without existing `secret.client_secret` uses `UW_ANTIGRAVITY_CLIENT_SECRET` at build/runtime.
+- **Antigravity OAuth Client Secret Auto-Discovery (`6dde0af`)**: Hardcoded `GOCSPX-...` secrets stay out of source; at runtime `account_auth.rs` auto-discovers the installed Antigravity IDE OAuth `client_secret` from `resources/app/out/main.js` (with `UW_ANTIGRAVITY_CLIENT_SECRET` env fallback).
 - **Arch AUR (`usage-watch-bin`) & Commercial/Launch Docs**: Deferred (`PRO-PLAN.md`, `FREE-LAUNCH.md`, and `tickets/` remain local untracked planning notes).

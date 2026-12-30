@@ -49,13 +49,14 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
 4. Open **Reset checker** with the clock button to see extra provider-wide resets for Codex, Claude and Antigravity. Usage Watch checks [The Reset Index](https://theresetcompany.ai) in the background, including in the tray. Announced, landed, and claimable resets trigger a desktop notification and live countdown, while estimates stay silent. When an announced reset lands early on your accounts, Usage Watch stops the countdown and marks it landed.
 
-### [New in v1.6.6](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.6)
+### [New in v1.6.8](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.8)
 
-
-- See whether your five-hour or weekly limit ran out. The ring shows the fraction of that window left. Hover to reveal the underlying usage.
-- Antigravity preserves recent readings when Google omits quota details. Whole percentages and remaining time are easier to compare.
-- Reset celebrations now wait for a fresh reading showing restored usage after exhaustion. Routine renewals stay quiet.
-- The activity indicator keeps its latest state during quota refreshes.
+- Sign in to multiple Antigravity, ChatGPT / Codex, and Claude accounts directly in **Settings → Accounts** using an OS-encrypted session vault, without overwriting your active CLI sessions.
+- Start an idle account's 5-hour window early with **Send Request**, available on the dashboard, in **Mini View**, and in **Settings → Accounts**.
+- Switch to **Mini View** from the top bar for a compact single-row layout with inline 5h and weekly meters, Send Request bolts, working indicators, and limit countdowns.
+- Track provider-wide bonus resets in **Reset checker** with live second-by-second countdown rings, a top-bar countdown chip, manual refresh, per-row dismiss, and automatic landed detection when a reset drops early.
+- Enable an optional reactive **Pixel Mascot** in **Settings → Preferences** with five characters, five palettes, and three vibes.
+- Improved activity attribution for resumed Codex and T3 Code sessions, suppressed working dots on exhausted accounts, and automatic Antigravity OAuth client discovery for Send Request and sign-in.
 
 Press **Ctrl+R** to refresh or **Ctrl+P** to pin the widget. On Mac, use **⌘R** and **⌘P**. Find updates and release history in **Settings → About**. On v1.5.7, updates are under **Preferences**.
 

@@ -235,14 +235,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.7',
+          latestVersion: '1.6.9',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.7',
-          releaseNotes: '## v1.6.7\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.9',
+          releaseNotes: '## v1.6.9\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.7', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.9', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');
