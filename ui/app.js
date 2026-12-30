@@ -506,7 +506,6 @@ function formatPingFeedbackMessage(res, countdown) {
 }
 
 function refreshPingViews() {
-  if (document.hidden) return;
   renderProviders();
   if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
     applyConfigToDom(state.config);
@@ -819,7 +818,6 @@ function buildPingFeedbackStrip(prov) {
 }
 
 function syncAuthFlowUi() {
-  if (document.hidden) return;
   renderProviders();
   if (state.settingsOpen && state.config && !document.activeElement?.matches('.va-nick-input:focus')) {
     applyConfigToDom(state.config);
@@ -6863,7 +6861,6 @@ function initResetChecker() {
       panelOpen: !panel.hidden,
     });
 
-    if (document.hidden) return;
     if (panel.hidden) {
       scheduleTick();
       return;

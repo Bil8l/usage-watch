@@ -97,7 +97,7 @@
     const checker = document.getElementById('btn-resets');
     const publishResets = status => window.__uwReceive({
       type: 'event', channel: 'reset:index', data: { checkedAt: Date.now(), feed: {
-        codex: { status, next: new Date(Date.now()+3600000).toISOString() },
+        codex: { status, next: new Date(Date.now()+3720000).toISOString() },
         claude: { status: 'overdue' },
         antigravity: { status: 'none', last: { day: '2026-12-21', type: 'banked' } }
       } }

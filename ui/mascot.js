@@ -3401,14 +3401,15 @@
 
   function syncVisibility() {
     if (!stageEl) return;
-    const active = isActive();
-    stageEl.hidden = !active;
+    const shown = st.initialized && st.enabled && !st.obscured;
+    const active = shown && !document.hidden;
+    stageEl.hidden = !shown;
     if (!active) {
       stopLoops();
       clearMotionModes();
       clearHype();
       clearVisualPools();
-      showBubble('', 'accent', 0);
+      if (!shown) showBubble('', 'accent', 0);
       st.grab = null;
       st.treat = null;
       return;
@@ -3446,7 +3447,7 @@
   // Direct User Toybox Handlers
   // =========================================================================
   function handlePoke() {
-    if (!isActive()) return;
+    if (!st.initialized || !st.enabled || st.obscured) return;
     const now = Date.now();
     st.lastActivityMs = now;
 
@@ -3913,6 +3914,14 @@
     st.lastDrawKey = '';
     invalidateLayout();
     if (stageEl) stageEl.classList.toggle('is-mini', next);
+    if (canvasEl) {
+      const px = GRID * backingScale();
+      if (canvasEl.width !== px || canvasEl.height !== px) {
+        canvasEl.width = px;
+        canvasEl.height = px;
+        if (ctx) ctx.imageSmoothingEnabled = false;
+      }
+    }
     clearMotionModes();
     syncVisibility();
     if (isActive()) requestAnimationFrame(() => dispatchBehavior(true));
