@@ -4103,6 +4103,19 @@
   }
 
   window.UsageWatchMascot = Object.freeze({
+    greetingLabel(index) { return HYPE_MODES[HYPE_START_POOL[index]].label; },
+    drawGreeting(canvas, frame, pose) {
+      const ctx = canvas.getContext('2d');
+      const poses = getSpriteFrames('pip', pose);
+      ctx.clearRect(0, 0, 20, 20);
+      poses[frame % poses.length].forEach((row, y) => {
+        for (let x = 0; x < row.length; x++) {
+          if (row[x] === '.') continue;
+          ctx.fillStyle = BASE_PALETTES.gold.dark[row[x]];
+          ctx.fillRect(x, y, 1, 1);
+        }
+      });
+    },
     init,
     setEnabled,
     setTheme,

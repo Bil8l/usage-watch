@@ -4435,6 +4435,10 @@ const WHATS_NEW_KINDS = {
 };
 
 const RELEASE_HISTORY = [
+  ['1.6.9', [
+    { kind:'feature', title:'Animated update tour', detail:'Gold Pip visits four sample accounts. Preview Send Request, Live Extra Resets and Mini View without sending a real request.' },
+    { kind:'improvement', title:'Explore at your own pace', detail:'Select an account or a dot to jump to a feature. Close the tour to dismiss it for this version, or open What’s new for the release notes.' },
+  ]],
   ['1.6.8', [
     { kind:'feature', title:'Multi-account sign-in & Send Request', detail:'Sign in to multiple Antigravity, Codex, and Claude accounts in an OS-encrypted vault, and trigger a 1-token Send Request warm-up to start an idle 5-hour window early.' },
     { kind:'feature', title:'Mini View', detail:'Switch to a compact single-row view with inline 5h and weekly meters, Send Request bolts, working dots, and limit countdowns.' },
@@ -4842,11 +4846,128 @@ function closeWhatsNew({ restoreFocus = true } = {}) {
   syncMascotObscured();
 }
 
+// This tour uses simulated readings only. It never sends a request or changes a session.
+function runIntroPreview(dialog) {
+  const rows = dialog.querySelector('.intro-rows');
+  const pip = dialog.querySelector('canvas');
+  const nav = Array.from(dialog.querySelectorAll('.intro-nav button'));
+  const title = dialog.querySelector('h2');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const samples = [
+    ['Codex 1', 'openai', 82, 64],
+    ['Codex 2', 'openai', 100, 89],
+    ['Claude', 'claude-color', 68, 24],
+    ['Antigravity', 'antigravity-color', 94, 76],
+  ];
+  rows.replaceChildren();
+  const accounts = samples.map(([name, logo, five, week], i) => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'intro-account';
+    row.innerHTML = '<img alt="" width="15" height="15"><b></b><span class="intro-five">5h <meter max="100"></meter><em></em></span>' +
+      '<span class="intro-week">Weekly <meter max="100"></meter><em></em></span><span class="intro-state"></span>';
+    row.querySelector('img').src = 'media/' + logo + '.svg';
+    row.querySelector('b').textContent = name;
+    row.querySelector('.intro-five meter').value = five;
+    row.querySelector('.intro-week meter').value = week;
+    row.querySelector('.intro-week em').textContent = week + '%';
+    row.onclick = () => { selected = i; time = 0; paint(); };
+    rows.append(row);
+    return row;
+  });
+  const lengths = [1600, 3200, 3800, 3000, 3200];
+  let scene = 0, time = 0, selected = -1, lastTarget = -1, lastScene = -1;
+  function paint() {
+    const mini = scene === 4;
+    const target = selected >= 0 ? selected : scene === 1 ? Math.floor(time/800) :
+      mini ? Math.floor(time/800) : scene === 2 ? Math.min(3,Math.floor(time/800)) : scene === 3 ? 2 : 0;
+    const landed = scene === 3 && (time >= 2000 || reduced.matches);
+    if (scene !== lastScene) {
+      title.textContent = nav[scene].getAttribute('aria-label');
+      nav.forEach((button,i)=>button.setAttribute('aria-pressed', String(scene === i)));
+      dialog.classList.toggle('intro-mini',mini);
+      lastScene = scene;
+    }
+    const changed = lastTarget !== target;
+    lastTarget = target;
+    accounts.forEach((row,i) => {
+      const active = i === target;
+      row.classList.toggle('intro-active', active);
+      row.setAttribute('aria-pressed',String(active));
+      let value = scene===2 ? 100 : samples[i][2];
+      if (active && (mini || scene===1)) value -= Math.min(8,Math.floor(time%(mini?1000:800)/80));
+      if (active && scene===3) value = landed ? 100 : 0;
+      row.querySelector('.intro-five meter').value = value;
+      row.querySelector('.intro-five em').textContent = value + '%';
+      const status = row.querySelector('.intro-state');
+      if (scene===2) {
+        const age = reduced.matches ? 600 : time - (selected>=0 ? (i===selected ? 0 : 4000) : i*800);
+        const seconds = Math.floor((age-400)/1000);
+        status.textContent = age < 0 ? 'Start 5h timer' : age < 400 ? 'Sending…' :
+          seconds===0 ? '5:00:00' : '4:59:'+(60-seconds);
+        return;
+      }
+      status.textContent = !active ? '' : scene===0 ? 'Pip · Gold' :
+        scene===3 ? (landed ? 'Landed' : '00:0'+Math.ceil((2000-time)/1000)) : window.UsageWatchMascot.greetingLabel(i);
+    });
+    const row = accounts[target];
+    const x = row.querySelector('.intro-five').offsetLeft - pip.offsetWidth + 1;
+    const y = row.offsetTop + (row.offsetHeight-pip.offsetHeight)/2;
+    pip.style.transform = 'translate('+x+'px,'+y+'px)';
+    const pose = scene===0 ? 'wave' : landed ? 'happy' : changed ? 'jump' : scene===3 ? 'alert' : 'pump';
+    window.UsageWatchMascot.drawGreeting(pip, Math.floor(time/200), pose);
+  }
+  function select(i) {
+    scene = i;
+    selected = -1;
+    time = 0;
+    paint();
+  }
+  nav.forEach((button,i)=>button.onclick = () => select(i));
+  paint();
+  const resize = new ResizeObserver(paint);
+  resize.observe(rows);
+  const timer = setInterval(() => {
+    if (reduced.matches || !dialog.open) return;
+    time += 200;
+    if (time >= lengths[scene]) select((scene+1)%nav.length);
+    else paint();
+  },200);
+  return () => { clearInterval(timer); resize.disconnect(); };
+}
+
+let greetedVersion = '';
+function showUpdateIntro() {
+  const u = state.updater;
+  const upcoming = u?.status === 'available' && u.latestVersion;
+  const version = upcoming || u?.currentVersion;
+  const dialog = document.getElementById('update-intro');
+  if (!version || greetedVersion === version || !dialog?.showModal || state.settingsOpen ||
+      els.shell.classList.contains('is-mini') || document.querySelector('dialog[open]') ||
+      !els.subOverlay.hidden || !els.claimOverlay.hidden) return;
+  const key = 'uw-intro:' + version;
+  try { if (localStorage.getItem(key)) return; } catch {}
+  dialog.querySelector('.intro-version').textContent = 'Usage Watch  ·  v' + version + (upcoming ? ' available' : ' installed');
+  const dismiss = dialog.querySelector('.intro-close');
+  const details = dialog.querySelector('.intro-details');
+  dismiss.onclick = () => dialog.close();
+  details.onclick = () => { dialog.close(); openWhatsNew(); };
+  dialog.onkeydown = event => event.stopPropagation();
+  dialog.showModal();
+  greetedVersion = version;
+  const stopPreview = runIntroPreview(dialog);
+  dialog.onclose = () => {
+    stopPreview();
+    try { localStorage.setItem(key, 'seen'); } catch {}
+  };
+}
+
 function renderUpdaterUi() {
   const u = state.updater;
   if (!u) return;
 
   const macDmg = isMacDmgUpdate(u);
+  if (u.status === 'available') showUpdateIntro();
   if (els.appVersion && u.currentVersion) {
     els.appVersion.textContent = `v${u.currentVersion}`;
   }
@@ -7122,6 +7243,7 @@ async function init() {
   // WKWebView can defer animation frames while the native window first appears.
   document.fonts.ready.then(() => { if (!fitInitialAccounts()) requestFitHeight(true); });
   tickCountdowns();
+  setTimeout(showUpdateIntro, 900);
 }
 
 init();

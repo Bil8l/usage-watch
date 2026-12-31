@@ -32,6 +32,18 @@
   try {
     for (let i = 0; i < 150 && !state.config; i++) await sleep(100);
     check(state.config && state.snapshot, 'native state bridge');
+    const intro = document.getElementById('update-intro');
+    const introKey = 'uw-intro:' + state.updater.currentVersion;
+    try { localStorage.removeItem(introKey); } catch {}
+    showUpdateIntro();
+    check(intro.open && intro.querySelector('canvas').width === 20, 'release greeting opens');
+    check(intro.querySelectorAll('.intro-account').length === 4, 'sample accounts');
+    intro.querySelectorAll('.intro-nav button')[4].click();
+    check(intro.classList.contains('intro-mini') && intro.querySelector('.intro-week').offsetWidth > 0, 'mini view preview');
+    intro.querySelector('.intro-close').click();
+    await sleep(100);
+    showUpdateIntro();
+    check(!intro.open, 'release greeting stays dismissed');
     const cached = {status:'cached', sections:[{buckets:[
       {remainingPct:0, usedPct:100, resetAt:1000, blockedBy:'Limit reached'},
       {remainingPct:12, resetAt:9000}
@@ -235,14 +247,14 @@
         state.updater = {
           ...savedUpdater,
           status: 'available',
-          latestVersion: '1.6.9',
+          latestVersion: '1.6.10',
           canAutoUpdate: true,
-          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.9',
-          releaseNotes: '## v1.6.9\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
+          releaseUrl: 'https://github.com/Bil8l/usage-watch/releases/tag/v1.6.10',
+          releaseNotes: '## v1.6.10\n\n### Features\n- **In-app What\'s New:** Browse curated highlights.\n\n### Fixes\n- **Antigravity quotas:** Fixed missing weekly quota syncing.\n\n### Improvements\n- Removed the Cached label from account cards.\n- Moved missing weekly data hint to hover on the empty bar.\n- Small spacing tweak in Settings.\n\n## Updates\nUse Settings -> About -> Check.'
         };
         renderUpdaterUi();
         await waitForHeight();
-        check(els.whatsNewVersion.textContent === 'v1.6.9', 'upcoming release version');
+        check(els.whatsNewVersion.textContent === 'v1.6.10', 'upcoming release version');
         check(!els.btnWhatsNewUpdate.hidden && els.btnWhatsNewUpdate.textContent === (isMacPlatform() ? 'Update' : 'Update & restart'), 'upcoming update cta');
         check(!els.whatsNewList.textContent.includes('Use Settings'), 'boilerplate updates section stripped');
         check(els.whatsNewList.querySelectorAll('[data-whats-new-kind="feature"]').length === 1, 'parsed feature section');

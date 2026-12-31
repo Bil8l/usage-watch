@@ -49,6 +49,10 @@ For AppImage, run `chmod +x UsageWatch-linux-x86_64.AppImage` and open the file.
 3. In **Preferences**, choose used or remaining quota, set a refresh interval, and turn on low-quota alerts.
 4. Open **Reset checker** with the clock button to see extra provider-wide resets for Codex, Claude and Antigravity. Usage Watch checks [The Reset Index](https://theresetcompany.ai) in the background, including in the tray. Announced, landed, and claimable resets trigger a desktop notification and live countdown, while estimates stay silent. When an announced reset lands early on your accounts, Usage Watch stops the countdown and marks it landed.
 
+### [New in v1.6.9](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.9)
+
+Gold Pip walks through Send Request, Live Extra Resets and Mini View using four sample accounts. Select a dot to switch scenes or close the tour to dismiss it for this version.
+
 ### [New in v1.6.8](https://github.com/Bil8l/usage-watch/releases/tag/v1.6.8)
 
 - Sign in to multiple Antigravity, ChatGPT / Codex, and Claude accounts directly in **Settings → Accounts** using an OS-encrypted session vault, without overwriting your active CLI sessions.

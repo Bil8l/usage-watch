@@ -1,10 +1,14 @@
 # Usage Watch — Features & Updates Overview
 
-> Comprehensive record of shipped features, UX/UI upgrades, bug fixes, and planned ideas across Usage Watch (currently **v1.6.8**, native Rust + Win32/WebView2, Cocoa/WKWebView, GTK3/WebKit2GTK).
+> Comprehensive record of shipped features, UX/UI upgrades, bug fixes, and planned ideas across Usage Watch (currently **v1.6.9**, native Rust + Win32/WebView2, Cocoa/WKWebView, GTK3/WebKit2GTK).
 
 ---
 
-## Current Release — v1.6.8 (2026-12-29)
+## Current Release — v1.6.9 (2026-12-31)
+
+The new update dialog shows Gold Pip moving between sample accounts, starting independent five-hour countdowns, celebrating a reset and switching to Mini View. Selecting a scene or account controls the preview without changing live accounts.
+
+## v1.6.8 (2026-12-29)
 
 ### 1. Live Extra Resets Overhaul ([The Reset Index](https://theresetcompany.ai))
 - **Live 1-Second Countdowns & Visuals**: Replaced bare link rows with circular SVG countdown rings (reusing Usage Watch's `.reset-ring` design wrapped around each provider mark), smooth `green → yellow → orange` stage colors, and a real-time linear progress bar updated in-place every second with zero DOM rebuilds or hover flicker.

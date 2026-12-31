@@ -1620,3 +1620,73 @@ button:disabled, input:disabled { opacity: .48; cursor: default }
     .bucket-list:has(> :nth-child(2)) .bucket-reset { display: none }
   }
 }
+
+#update-intro {
+  position:fixed; inset:0; margin:auto; width:min(398px,calc(100% - 18px));
+  max-height:calc(100% - 12px);overflow:auto;padding:14px;
+  color:var(--text); background:radial-gradient(ellipse at 10% 0%,#f5bc4216,transparent 55%),var(--surface);
+  border:1px solid var(--edge);border-radius:17px;box-shadow:0 12px 36px #0006;-webkit-app-region:no-drag;
+}
+#update-intro::backdrop{background:#060c14aa;backdrop-filter:blur(4px)}
+.intro-version{color:var(--secondary);font-size:11px}
+#intro-title{font-size:18px;letter-spacing:-.035em;line-height:1.2;margin:4px 0 12px}
+.intro-close{position:absolute;right:9px;top:9px;width:26px;height:26px;color:var(--secondary);font-size:18px;border-radius:50%}
+.intro-demo{position:relative}
+.intro-rows{display:grid;gap:4px}
+.intro-account{position:relative;display:grid;grid-template-columns:15px 100px 1fr 68px;align-items:center;column-gap:5px;
+  height:48px;width:100%;min-width:0;padding:0 7px;color:var(--secondary);background:var(--hover);border:1px solid transparent;border-radius:9px;text-align:left;
+  font-size:11px;--meter:#70ebc0;font-variant-numeric:tabular-nums}
+.intro-account:nth-child(-n+2) img{filter:brightness(0) invert(1)}
+[data-theme=light] .intro-account:nth-child(-n+2) img{filter:none}
+.intro-account:nth-child(3){--meter:#ffab7b}
+.intro-account:nth-child(4){--meter:#79b6ff}
+.intro-active{border-color:#edbb455e;background:#eab04a14}
+.intro-account b{font-weight:580;justify-self:start;letter-spacing:-.025em}
+.intro-account span{display:flex;gap:4px;align-items:center;min-width:0;font-size:10px}
+.intro-account em{font-style:normal}
+.intro-account meter{appearance:none;width:0;min-width:0;flex:1;height:6px;background:none;border:none}
+.intro-account meter::-webkit-meter-bar{background:#808da338;border:none;height:4px}
+.intro-account meter::-webkit-meter-optimum-value{background:var(--meter)}
+.intro-account .intro-week{display:none}
+.intro-state{justify-content:end;color:var(--text)}
+.intro-demo canvas{position:absolute;top:0;left:0;width:40px;height:40px;image-rendering:pixelated;pointer-events:none}
+.intro-mini .intro-account{height:32px;grid-template-columns:15px 94px 1fr 1.25fr}
+.intro-mini .intro-week{display:flex}
+.intro-mini .intro-state{display:none}
+.intro-mini canvas{width:28px;height:28px}
+.intro-nav{display:inline-flex;align-items:center;gap:3px;margin-top:10px}
+.intro-nav button{display:grid;place-items:center;width:19px;height:28px}
+.intro-nav button::before{content:'';display:block;width:15px;height:4px;border-radius:6px;background:var(--edge)}
+.intro-nav button[aria-pressed=true]::before{background:#efbd54}
+#update-intro .intro-details{float:right;margin-top:10px;background:var(--accent);color:var(--bg);height:28px;padding:0 12px}
+@media(max-height:342px){
+  #update-intro{padding:8px}
+  .intro-account{height:clamp(26px,calc((100vh - 130px)/4),44px)}
+  .intro-mini .intro-account{height:25px}
+  .intro-demo canvas{width:28px;height:28px}
+  #intro-title{font-size:15px;margin:2px 0 6px}
+  #update-intro .intro-details,.intro-nav{margin-top:4px}
+}
+@media(max-height:225px){
+  #update-intro{padding:5px 8px}
+  #intro-title{font-size:13px;margin:1px 0 4px}
+  .intro-version{display:none}
+  .intro-close{top:0;right:6px;height:20px}
+  .intro-account,.intro-mini .intro-account{height:clamp(18px,calc((100vh - 82px)/4),26px)}
+  .intro-demo canvas,.intro-mini canvas{width:22px;height:22px}
+  .intro-rows{gap:2px}
+  #update-intro .intro-details,.intro-nav,.intro-nav button{height:22px}
+}
+@media(max-width:350px){
+  .intro-account{grid-template-columns:14px 94px 1fr 57px;padding-inline:4px;column-gap:3px;font-size:10px}
+  .intro-account span{font-size:9px;gap:2px}
+  .intro-mini .intro-account{grid-template-columns:14px 85px 1fr 1.25fr}
+  .intro-demo canvas{width:30px;height:30px}
+  .intro-mini canvas{width:22px;height:22px}
+}
+@media(prefers-reduced-motion:no-preference){
+  #update-intro[open]{animation:intro-enter .32s cubic-bezier(.23,1,.32,1)}
+  .intro-demo canvas{transition:transform .32s cubic-bezier(.23,1,.32,1)}
+  .intro-account{transition:height .32s ease-out,background .2s ease-out}
+}
+@keyframes intro-enter{from{opacity:0;transform:translateY(12px) scale(.96)}}
